@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-16
+// made in Kim.T.W. 수정일 : 2026-12-17
 //! UEFI 경계 — 펌웨어 표·콘솔·대기·MP Services. 모든 공개 함수는 [`BspToken`]을 요구한다(메인 코어 전용).
 //!
 //! 구조체는 필요한 칸까지만 UEFI 규격 순서대로 정의한다.
@@ -1064,9 +1064,8 @@ impl<'a> Console<'a> {
     }
     pub fn flush(&mut self) {
         self.buf[self.n] = 0;
-        let s = st(self.t);
-        // SAFETY: 펌웨어 ConOut, 0으로 끝나는 UCS-2.
-        unsafe { ((*s.con_out).output_string)(s.con_out, self.buf.as_ptr()) };
+        // 점검·오류 글은 시험판에서만 화면에 냄 — 제품판(사용자용·개인판)은 아무 글도 안 냄 (마스터님 2026-12-17)
+        let _ = self.t;
         self.n = 0;
     }
 }

@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-12
+// made in Kim.T.W. 수정일 : 2026-12-17
 //! 입력 장치 모음 (껍데기 본체용) — 마우스·터치패드·게임패드·키보드 조이스틱을 한 곳에서 받아 MSX 포트 값으로 바꾼다.
 //!
 //! 9.0.23 `uefi/main.c`(`plat_mouse_read`·`ptr_drv`)·`usbmouse.c`·`usbpad.c`·`kernel/fe.c`(`mouse_frame`·`update_joystick`)에 해당한다.
@@ -475,6 +475,7 @@ impl InputDevs {
     }
 
     /// 지금 쓸 수 있는 패드 수
+    #[allow(dead_code)]
     pub fn pad_count(&self) -> usize {
         (0..4).take_while(|&n| self.pad(n).is_some()).count()
     }
@@ -545,6 +546,7 @@ impl InputDevs {
     }
 
     /// 끝낼 때 한 줄 요약 (마우스·패드 목록과 지금까지 MSX 로 나간 값)
+    #[allow(dead_code)]
     pub fn summary(&self, out: &mut impl core::fmt::Write) {
         let _ = write!(
             out,

@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-16
+// made in Kim.T.W. 수정일 : 2026-12-17
 //! X86MSX R 새 껍데기 — UEFI 앱 `x86msx-r` (S1a: 화면).
 //!
 //! 9.0.23 `uefi/main.c` `efi_main` 과 같은 순서: 감시 타이머 끔 → TSC 보정 → 기종 롬 읽기(부팅 볼륨
@@ -27,7 +27,7 @@ use shell::keymap::{self, KL_KR};
 use shell::keys::{Keyboard, UsbKbd};
 use shell::lang::{self, S, tr};
 use shell::pace::Pace;
-use shell::perf::{N_SEC, Perf, SEC_NAMES, Sec};
+use shell::perf::{Perf, Sec};
 use shell::prof::{Prof, Zone};
 use shell::screen::Screen;
 use shell::settings::{self, Mixer, Settings};
@@ -21721,7 +21721,6 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
             ),
         );
     }
-    let el = (hal::time::tsc() - t_start).saturating_sub(app.pace.paused);
     if let Some(st) = usbio.as_mut()
         && (app.link.disk_sync.is_some() || app.link.hard.is_some())
     {
@@ -21800,7 +21799,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
     }
     if let Some(st) = usbio.take() {
         if st.has_mouse() {
-            say(
+            note(
                 t,
                 format_args!(
                     "usbio: mouse events {}, MSX mouse port {}, pending MSX move {},{} buttons {}\n",
@@ -21813,7 +21812,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
             );
         }
         match st.stop(t) {
-            Ok(gs) => say(
+            Ok(gs) => note(
                 t,
                 format_args!("usbio: given back to firmware (status {gs:#x})\n"),
             ),
@@ -21863,165 +21862,10 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
         return true;
     }
     hal::uefi::clear_screen(t);
-    for (msg, f, pc) in &st_log[..st_log_n] {
-        say(
-            t,
-            format_args!("state: {msg} (machine frame {f}, pc {pc:04X})\n"),
-        );
-    }
-    let (frames, late, resync) = (app.pace.frames, app.pace.late, app.pace.resync);
-    say(
-        t,
-        format_args!(
-            "{} S1a: frames {frames}, late {late}, resync {resync}\n\
-             mode {}x{} bgr={} edid {}x{} mm, image {}x{} at {},{}\n\
-             speed {}.{:02} fps, busy {}%\n",
-            shell::aboutwin::PRODUCT,
-            app.disp.mn.w,
-            app.disp.mn.h,
-            app.disp.mn.bgr,
-            mm_w,
-            mm_h,
-            app.disp.scr.out_w,
-            app.disp.scr.out_h,
-            app.disp.scr.x0,
-            app.disp.scr.y0,
-            app.pace.frames * 100 * tsc_hz / el.max(1) / 100,
-            app.pace.frames * 100 * tsc_hz / el.max(1) % 100,
-            app.pace.busy * 100 / el.max(1)
-        ),
-    );
-    say(
-        t,
-        format_args!(
-            "screen update: Blt {}.{} ms, copy {}.{} ms (wc pages {}) -> {}\n",
-            blt_us / 1000,
-            blt_us % 1000 / 100,
-            copy_us / 1000,
-            copy_us % 1000 / 100,
-            wc_pages,
-            if app.disp.direct { "copy" } else { "Blt" }
-        ),
-    );
-    {
-        struct Buf([u8; 384], usize);
-        impl core::fmt::Write for Buf {
-            fn write_str(&mut self, x: &str) -> core::fmt::Result {
-                let k = x.len().min(self.0.len() - self.1);
-                self.0[self.1..self.1 + k].copy_from_slice(&x.as_bytes()[..k]);
-                self.1 += k;
-                Ok(())
-            }
-        }
-        let mut b = Buf([0; 384], 0);
-        app.hid.inp.summary(&mut b);
-        say(
-            t,
-            format_args!("{}", core::str::from_utf8(&b.0[..b.1]).unwrap_or("")),
-        );
-    }
-    let (lost, ticks) = hal::uefi::ps2::stats();
-    say(
-        t,
-        format_args!(
-            "keys: ps2 present={} detached={} cfg {:?}->{:?} f6={} f4={} timer={} lost={} ticks={}, usb kbd {} (now {}) used={}, mkbd {} b2c {:?}, bytes {}\n",
-            ps2.present,
-            ps2.detached,
-            ps2.cfg0,
-            ps2.cfg1,
-            ps2.f6,
-            ps2.f4,
-            ps2.timer,
-            lost,
-            ticks,
-            n_usb,
-            hal::uefi::usbkbd::count(),
-            app.hid.kb.usb_seen,
-            mkbd,
-            b2c,
-            app.hid.kb.bytes_in
-        ),
-    );
-    for &(f, r, v, rd) in &klog[..klog_n] {
-        say(t, format_args!("key f{f} row{r}={v:02X} reads{rd}\n"));
-    }
-    say(t, format_args!("row reads {:?}\n", app.m.dev.io.row_reads));
-    say(
-        t,
-        format_args!(
-            "{} [{}] writes {} (dev {} Hz) under {} at {:?} over {} clip {} peak {} target {} est {}\n",
-            app.sd.status,
-            app.sd.info.as_str(),
-            app.audio.snd.writes,
-            app.audio.snd.consumed * tsc_hz / el.max(1),
-            app.audio.snd.under,
-            &app.audio.snd.under_at[..(app.audio.snd.under as usize).min(8)],
-            app.audio.snd.over,
-            app.audio.snd.clip,
-            app.audio.snd.peak,
-            app.audio.snd.target(),
-            app.audio.snd.estimated
-        ),
-    );
-    // 시간 재기 (0-D-5 프레임 시간, 0-D-1 화면 작업 크기, SNDMEAS 끊김 순간)
-    say(
-        t,
-        format_args!(
-            "perf: busy avg {} us max {} us, per frame core {} audio {} video {} input {} us, max gap {} us\n",
-            app.perf.avg_busy_us(),
-            app.perf.max_busy_us(),
-            app.perf.avg_us(Sec::Core),
-            app.perf.avg_us(Sec::Audio),
-            app.perf.avg_us(Sec::Video),
-            app.perf.avg_us(Sec::Input),
-            app.perf.max_gap_us
-        ),
-    );
+    // 끝낼 때의 점검 글은 시험판에서만 (제품판은 아무 글 없이 바로 끄거나 다시 시작 — 마스터님 2026-12-17)
     if reboot_after {
         bootlog::exit_ok(); // 정상 끝: 안 남기면 다음 부팅에 "지난 부팅이 끝나지 않았다" 경고가 뜸
         hal::uefi::reset_cold(t); // 돌아오지 않음 (런타임 서비스가 없으면 그냥 끝냄)
-    }
-    // 프레임 프로파일러 마지막 1 초 (시험판 전용)
-    {
-        let mut con = Console::new(t);
-        let _ = write!(con, "last 1 s share(permille)/worst(us):");
-        for k in 0..N_SEC {
-            let _ = write!(
-                con,
-                " {} {}/{}",
-                SEC_NAMES[k], app.perf.share[k], app.perf.worst_us[k]
-            );
-        }
-        let _ = write!(con, " other {}\nbusy ms hist:", app.perf.share[N_SEC]);
-        for (i, &c) in app.perf.busy_hist.iter().enumerate() {
-            if c > 0 {
-                let _ = write!(con, " {i}:{c}");
-            }
-        }
-        let _ = write!(con, "\nvideo ms hist:");
-        for (i, &c) in app.perf.video_hist.iter().enumerate() {
-            if c > 0 {
-                let _ = write!(con, " {i}:{c}");
-            }
-        }
-        let _ = writeln!(con, "\nsnd glitches {}:", app.perf.n_glitch);
-        let n = (app.perf.n_glitch as usize).min(app.perf.glitches.len());
-        for g in &app.perf.glitches[..n] {
-            let _ = write!(
-                con,
-                "  t={} {} lat={} gap={}ms this-frame ms",
-                g.t_ms,
-                if g.under { "UNDER" } else { "OVER" },
-                g.lat,
-                g.gap_ms
-            );
-            for k in 0..=N_SEC {
-                if g.ms[k] > 0 {
-                    let _ = write!(con, " {} {}", SEC_NAMES[k], g.ms[k]);
-                }
-            }
-            let _ = writeln!(con);
-        }
     }
     false
 }
