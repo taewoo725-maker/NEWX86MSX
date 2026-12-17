@@ -12,6 +12,9 @@ USB 메모리로 PC 를 켜면 바로 MSX 화면이 나오는 UEFI MSX 에뮬레
 1. 64비트 PC (UEFI), FAT32 USB 메모리, 키보드를 준비합니다.
 2. 릴리스의 `full` zip 을 USB 맨 위에 풉니다.
 3. PC 설정에서 Secure Boot 를 끄고 USB 로 부팅합니다.
+4. MSX기종롬은 BLUEMSX의 롬을 복사하시면 됩니다.
+5. 미디음원롬은 인터넷에서 쉽게 구하실수 있습니다.
+   
 
 처음에는 무료 BIOS(C-BIOS)로 켜집니다. 상용 BIOS·게임·음원 롬은 들어 있지 않습니다.
 
