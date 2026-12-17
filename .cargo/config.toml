@@ -1,0 +1,6 @@
+# made in Kim.T.W. 수정일 : 2026-11-28
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"

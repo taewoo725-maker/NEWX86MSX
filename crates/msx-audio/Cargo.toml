@@ -1,0 +1,12 @@
+# made in Kim.T.W. 수정일 : 2026-11-28
+[package]
+name = "msx-audio"
+description = "L3: sound chip cores (PSG, SCC, SN76489, OPLL, OPL/Y8950, OPL4, YM2151/2164, YM2608, FM Towns YM2612+RF5C68); pure computation (restructure plan P2)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+msx-types = { path = "../msx-types" }
+msx-state = { path = "../msx-state" }
+libm = { version = "=0.2.11", default-features = false }

@@ -1,0 +1,572 @@
+; 만든이: KimTaeWoo
+; 도와준이: Lee.J.H
+x86MSX - THIRD-PARTY NOTICES
+================================================================================
+
+x86MSX is an MSX emulator (MSX TURBO GT / MSX TURBO ST machines).
+
+x86MSX's own code is licensed under the GNU GPL v3 or later (see LICENSE).
+It bundles or builds on the third-party components listed in section 0.
+
+The notices below also concern trademarks, hardware specifications, and
+user-supplied content.
+
+X86MSX R (the Rust rebuild of x86MSX 9.0.23, this release): sections 0 to 6
+are the x86MSX 9.0.23 notices, kept unchanged because X86MSX R ports the same
+code line by line. Section 7 (at the end) lists what X86MSX R adds, what it
+leaves out, and the external Rust crates compiled into it.
+
+
+--------------------------------------------------------------------------------
+0. THIRD-PARTY COMPONENTS
+--------------------------------------------------------------------------------
+
+  * emu2413 (YM2413 / VRC7)        MIT        third_party/emu2413/LICENSE
+  * emu8950 (Y8950 / MSX-AUDIO)    MIT        third_party/emu8950/LICENSE
+  * tinf (inflate)                 zlib       third_party/tinf/LICENSE
+  * minimp3 (MP3 decoder, X86 Multimedia cartridge, 8.0.55~), lieff
+                                   CC0-1.0    third_party/minimp3/LICENSE
+  * lwIP (TCP/IP stack, legacy-BIOS network, 5.0.94~)
+                                   BSD-3      third_party/lwip/COPYING
+  * Galmuri fonts (Lee Minseo)     OFL 1.1    third_party/galmuri/LICENSE.txt
+  * DejaVu Sans                    Bitstream Vera / public domain parts
+                                              third_party/dejavu/LICENSE.txt
+  * C-BIOS (MSX compatible BIOS)   BSD        Machines/MSX - C-BIOS/LICENSE-C-BIOS.txt
+  * OpenH264 decoder (Main/High H.264 in X86 Multimedia MP4 player, 8.0.96~),
+    Cisco Systems / OpenH264 contributors
+                                   BSD-2      third_party/openh264/LICENSE
+    (decoder only; no encoder, no assembly, single-thread, modified for freestanding use)
+  * TimGM6mb SoundFont             GPL-2.0    third_party/timgm6mb/ (data)
+  * Munt mt32emu (MT-32 / CM-32L, UEFI build, 5.0.180~)
+                                   LGPL-2.1+  third_party/mt32emu/COPYING.LESSER.txt
+  * LA board emulation (MT-32 / CM-32L real hardware, msx-synth/src/la), ported from
+    88emu in "Gearmulator" (https://github.com/dsp56300/gearmulator)    GPL-3.0
+      LA32 chip after Nuked-MT32, nukeykt                               GPL-2.0-or-later
+      reverb chip after mt32reverb, Sergey V. Mikayev                   LGPL-2.1-or-later
+      SED1200 LCD controller                                            BSD-3-Clause
+    (the control, PCM and reverb ROMs are NOT included; the user supplies them.)
+  * Nuked-SC55 (Roland SC-55 / SC-55mkII, UEFI build, 5.2.60~), nukeykt
+                                   GPL-2.0-or-later
+                                              third_party/nukedsc55/LICENSE
+    (MT-32 / SC-55 ROMs are NOT included; the user supplies them in
+    USB\MidiSound\MT32 and USB\MidiSound\SC55.)
+  * Nextor (Nestor Soriano Vilchez / MSX Licensing Corporation)
+                                   own terms  LICENSE-Nextor.txt (free distribution,
+                                              no sale, no forks of the source; not covered by the GPL)
+    NOT distributed (8.7.19~): neither the image, the USB add-on packages nor
+    the source archive contain Nextor files. The user downloads the official
+    Nextor release (https://github.com/Konamiman/Nextor/releases) and puts
+    Nextor-2.1.4.base.dat or Nextor-3.0.0.base.dat in Machines\Shared Roms (and
+    NEXTOR.SYS / COMMAND2.COM or COMMAND3.COM in the virtual disk folder).
+    x86MSX then attaches its own virtual-disk driver bank in memory, when the
+    cartridge is inserted, on the user's PC. Since 8.7.19 it no longer writes
+    any ROM file (X86-VHD-Nextor.rom / X86-VHD-Nextor3.rom) to the USB drive;
+    ROM files left by older versions are only used if no base.dat is present.
+    Kernel-code adjustments (kernel/fe_vhd.inc, three small ones) are OFF by
+    default (original mode) and are enabled by the user with NextorPatch in
+    x86msx.ini. History: x86MSX 8.0.x to 8.7.18 shipped the unmodified
+    Nextor 2.1.3 base.dat, NEXTOR.SYS and the license text, and 8.7.7 to
+    8.7.11 also shipped prebuilt patched ROMs in the "USB add-on" packages;
+    8.5.5 to 8.7.18 wrote the built ROM files to the user's USB drive.
+  * SN76489 (TI PSG; Joyrex PSG cartridge), src/sn76489.c, 8.7.17~:
+    a port of the functions sn76489Reset / sn76489WriteData / sn76489Sync from
+    blueMSX Src/SoundChips/SN76489.c, Copyright (C) 2003-2006 Daniel Vik,
+    GPL-2.0-or-later. Combined into x86MSX under GPL-3.0-or-later (allowed by
+    the "or later" option). The original copyright notice is kept in the file
+    header. See section 6.1.
+  * Data derived from blueMSX and openMSX (ROM databases, keyboard/unicode
+    maps, machine profiles), third_party/databases/ and third_party/unicodemaps/.
+    Data files only, no code. blueMSX parts: GPL-2.0-or-later. openMSX parts:
+    published by openMSX under "the GPL" without a version number; treated as
+    GPL-2.0 (see section 6.2). Keyboard maps are compiled into kernel/kbdmaps.c
+    by tools/mkkbd.py (factual key-to-character tables).
+    Since 8.7.25 the ROM mapper database Databases\x86msx_romdb.bin (format
+    "X86ROMD2") is built by tools/mkromdb2.py from blueMSX msxromdb.xml
+    (GPL-2.0-or-later), openMSX softwaredb.xml (see 6.2) and x86MSX's own list
+    third_party/databases/x86msx_own_roms.txt (SHA-1 -> mapper, checked by
+    running the ROMs). The binary holds only SHA-1 hashes and a mapper number
+    (facts about files), no titles or other text of those databases.
+  * V9990 (Yamaha E-VDP-III / Gfx9000) emulation, src/v9990.c: written anew for
+    x86MSX; register access rules, VRAM layout, command behaviour and screen
+    timing follow the *behaviour* of openMSX's V9990 implementation
+    and the Yamaha V9990 data sheet. The source comments say it was written
+    anew; it has not yet been compared line by line (see section 6.8).
+  * MoonSound / Yamaha YMF278B (OPL4) emulation, src/opl4.c, opl4.h, opl4_tab.h (3.1.0~):
+    - FM part (OPL3): the operator formulas follow Nuked OPL3 (Copyright (C)
+      2013-2020 Nuke.YKT, LGPL-2.1-or-later, https://github.com/nukeykt/Nuked-OPL3);
+      the envelope increment table follows the MAME fmopl family.
+    - Wave part (since 8.7.20): rewritten in C following the structure of the
+      YMF278B PCM engine in ymfm (Copyright (c) 2021, Aaron Giles, BSD-3-Clause,
+      see section 6.3; files ymfm_pcm.h / ymfm_pcm.cpp): 24 channels, register
+      cache, prepare / clock / output split, sample fetch and loop, wavetable
+      header load. The numeric rules (envelope speed, volume and pan laws,
+      vibrato / tremolo, memory data port) were kept the same as the previous
+      x86MSX implementation so the sound does not change. The copyright notice,
+      the license conditions and the disclaimer are reproduced in the source
+      (src/opl4.c) and in section 6.3. Code derived from openMSX YMF278.cc was
+      removed.
+
+
+--------------------------------------------------------------------------------
+1. TRADEMARKS
+--------------------------------------------------------------------------------
+
+"MSX" and "MSX TURBO" are trademarks of their respective owners. Other product,
+company and chip names mentioned in x86MSX and its documentation (including
+Zilog Z80, ASCII R800, General Instrument AY-3-8910, Yamaha YM2149 / YM2413)
+are trademarks or registered trademarks of their respective owners.
+
+x86MSX is an independent project and is not affiliated with, endorsed by, or
+sponsored by any of these owners. Names are used for identification and
+compatibility description only.
+
+
+--------------------------------------------------------------------------------
+2. HARDWARE SPECIFICATIONS
+--------------------------------------------------------------------------------
+
+The emulation of the following hardware was implemented independently, based on
+publicly available documentation and technical specifications. No third-party
+source code is included, except what is listed in section 0 (for example
+emu2413 for YM2413, emu8950 for Y8950, the SN76489 port from blueMSX).
+
+  * Yamaha V9990 video processor (Gfx9000 cartridge)
+  * Zilog Z80 CPU
+  * ASCII R800 CPU
+  * PSG (AY-3-8910 / YM2149 compatible)
+  * MSX-MUSIC (YM2413 compatible FM sound)
+  * PCM
+  * MSX-MIDI interface
+  * MSX slot / memory-mapper architecture
+
+
+--------------------------------------------------------------------------------
+3. SYSTEM ROMS AND SOFTWARE
+--------------------------------------------------------------------------------
+
+MSX BIOS, MSX-BASIC, sub-ROM, Kanji ROM and other firmware images, as well as
+MSX games and application software, are copyrighted works of their respective
+owners. x86MSX does not include them (except the free C-BIOS). Users are responsible for
+ensuring that they have the legal right to use any ROM or disk image they load
+into the emulator.
+
+
+--------------------------------------------------------------------------------
+4. DISCLAIMER
+--------------------------------------------------------------------------------
+
+THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY ARISING FROM THE USE OF THIS SOFTWARE.
+
+
+--------------------------------------------------------------------------------
+5. LINUX KERNEL AMDGPU / RTW88 REGISTER DEFINITIONS (MIT)
+--------------------------------------------------------------------------------
+
+Register offsets and bit positions used in uefi/main.c (HPD/DDC diagnostics),
+uefi/amdedid.c (DDC EDID read), uefi/amddisp.c (display state) and uefi/rtwdet.c (RTL8822CE identification)
+were taken from the Linux kernel sources (torvalds/linux):
+  drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_2_1_0_offset.h
+  drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_2_1_0_sh_mask.h
+  drivers/net/wireless/realtek/rtw88/reg.h
+Copyright (c) Advanced Micro Devices, Inc. / Realtek Corporation. Licensed under
+the MIT License (AMD headers) or as stated in the respective source files.
+Only numeric register addresses/bit masks are used; no kernel code is copied.
+
+------------------------------------------------------------------------
+Linux kernel drivers/gpu/drm/amd/amdgpu/atom.c (ATOM BIOS interpreter) - semantics ported in uefi/atomrun.inc
+Copyright 2008 Advanced Micro Devices, Inc.   Author: Stanislaw Skowronek
+License: MIT
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and
+to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of
+the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER(S) OR AUTHOR(S) BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+IN THE SOFTWARE.
+
+
+================================================================================
+Linux rtw88 (Realtek RTL8822C 전원 켜기 순서·레지스터 값 참고) — BSD-3-Clause 로 사용
+  uefi/rtwdet.c 의 rtwdet_power() 는 rtw88 드라이버(drivers/net/wireless/realtek/rtw88, SPDX: GPL-2.0 OR BSD-3-Clause)의
+  카드 켜기 표(rtw8822c.c)와 파서(mac.c)의 순서·값을 참고해 다시 쓴 것이다. 원문 소스는 포함하지 않는다.
+  Copyright(c) 2018-2019 Realtek Corporation
+
+  Redistribution and use in source and binary forms, with or without modification, are permitted provided that the
+  following conditions are met:
+  1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following
+     disclaimer.
+  2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the
+     following disclaimer in the documentation and/or other materials provided with the distribution.
+  3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote
+     products derived from this software without specific prior written permission.
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+  INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+  DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+  SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+  SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+  OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+================================================================================
+Realtek RTL8822C 무선랜 펌웨어 (DRV\rtw8822c_fw.bin) — 수정 없이 그대로 배포 (바이너리 재배포 허용)
+  출처: linux-firmware (rtw88/rtw8822c_fw.bin, WHENCE: "Redistributable. See LICENCE.rtlwifi_firmware.txt").
+  SHA-256 3deecb31210986d98cdbfb000391e08d602a6eee4ffc883969faa2b907ab03ba
+  라이선스 전문은 DRV\LICENCE.rtlwifi_firmware.txt 에 있다. 요지: 수정 없는 바이너리 재배포 허용, 저작권·면책 고지 유지,
+  Realtek 이름을 홍보에 쓰지 않음, 역공학·디컴파일·역어셈블 금지.
+  Copyright (c) 2010, Realtek Semiconductor Corporation. All rights reserved.
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING,
+  BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT
+  SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+  DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+  INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+  NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+================================================================================
+Qualcomm Atheros ath10k 무선랜 펌웨어 (DRV\ATH10K\firmware-6.bin, DRV\ATH10K\board-2.bin) — 수정 없이 그대로 배포 (바이너리 재배포 허용)
+  출처: linux-firmware (ath10k/QCA9377/hw1.0/firmware-6.bin, board-2.bin; WHENCE: "Redistributable"). QCA6174/QCA9377 칩 전용.
+  firmware-6.bin SHA-256 8f8b002fccfe81d42238f27dd1f56d189604f180bd4772c7c8e75ae1fef16f01
+  board-2.bin     SHA-256 0fdcc7838f478da81704de88f7b33e28862110c6d5decf7818543f8e37e6cd98
+  라이선스 전문은 같은 폴더의 LICENCE.atheros_firmware.txt (Copyright (c) 2008-2010 Atheros Communications, Inc.) 와
+  LICENSE.QualcommAtheros_ath10k.txt (Copyright (c) 2015-2017 Qualcomm Atheros, Inc.) 에 있다. 요지: 수정 없는 바이너리를
+  해당 Qualcomm Atheros 칩과 함께 쓰는 용도로만 재배포 허용, 저작권·면책 고지 유지, Atheros/Qualcomm Atheros 이름을 홍보에 쓰지 않음,
+  역공학·디컴파일·역어셈블 금지. 이 두 라이선스 파일을 펌웨어와 같은 폴더에 반드시 함께 둘 것.
+
+[5.0.144] DRV\rtw8822c_phy.bin: Linux rtw88 의 rtw8822c_table.c (GPL-2.0 OR BSD-3-Clause, Copyright(c) 2018-2019 Realtek Corporation) 의 MAC/BB/AGC/RF 표에서 컷 D·RFE 1·PCIe 조건에 맞는 항목만 골라 바이너리로 옮긴 것. BSD-3-Clause 조건으로 배포하며 위 rtw88 고지문이 그대로 적용된다.
+
+[5.0.146] uefi/rtwrfk.inc : Linux rtw88 rtw8822c.c 의 RF 초기화 함수(DAC 보정·열 보정·전력 보정·PA 바이어스)를 tools/genrfk_rtw8822c.py 로 그대로 옮긴 것.
+  원본: SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause, Copyright(c) 2018-2019 Realtek Corporation. 본 프로젝트는 BSD-3-Clause 조건으로 사용한다.
+[5.0.147] uefi/rtwchan.inc : Linux rtw88 rtw8822c.c / mac.c 의 채널 설정 함수(rtw8822c_set_channel 계열, rtw_set_channel_mac)와 그 매크로를 tools/genchan_rtw8822c.py 로 그대로 옮긴 것. 라이선스 조건은 위와 같음(BSD-3-Clause 로 사용).
+[5.0.148] uefi/rtwdet.c rtw_scan : rtw88 pci.c 의 수신 링 설정(rtw_pci_reset_buf_desc)·수신 처리(rtw_pci_rx_napi)·수신 서술자 필드 정의를 참고해 직접 작성(코드 복사 없음).
+[5.0.149] uefi/rtwdet.c rtw_txpwr2g/tx_mgmt : rtw8822c.c(송신 전력 기준값 레지스터)·tx.c/pci.c(송신 서술자·BD 필드)를 참고해 직접 작성(코드 복사 없음).
+[5.0.150] uefi/wpa.c : SHA-1·HMAC·PBKDF2·PRF·AES·AES키풀기(RFC3394)·CCM/CCMP 를 표준 문서(FIPS 180-4, RFC 2104/2898/3394/3610, IEEE 802.11)에 따라 직접 작성(외부 코드 복사 없음). 시험: tests/wpatest.c 와 파이썬 hashlib/cryptography 결과 일치 확인.
+[5.0.150] uefi/rtwdet.c rtw_connect : 인증·결합·EAPOL 4-way·DHCP·ARP·ICMP 를 IEEE 802.11 / RFC 2131 / RFC 826 / RFC 792 에 따라 직접 작성(코드 복사 없음). 송신 서술자 필드는 rtw88 tx.h 를 참고.
+[5.0.151] uefi/rtwdet.c rtw_coexfix : rtw88 rtw8822c.c 의 coex 초기화·DPK GNT 고정 순서를 참고해 직접 작성(코드 복사 없음).
+[5.0.152] uefi/wpa.c tkip_decrypt : IEEE 802.11i 의 TKIP 키 혼합(1·2단계)·RC4·CRC32 를 표준에 따라 직접 작성(코드 복사 없음).
+
+uefi/usbnic_r8152.c (5.2.110, rewritten in 8.7.23): Realtek RTL8152/8153 USB Ethernet. Until 8.7.22 the register sequences
+followed U-Boot drivers/usb/eth/r8152.c (SPDX GPL-2.0, Copyright (c) 2015 Realtek Semiconductor Corp.) function by function.
+Since 8.7.23 the chip set-up is written anew as a table of register operations with a small interpreter (see section 6.9);
+the register names, numbers and bit values are facts about the Realtek chips, the USB transfer layer, the receive batching
+and the endpoint-halt handling are x86MSX's own, and the init flow was cross-checked against FreeBSD if_ure.c (BSD-2-Clause).
+
+ASIX USB Ethernet (uefi/usbnic_asix.c, 5.2.117)
+  Register sequences and values follow U-Boot drivers/usb/eth/asix.c (Copyright (c) 2011 The Chromium OS Authors; patched for AX88772B by Antmicro Ltd)
+  and drivers/usb/eth/asix88179.c (Copyright (c) 2014 Rene Griessl), both GPL-2.0+, rewritten for the UEFI USB_IO protocol.
+
+
+================================================================================
+6. HOW OTHER EMULATOR / HARDWARE PROJECTS ARE TREATED (license classification, 8.7.18)
+================================================================================
+
+x86MSX is GPL-3.0-or-later. Code under "GPL-2.0-only" cannot be combined with
+it; "GPL-2.0-or-later", BSD and MIT code can (the original notices must be kept).
+Each external project is therefore classified as follows.
+
+6.1 blueMSX (Daniel Vik and others; fork https://github.com/ducasp/blueMSX)
+    License: GPL-2.0-or-later (file headers).
+    Use: source code may be ported (done for src/sn76489.c) and data may be
+    used. The original copyright and the "ported from" note stay in the file
+    header. Allowed.
+
+6.2 openMSX (https://openmsx.org, https://github.com/openMSX/openMSX)
+    License status: NOT CLEAR.
+      - The README says files without their own notice are under "the GNU
+        Public License (GPL)" and names no version; the copy of the license
+        (doc/GPL.txt) is GPL version 2.
+      - The Debian package records the project as GPL-2 (version 2 only);
+        some files (for example src/sound/opll.*, YM2413NukeYKT.*) state
+        "version 2 or any later version" in their own notice.
+      - Most source files (for example YM2608.cc, MSXMakoto.cc, SCC.cc,
+        V9990.cc) carry no license header.
+      - The question "GPL-2.0-only or GPL-2.0-or-later?" is open upstream
+        (openMSX issue #2248, opened 2026-10-22, no maintainer answer as of
+        2026-11-14).
+    Policy (conservative, until upstream answers): openMSX is treated as
+    GPL-2.0-only. For new code, no openMSX source code is copied or
+    machine-translated into x86MSX; openMSX is used only as a behaviour
+    reference (what a register does, timing, hardware quirks: facts about the
+    hardware) and the code is written independently. Known earlier exceptions
+    and unchecked items are listed in section 6.8. Data files taken from openMSX
+    (share/unicodemaps) are kept as data and are listed in section 0.
+    openMSX's YM2608 / Makoto code (new in openMSX 22.0) is NOT to be copied.
+
+6.3 ymfm (Aaron Giles, https://github.com/aaronsgiles/ymfm)
+    License: BSD-3-Clause ("Copyright (c) 2021, Aaron Giles"). Used since
+    8.7.20 as the structural basis of the MoonSound wave (PCM) part, src/opl4.c
+    (see the MoonSound entry above) and, since 8.7.28, as the basis of the
+    YM2608 core of the Makoto cartridge (6.5), src/ym2608.c. If more of it is adopted (it implements YM2608, YM2151, YM2413,
+    Y8950, YMF278B, YM2149 and others), the copyright line, the license
+    conditions and the disclaimer must be kept in the source and reproduced
+    in the distribution documents; the author's name may not be used for
+    endorsement. It is C++ (C++14); x86MSX is built as C.
+    Note: openMSX's own YM2608 core "started as ymfm" but is now openMSX code;
+    it is not a substitute for the original ymfm.
+
+    ymfm license text (reproduced as required):
+
+    BSD 3-Clause License
+
+    Copyright (c) 2021, Aaron Giles
+    All rights reserved.
+
+    Redistribution and use in source and binary forms, with or without
+    modification, are permitted provided that the following conditions are met:
+
+    1. Redistributions of source code must retain the above copyright notice, this
+       list of conditions and the following disclaimer.
+
+    2. Redistributions in binary form must reproduce the above copyright notice,
+       this list of conditions and the following disclaimer in the documentation
+       and/or other materials provided with the distribution.
+
+    3. Neither the name of the copyright holder nor the names of its
+       contributors may be used to endorse or promote products derived from
+       this software without specific prior written permission.
+
+    THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+    AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+    IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+    DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+    FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+    DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+    SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+    CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+    OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+    OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+6.4 Y8960 Cartridge (HRA!, https://github.com/hra1129/Y8960_Cartridge) and the
+    openMSX fork for it (https://github.com/madscient/openMSX_Y8960)
+    The original repository states no license on its main page and its README
+    forbids use in vehicles, medical devices, military and other life-critical
+    applications (a field-of-use restriction that the GPL does not allow to be
+    added). The fork is derived from openMSX (see 6.2) and contains OPLL tone
+    data under CC BY-SA. No source, FPGA code or data from either is used.
+    The hardware is still under development.
+
+6.5 SuperSoniqs Makoto (YM2608 / OPNA sound cartridge, ports 14h-17h)
+    No vendor source, schematic or firmware is used. Since 8.7.28 the cartridge
+    is emulated by src/ym2608.c (+ ym2608.h, ym2608_tab.h), a C translation of
+    the YM2608 (OPNA) parts of the original ymfm (6.3): FM (4 operators x 6
+    channels), SSG, ADPCM-A, ADPCM-B, timers and status/IRQ logic. It is
+    derived from ymfm (Copyright (c) 2021, Aaron Giles, BSD-3-Clause), keeps its
+    copyright notice and license text (6.3), and was NOT taken from openMSX
+    (6.2). tests/ym2608reftest.c checks that its output is sample-for-sample
+    identical to the original ymfm for a set of random register scripts.
+    The 8 KiB ADPCM-A rhythm ROM is not distributed with x86MSX; the user
+    supplies it, like the MT-32 / SC-55 ROMs (section 3).
+
+6.6 Names
+    "Makoto", "SuperSoniqs", "Y8960", "Yamaha" and other product names are
+    trademarks of their owners and are used only to identify compatibility
+    (see section 1).
+
+6.7 Hardware behaviour
+    Register maps, port numbers and chip behaviour are facts about hardware and
+    can be implemented independently; this document does not give legal advice.
+
+6.9 FreeBSD if_ure.c (Realtek RTL8152/8153 USB Ethernet, https://github.com/freebsd/freebsd-src, sys/dev/usb/net/if_ure.c)
+    License: BSD-2-Clause ("Copyright (c) 2015-2016 Kevin Lo <kevlo@FreeBSD.org>").
+    Use: read to cross-check the register initialisation flow of the chip
+    versions when uefi/usbnic_r8152.c was rewritten in 8.7.23. No FreeBSD code
+    is copied; the x86MSX driver is a table of register operations and an
+    interpreter, and its USB control transfers were verified identical to the
+    previous driver's on a simulated chip (9 chip versions x 2 USB speeds x 4
+    initial states, tests/r8152reftest.c). If any code of it is adopted later,
+    the notice and conditions below must be kept in the source and
+    reproduced in the distribution documents. License text:
+
+     * Copyright (c) 2015-2016 Kevin Lo <kevlo@FreeBSD.org>
+     * All rights reserved.
+     *
+     * Redistribution and use in source and binary forms, with or without
+     * modification, are permitted provided that the following conditions
+     * are met:
+     * 1. Redistributions of source code must retain the above copyright
+     *    notice, this list of conditions and the following disclaimer.
+     * 2. Redistributions in binary form must reproduce the above copyright
+     *    notice, this list of conditions and the following disclaimer in the
+     *    documentation and/or other materials provided with the distribution.
+     *
+     * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+     * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+     * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+     * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+     * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+     * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+     * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+     * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+     * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+     * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+     * SUCH DAMAGE.
+
+6.8 Items under review (as of 2026-11-14; first comparison, see the project's
+    license notes)
+    - src/opl4.c, opl4.h (MoonSound): the wave part was rewritten in 8.7.20
+      from ymfm (BSD-3, resolved). The FM part follows Nuked OPL3
+      (LGPL-2.1-or-later, compatible) and uses the envelope increment table of
+      the Yamaha YM chips: the 15 x 8 values are identical to the table in
+      MAME fm.cpp / fmopl.cpp (checked 2026-11-14, 120 of 120 values equal),
+      whose headers in MAME 0.220 and 0.230 read "license:GPL-2.0+"
+      (version 2 or later, compatible with GPL-3.0-or-later); the values are
+      also chip data published in Yamaha's application manuals. Resolved.
+    - uefi/usbnic_r8152.c: rewritten in 8.7.23 (see 6.9), resolved.
+    - uefi/usbnic_asix.c (ASIX AX88772/AX88179): follows U-Boot asix.c and
+      asix88179.c, which carry "GPL-2.0+" (version 2 or later) headers; that
+      is compatible with GPL-3.0-or-later, so no rewrite is required. Listed
+      here only because it is untested on hardware.
+    - src/vdp.c command engine (compared with openMSX VDPCmdEngine.cc on
+      2026-11-14): the screen-edge clipping functions and the LINE command were
+      found to mirror openMSX in structure and rewritten in 8.7.21 from the
+      V9938 data sheet behaviour (results verified identical to the previous
+      code on about 450,000 random commands, and by a reference test). The
+      per-command start delays and per-pixel access intervals are hardware
+      measurements in VDP clocks (see openMSX issue #2057, measurement tools
+      by bengalack); only the numbers are shared, the formulas are x86MSX's.
+      The V9968 extension commands (LRMM, LFMM, LFMC) do not exist in openMSX
+      master nor in the KairoMSX copy of VDPCmdEngine.cc, so no copying from
+      those is possible; the old source comment naming an "openMSX fork" could
+      not be traced and was removed.
+    - Sprite mode 3 (render_sprites3) does not exist in openMSX master nor in
+      the KairoMSX copy (only checkSprites1 / checkSprites2); the comment
+      naming checkSprites3 / drawMode3 could not be traced and was removed in
+      8.7.22. Sprite modes 1 and 2 (render_sprites) are our own per-line
+      design; the 5th-sprite status rule is a data-sheet fact.
+    - src/scc.c, src/flash.c, src/mappers/flash.inc, src/v9990.c (compared
+      2026-11-14 with openMSX SCC.cc, AmdFlash.cc, MegaFlashRomSCCPlus.cc,
+      Yamanooto.cc, RomMatraInk.cc and the V9990 sources, by identifier-
+      normalised token sequences of 14 tokens and by reading the hot spots):
+      scc.c 0% overlap; flash.c 3.5% (the S29GL064 CFI answer table = chip
+      data); flash.inc 0.4%; v9990.c 2.7% (register mask table, colour
+      conversion tables, bit layouts = hardware facts). No copying found; the
+      source comments saying "same as openMSX" describe matched behaviour.
+      Limit of the method: it finds literal or renamed copies, not a
+      re-ordered restructuring (that was found in vdp.c only by reading).
+    - src/vdp.c, remaining areas (screen rendering, palettes, registers;
+      compared 2026-11-14 with all 103 files of openMSX src/video): 0.5% of
+      the 14-token sequences overlap, all of them include lines, the default
+      V9938 colour tables (hardware data) and one-line idioms; no copying
+      found.
+    - Until these are resolved, parts of x86MSX may be derived from code whose
+      license version is unclear. This list is kept honest on purpose.
+
+
+================================================================================
+7. X86MSX R (RUST) - ADDITIONS, OMISSIONS AND EXTERNAL CRATES (R0.1.0, 2026-11-28)
+================================================================================
+
+X86MSX R is written in Rust and rebuilds x86MSX 9.0.23. Most third-party code
+listed in section 0 was translated into Rust line by line (same results as the
+C code, checked against reference outputs of the original C). A translation is
+a derivative work: the original copyright notices and license terms of each
+component continue to apply, and they are reproduced in the header of the Rust
+source file that holds the translation. All of them are compatible with the
+GNU GPL v3 or later under which X86MSX R is distributed.
+
+7.1 External Rust crates compiled into X86MSX R (rust/Cargo.lock; sources
+    vendored unchanged in rust/vendor, versions pinned with "=")
+
+  * smoltcp 0.14.0 (TCP/IP stack, network cartridges)        0BSD
+      Copyright (C) smoltcp contributors           vendor/smoltcp/LICENSE-0BSD.txt
+      (replaces lwIP of x86MSX 9.0.23 - lwIP is not part of X86MSX R)
+  * managed 0.8.0 (smoltcp dependency)                       0BSD
+      Copyright (C) 2017 whitequark@whitequark.org vendor/managed/LICENSE-0BSD.txt
+  * heapless 0.9.4, hash32 0.3.1 (smoltcp dependencies)      MIT OR Apache-2.0
+      Jorge Aparicio and contributors              vendor/heapless, vendor/hash32
+  * stable_deref_trait 1.2.1 (heapless dependency)           MIT OR Apache-2.0
+      Robert Grosse                                vendor/stable_deref_trait
+  * byteorder 1.5.0 (smoltcp dependency)                     Unlicense OR MIT
+      Copyright (c) 2015 Andrew Gallant            vendor/byteorder/LICENSE-MIT
+  * bitflags 1.3.2, cfg-if 1.0.5 (smoltcp dependencies)      MIT OR Apache-2.0
+      The Rust Project Developers / Alex Crichton  vendor/bitflags, vendor/cfg-if
+  * nanomp3-core 0.2.0 (MP3 decoder, X86 Multimedia cartridge) MIT OR Apache-2.0
+      Robert B. Langer                             vendor/nanomp3-core
+      A Rust port of minimp3 (lieff, CC0-1.0, section 0) that gives bit-identical
+      output; it replaces the C minimp3 of x86MSX 9.0.23.
+  * libm 0.2.11 (floating-point maths in no_std)              MIT (and MIT OR Apache-2.0)
+      Jorge Aparicio and the rust-lang/libm contributors  vendor/libm/LICENSE.txt
+  For the MIT / Apache-2.0 choices X86MSX R uses the MIT terms. Each crate's
+  license file is kept in rust/vendor/<crate>/ and in the source archive.
+
+7.2 Code from x86MSX 9.0.23 third_party/ that X86MSX R translated into Rust
+    and that the section 0 list of 9.0.23 did not name (the 9.0.23 binary
+    also contained them)
+
+  * h264bsd (H.264 Baseline decoder, MP4 player)             Apache-2.0
+      Copyright (C) 2009 The Android Open Source Project; h264bsd standalone
+      library by Sam Leitch. Rust: rust/crates/msx-codec/src/h264/
+      Original license: third_party/h264bsd/LICENSE.md (source archive).
+  * FAAD2 (AAC-LC and SBR decoder, MP4 sound)                 GPL-2.0-or-later
+      Copyright (C) 2003-2005 M. Bakker, Nero AG and the FAAD2 authors.
+      Rust: rust/crates/msx-codec/src/aac/ (floating-point LC + SBR build).
+      Combined under GPL-3.0-or-later (allowed by "or later").
+      Original license: third_party/faad2/COPYING.
+  * Apple ALAC decoder (Apple Lossless, MP4 sound)            Apache-2.0
+      Copyright (c) 2011 Apple Inc. Rust: rust/crates/msx-codec/src/alac.rs
+      Original license: third_party/alac/LICENSE-Apache-2.0.txt.
+  * lhasa (LHA -pm1-/-pm2-/-lh1-/-lzs-/-lz5- decoders)        ISC
+      Copyright (c) 2011, 2012, Simon Howard. Rust: rust/crates/msx-core/src/arcx/lha.rs
+      (the ISC notice is reproduced in that file).
+  * Geo3D (V9968 cartridge 3D coprocessor): behaviour of HRA!'s geo3d FPGA
+    core v2.0.0 and Alex Moncks' geo3d/sim bit model            MIT
+      x86MSX 9.0.23 src/geo3d.c re-implemented them in C; X86MSX R translates
+      that C (rust/crates/msx-core/src/geo3d.rs).
+
+  Apache-2.0 code (h264bsd, ALAC) is used under Apache-2.0, which is
+  compatible with GPL v3. The Apache License 2.0 text is in
+  rust/vendor/nanomp3-core/LICENSE-APACHE (identical text).
+
+7.3 Components of section 0 that are translated (same terms as section 0)
+
+  emu2413, emu8950 (rust/crates/msx-audio/LICENSE-emu2413, LICENSE-emu8950),
+  ymfm (LICENSE-ymfm, YM2608 and the OPL4 wave part), Nuked OPL3 formulas
+  (OPL4 FM part), tinf (inflate: msx-codec/src/gunzip.rs), OpenH264 decoder
+  (msx-codec/src/oh264/), Munt mt32emu 2.7.2 (msx-synth/src/mt32/), Nuked-SC55
+  (msx-synth/src/sc55.rs), blueMSX SN76489 (msx-audio/src/sn76489.rs), blueMSX /
+  openMSX data (keyboard maps shell/src/kbdmaps.rs, ROM database), the Linux /
+  U-Boot / FreeBSD derived USB network drivers (usb-host/src/r8152.rs, asix.rs).
+
+7.4 Fonts and data built into the X86MSX R program
+
+  * Galmuri11 (Lee Minseo), SIL Open Font License 1.1 - the built-in screen
+    font (rust/crates/shell/data/font_small.*) and the X86 Multimedia bar font
+    (msx-core/src/mmbar_font.rs). The OFL requires the license to travel with
+    the font: the release carries it as LICENSE-Galmuri-font.txt (source:
+    rust/crates/shell/data/LICENSE-Galmuri-OFL.txt), and the About window names
+    it (Credits).
+  * C-BIOS (MSX1 main and logo ROM), BSD - built in as the fallback machine;
+    license in Machines\C-BIOS\LICENSE-C-BIOS.txt.
+  * GNU GPL v3 text (the About window shows it; same data as 9.0.23 gpl3.inc).
+  * Optional on the USB stick, read when present (not built in): Icons\*.png,
+    fonts\*.x8f (GothicKR - NHN/Naver, OFL 1.1; HappyKR - converted from
+    Happiness Sans, Copyright (c) 2021 Hyundai Department Store Group, OFL 1.1,
+    distributed under another name because of the Reserved Font Name;
+    NotoSansKR - Noto CJK, OFL 1.1).
+    Their license files go with the files (third_party/gothic, happy, noto).
+
+7.5 Parts of section 0 that are NOT in X86MSX R (R0.1.0)
+
+  * lwIP (replaced by smoltcp, 7.1) and the C minimp3 (replaced by nanomp3-core).
+  * DejaVu Sans (X86MSX R has no DejaVu glyphs; only Galmuri is built in).
+  * The amdgpu / rtw88 / ath10k register tables and firmware files of
+    section 5 (the UEFI GPU diagnostics and the Wi-Fi drivers are not
+    ported yet). Their notices stay in this file for the files that the
+    USB image may still carry (DRV\).
+
+7.6 Selectable sound chip engine (rust/crates/msx-audio), added 2026-12-04.
+    The default engines are still emu2413 and emu8950 (section 0).
+
+  * Nuked OPLL 1.0.2 (MSX-MUSIC), Copyright (C) 2019-2023 Nuke.YKT
+      GPL-2.0-or-later (file header). Rust: src/nuked_opll.rs, nuked_opll/tables.rs
+      https://github.com/nukeykt/Nuked-OPLL

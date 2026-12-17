@@ -1,0 +1,43 @@
+# made in Kim.T.W. 수정일 : 2026-12-17
+[workspace]
+resolver = "3"
+members = [
+    "crates/fs",
+    "crates/hal",
+    "crates/io-boot",
+    "crates/io-svc",
+    "crates/io-usb",
+    "crates/msx-audio",
+    "crates/msx-codec",
+    "crates/msx-core",
+    "crates/msx-simd",
+    "crates/msx-state",
+    "crates/msx-synth",
+    "crates/msx-types",
+    "crates/msx-video",
+    "crates/net",
+    "crates/nic-pci",
+    "crates/rt-sched",
+    "crates/shell",
+    "crates/usb-host",
+    "crates/wifi",
+]
+
+[workspace.package]
+version = "0.5.5"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+
+# 창·메뉴·설정 쪽(shell)은 크기 우선 (2026-12-12, 마스터님 "빠른 부분 나눠 적용"): 프레임마다 도는 픽셀 계산은 이미 msx-simd·msx-video 에,
+# 에뮬·음원은 msx-core·msx-synth 에 있어 그대로 빠르게(3) 둔다. 잰 값: 1080p 화면 그리기 혼자 291→307 us(+5 %), 일꾼 3 152→166 us — 프레임 16.7 ms 의 2 % 안.
+# 실행 파일 9.67 MB → 8.2 MB. 실기에서 `prof`·`hitch` 가 늘면 이 줄을 지울 것
+[profile.release.package.shell]
+opt-level = "s"

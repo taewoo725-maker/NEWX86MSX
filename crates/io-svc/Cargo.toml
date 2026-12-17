@@ -1,0 +1,11 @@
+# made in Kim.T.W. 수정일 : 2026-11-25
+[package]
+name = "io-svc"
+description = "L4: file service for the reserved IO core. Main core posts read/save requests on a ring, the IO core runs them on a Store (fs::Volume) and returns results + data via ring/buffer pool. Never blocks the main core."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rt-sched = { path = "../rt-sched" }
+fs = { path = "../fs" }

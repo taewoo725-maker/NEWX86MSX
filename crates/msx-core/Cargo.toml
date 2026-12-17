@@ -1,0 +1,23 @@
+# made in Kim.T.W. 수정일 : 2026-12-13
+[package]
+name = "msx-core"
+description = "L3: MSX machine core (pure computation, knows no threads, firmware or OS)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["sc8850"]
+sc8850 = ["msx-synth/sc8850"]
+
+[dependencies]
+msx-types = { path = "../msx-types" }
+rt-sched = { path = "../rt-sched" }
+msx-simd = { path = "../msx-simd" }
+msx-state = { path = "../msx-state" }
+msx-codec = { path = "../msx-codec" }
+msx-synth = { path = "../msx-synth", default-features = false }
+msx-video = { path = "../msx-video" }
+msx-audio = { path = "../msx-audio" }
+
+nanomp3-core = { version = "=0.2.0", default-features = false }

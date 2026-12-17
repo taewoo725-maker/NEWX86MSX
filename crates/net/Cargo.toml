@@ -1,0 +1,11 @@
+# made in Kim.T.W. 수정일 : 2026-12-11
+[package]
+name = "net"
+description = "Network glue: smoltcp IP stack over a Nic trait, implementing msx_core::netcard::NetHost. no_std, no alloc."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+msx-core = { path = "../msx-core", default-features = false }
+smoltcp = { version = "=0.14.0", default-features = false, features = ["medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "socket-dns", "auto-icmp-echo-reply"] }

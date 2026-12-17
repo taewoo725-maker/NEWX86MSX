@@ -1,0 +1,10 @@
+# made in Kim.T.W. 수정일 : 2026-11-28
+[package]
+name = "msx-state"
+description = "L3 base: state save/load field visitor traits (Field/Visit/Prim) shared by the machine core and the chip crates (restructure plan P2)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+msx-types = { path = "../msx-types" }

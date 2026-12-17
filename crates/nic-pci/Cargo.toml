@@ -1,0 +1,10 @@
+# made in Kim.T.W. 수정일 : 2026-11-28
+[package]
+name = "nic-pci"
+description = "PCI wired LAN drivers (Realtek RTL8168/8111 family and RTL8125, Intel e1000/e1000e, virtio-net): polling rings over MMIO + firmware-mapped DMA memory. Pure register/ring logic is host-tested with fake chips; the UEFI glue (take over from firmware, BAR, DMA) is UEFI-only."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hal = { path = "../hal" }

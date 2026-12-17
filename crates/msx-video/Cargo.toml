@@ -1,0 +1,11 @@
+# made in Kim.T.W. 수정일 : 2026-11-28
+[package]
+name = "msx-video"
+description = "L3: video chips (TMS9918A/V9938/V9958 VDP with line rendering, V9990); pure computation (restructure plan P2)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+msx-types = { path = "../msx-types" }
+msx-state = { path = "../msx-state" }

@@ -1,0 +1,947 @@
+// made in Kim.T.W. 수정일 : 2026-12-08
+//! 네트워크 서비스 (N3): 랜카드·IP 스택(`net::Net`)은 **IO 코어**가 돌리고(USB 컨트롤러를 IO 코어가 넘겨받았으므로), MSX 쪽(메인 코어)의 `NetHost` 는
+//! 요청을 IO 코어에 보내고 답을 기다리는 대리자([`NetProxy`])다 — 파일 서비스와 같은 생각이지만 호출이 작고 짧아 **칸이 하나인 동기 요청·답**으로 한다.
+//!
+//! 요청 칸 [`RPC`] 의 상태: `FREE`(메인만 만짐) → 메인이 내용을 쓰고 `REQ` 로 → IO 코어가 처리해 결과를 쓰고 `DONE` 으로 → 메인이 읽고 `FREE`.
+//! 메인이 답을 [`CALL_TIMEOUT_MS`] 안에 못 받으면 `E_HOST` 를 돌려주고 칸은 `REQ` 로 남겨 둔다(IO 코어가 멎은 것 — 그 뒤 호출은 바로 `E_HOST`).
+//! 자주 읽는 망 상태(`NET_*`)와 "알릴 일" 깃발은 칸을 거치지 않고 원자 변수로 공개한다(상태 포트를 읽을 때마다 요청하지 않게).
+
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+
+use io_usb::xhci::{Nic as UsbNic, Xhci};
+use msx_core::netcard::{E_HOST, NET_DOWN, NET_UP, NetHost};
+use net::{Net, NetAux, NetBufs};
+use nic_pci::uefi::PciNic;
+
+use crate::wifisvc::{WifiAp, WifiRt, WifiStatus};
+
+/// 답을 기다리는 최대 시간(ms)
+pub const CALL_TIMEOUT_MS: u64 = 500;
+/// 한 번에 오가는 자료 최대(= 네트워크 카드 자료 창 `DATA_MAX`)
+pub const DATA: usize = 2048;
+
+const FREE: u8 = 0;
+const REQ: u8 = 1;
+const DONE: u8 = 2;
+
+/// IO 코어가 공개하는 인터넷 길의 망 상태(`NET_DOWN`/`NET_SETUP`/`NET_UP`).
+pub(crate) static NET_STATE: AtomicU8 = AtomicU8::new(NET_DOWN as u8);
+/// 유선·무선 각각의 망 상태
+pub(crate) static SIDE_STATE: [AtomicU8; 2] = [AtomicU8::new(NET_DOWN as u8), AtomicU8::new(NET_DOWN as u8)];
+/// 유선·무선이 DHCP 로 받아 쓰는 것: 주소·마스크·게이트웨이·DNS·임대 초 (주소 0 = 없음) — 셸이 설정에 적어 둔다 ([`NetProxy::lease`])
+static LEASE: [[AtomicU32; 5]; 2] = [const { [const { AtomicU32::new(0) }; 5] }; 2];
+
+/// IO 코어: 지금 쓰는 임대를 올린다 (`side` 0 = 유선, 1 = 무선)
+pub(crate) fn publish_lease(side: usize, l: Option<(net::Manual, u32)>) {
+    let v = l.map_or([0; 5], |(a, secs)| {
+        [u32::from_be_bytes(a.ip), u32::from_be_bytes(a.mask), u32::from_be_bytes(a.gw), u32::from_be_bytes(a.dns), secs]
+    });
+    for i in (0..5).rev() {
+        LEASE[side][i].store(v[i], Ordering::Release);
+    }
+}
+/// 셸이 알린 유선(비트 0)·무선(비트 1) 스위치 — IO 코어가 인터넷 길을 고를 때 본다 ([`NetProxy::set_switches`])
+static SWITCHES: AtomicU8 = AtomicU8::new(0);
+/// 무선 스위치를 끈 횟수 (자동 접속이 껐다 켠 것을 알아챔)
+static WIFI_OFFS: AtomicU32 = AtomicU32::new(0);
+/// 지금 인터넷 길이 무선인가 (IO 코어가 씀)
+pub(crate) static ROUTE_WIFI: AtomicBool = AtomicBool::new(false);
+/// MSX 에 보이는 네트워크 카트리지가 무선(x86wifi)인가 (9.0.23 `net_kind_slot(1) >= 0`) — 셸이 [`NetProxy::set_cart`] 로 알림
+static CART_WIFI: AtomicBool = AtomicBool::new(false);
+
+/// (유선 스위치, 무선 스위치)
+pub(crate) fn switches() -> (bool, bool) {
+    let v = SWITCHES.load(Ordering::Relaxed);
+    (v & 1 != 0, v & 2 != 0)
+}
+
+/// 요청이 가는 쪽: 인터넷 길(MSX·시계) · 유선 · 무선
+const SIDE_ROUTE: u8 = 0;
+const SIDE_WIRED: u8 = 1;
+const SIDE_WIFI: u8 = 2;
+/// 무선 접속 상태 사본 (IO 코어가 쓰고 메인이 읽음): 알려짐·켜짐·찾는 중 비트, 단계(16~23), 실패 코드(0~15)
+static WIFI_NOW: AtomicU32 = AtomicU32::new(0);
+const WIFI_KNOWN: u32 = 1 << 31;
+const WIFI_READY: u32 = 1 << 30;
+const WIFI_SCAN: u32 = 1 << 29;
+
+pub(crate) fn publish_wifi(s: &WifiStatus) {
+    let v = WIFI_KNOWN
+        | if s.ready { WIFI_READY } else { 0 }
+        | if s.scanning { WIFI_SCAN } else { 0 }
+        | u32::from(s.step) << 16
+        | u32::from(s.fail_code as u16);
+    WIFI_NOW.store(v, Ordering::Relaxed);
+}
+/// IO 코어가 올리는 "알릴 일이 있음" 깃발 — 메인이 [`crate::Storage::net_event`] 로 가져가며 지운다.
+pub(crate) static NET_EVENT: AtomicBool = AtomicBool::new(false);
+/// 부팅 중 롬에서 F2 — 셸이 무선 네트워크 설정 창을 열어야 함(연 창을 닫으면 셸이 지움, 9.0.23 `net_bootsetup` → `open_net(1)`)
+static BOOT_SETUP: AtomicBool = AtomicBool::new(false);
+/// 붙을 공유기가 정해져 있음 (9.0.23 `net_ssid[0] || net_sv_n`) — 셸이 설정을 읽은 뒤·무선 창에서 접속한 뒤 알림 ([`NetProxy::set_ssid_known`])
+static SSID_SET: AtomicBool = AtomicBool::new(false);
+/// 부팅 때 주소를 기다리는 최대 시간 (ms) — 켤 때 설정 값, F2 설정 화면에서 바꾸면 [`NetProxy::set_boot_wait`]
+static BOOT_WAIT_MS: AtomicU32 = AtomicU32::new(0);
+
+/// 네트워크 창이 보는 상태 한 벌 ([`NetProxy::status`])
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetStatus {
+    /// `NET_DOWN`·`NET_SETUP`·`NET_UP`
+    pub state: i32,
+    /// 케이블 연결
+    pub link: bool,
+    /// 주소를 가짐
+    pub has_ip: bool,
+    /// 받은·보낸 프레임 수
+    pub rx_frames: u32,
+    pub tx_frames: u32,
+    /// IP·마스크·게이트웨이·DNS1·DNS2 (주소가 없으면 0)
+    pub info: [u8; 20],
+    /// 수동 주소로 돌고 있음
+    pub manual: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Op {
+    None,
+    GetIpinfo,
+    DnsStart,
+    DnsResult,
+    DnsCancel,
+    TcpOpen,
+    TcpClose,
+    TcpState,
+    TcpSend,
+    TcpRecv,
+    TcpFlush,
+    TcpInfo,
+    UdpOpen,
+    UdpClose,
+    UdpState,
+    UdpSend,
+    UdpRecv,
+    EchoSend,
+    EchoRecv,
+    /// 주소 설정 바꾸기 (`flag` = 수동, `manual` = 주소)
+    SetConfig,
+    /// 다시 연결 (DHCP 처음부터)
+    Renew,
+    /// 상태 한 벌 (`status`)
+    Status,
+    /// 무선: 상태·공유기 목록 한 줄·찾기·접속·끊기
+    WifiStatus,
+    WifiAp,
+    WifiScan,
+    WifiConnect,
+    WifiDisconnect,
+}
+
+/// 요청 하나(입력 + 결과). 자료 창 `data` 는 입력(보낼 자료·이름)과 출력(받은 자료)에 같이 쓴다.
+struct Call {
+    op: Op,
+    side: u8,
+    h: u8,
+    flag: bool, // push / abort
+    flags: u8,
+    ttl: u8,
+    lport: u16,
+    rport: u16,
+    id: u16,
+    seq: u16,
+    len: u16, // 입력 자료 길이 / 받을 최대 길이 / PING 자료 길이
+    ip: [u8; 4],
+    data: [u8; DATA],
+    // 결과
+    rc: i32,
+    handle: u8,
+    state: u8,
+    reason: u8,
+    rx_avail: u16,
+    tx_free: u16,
+    got: i32,
+    ipinfo: [u8; 20],
+    dns_status: u8,
+    dns_err: u8,
+    out_ip: [u8; 4],
+    out_port: u16,
+    info8: [u8; 8],
+    echo: [u8; 11],
+    count: u8,
+    oldest: u16,
+    manual: net::Manual,
+    status: NetStatus,
+    wstat: WifiStatus,
+    wap: WifiAp,
+}
+
+impl Call {
+    const fn new() -> Self {
+        Call {
+            op: Op::None,
+            side: SIDE_ROUTE,
+            h: 0,
+            flag: false,
+            flags: 0,
+            ttl: 0,
+            lport: 0,
+            rport: 0,
+            id: 0,
+            seq: 0,
+            len: 0,
+            ip: [0; 4],
+            data: [0; DATA],
+            rc: 0,
+            handle: 0,
+            state: 0,
+            reason: 0,
+            rx_avail: 0,
+            tx_free: 0,
+            got: 0,
+            ipinfo: [0; 20],
+            dns_status: 0,
+            dns_err: 0,
+            out_ip: [0; 4],
+            out_port: 0,
+            info8: [0; 8],
+            echo: [0; 11],
+            count: 0,
+            oldest: 0,
+            manual: net::Manual { ip: [0; 4], mask: [0; 4], gw: [0; 4], dns: [0; 4] },
+            status: NetStatus { state: 0, link: false, has_ip: false, rx_frames: 0, tx_frames: 0, info: [0; 20], manual: false },
+            wstat: WifiStatus { ready: false, fail: 0, state: 0, step: 0, fail_code: 0, scanning: false, ap_count: 0, tx: 0, rx: 0, ssid: [0; 33], ssid_len: 0, rssi: 0 },
+            wap: WifiAp { ssid: [0; 33], ssid_len: 0, rssi: 0, sec: 0, chan: 0 },
+        }
+    }
+}
+
+struct Rpc {
+    state: AtomicU8,
+    call: UnsafeCell<Call>,
+}
+
+// SAFETY: `call` 은 `state` 가 정한 한쪽만 만진다(FREE·DONE = 메인, REQ = IO 코어). 넘기는 지점은 `state` 의 Release 저장 → Acquire 읽기로 이어진다.
+unsafe impl Sync for Rpc {}
+
+static RPC: Rpc = Rpc { state: AtomicU8::new(FREE), call: UnsafeCell::new(Call::new()) };
+
+/// IO 코어가 반복마다 부른다: 요청이 와 있으면 처리해서 답한다.
+pub(crate) fn serve(wired: Option<&mut Net<'static>>, wnet: Option<&mut Net<'static>>, route_wifi: bool, wifi: Option<&mut WifiRt>) {
+    if RPC.state.load(Ordering::Acquire) != REQ {
+        return;
+    }
+    // SAFETY: 상태가 REQ 인 동안 칸은 IO 코어(여기) 것이다.
+    let c = unsafe { &mut *RPC.call.get() };
+    let to_wifi = match c.side {
+        SIDE_WIRED => false,
+        SIDE_WIFI => true,
+        _ => route_wifi,
+    };
+    let net = if to_wifi { wnet } else { wired };
+    match c.op {
+        Op::WifiStatus | Op::WifiAp | Op::WifiScan | Op::WifiConnect | Op::WifiDisconnect => exec_wifi(wifi, c),
+        _ => match net {
+            Some(n) => exec(n, c),
+            None => c.rc = i32::from(E_HOST),
+        },
+    }
+    RPC.state.store(DONE, Ordering::Release);
+}
+
+fn exec(n: &mut Net<'static>, c: &mut Call) {
+    let l = usize::from(c.len).min(DATA);
+    c.rc = match c.op {
+        Op::None | Op::WifiStatus | Op::WifiAp | Op::WifiScan | Op::WifiConnect | Op::WifiDisconnect => 0,
+        Op::GetIpinfo => n.get_ipinfo(&mut c.ipinfo),
+        Op::DnsStart => n.dns_start(&c.data[..l]),
+        Op::DnsResult => n.dns_result(&mut c.dns_status, &mut c.out_ip, &mut c.dns_err),
+        Op::DnsCancel => n.dns_cancel(),
+        Op::TcpOpen => n.tcp_open(c.lport, &c.ip, c.rport, c.flags, &mut c.handle),
+        Op::TcpClose => n.tcp_close(c.h, c.flag),
+        Op::TcpState => n.tcp_state(c.h, &mut c.state, &mut c.rx_avail, &mut c.tx_free, &mut c.reason),
+        Op::TcpSend => {
+            let mut acc = 0;
+            let r = n.tcp_send(c.h, &c.data[..l], c.flag, &mut acc);
+            c.got = acc;
+            r
+        }
+        Op::TcpRecv => {
+            let mut got = 0;
+            let r = n.tcp_recv(c.h, &mut c.data[..l], &mut got);
+            c.got = got;
+            r
+        }
+        Op::TcpFlush => n.tcp_flush(c.h),
+        Op::TcpInfo => n.tcp_info(c.h, &mut c.info8),
+        Op::UdpOpen => n.udp_open(c.lport, &mut c.handle),
+        Op::UdpClose => n.udp_close(c.h),
+        Op::UdpState => n.udp_state(c.h, &mut c.count, &mut c.oldest, &mut c.rx_avail),
+        Op::UdpSend => n.udp_send(c.h, &c.ip, c.rport, &c.data[..l]),
+        Op::UdpRecv => {
+            let mut got = 0;
+            let r = n.udp_recv(c.h, &mut c.data[..l], &mut c.out_ip, &mut c.out_port, &mut got);
+            c.got = got;
+            r
+        }
+        Op::EchoSend => n.echo_send(&c.ip, c.ttl, c.id, c.seq, c.len),
+        Op::EchoRecv => n.echo_recv(&mut c.echo),
+        Op::SetConfig => {
+            n.set_config(c.flag.then_some(c.manual));
+            0
+        }
+        Op::Renew => {
+            n.renew();
+            0
+        }
+        Op::Status => {
+            let (link, has_ip, rx, tx) = n.diag();
+            c.status = NetStatus { state: n.net_state(), link, has_ip, rx_frames: rx, tx_frames: tx, info: if has_ip { n.ipinfo() } else { [0; 20] }, manual: n.config().is_some() };
+            0
+        }
+    };
+}
+
+/// 무선 제어: 무선이 안 켜져 있으면 -1
+fn exec_wifi(w: Option<&mut WifiRt>, c: &mut Call) {
+    let l = usize::from(c.len).min(DATA);
+    c.rc = match c.op {
+        Op::WifiStatus => w.map_or(-1, |w| {
+            c.wstat = w.status();
+            0
+        }),
+        Op::WifiAp => w.map_or(-1, |w| match w.ap(usize::from(c.h)) {
+            Some(a) => {
+                c.wap = a;
+                0
+            }
+            None => -2,
+        }),
+        Op::WifiScan => w.map_or(-1, |w| if w.scan() { 0 } else { -2 }),
+        Op::WifiConnect => w.map_or(-1, |w| {
+            // 자료 창: [SSID 길이][SSID][암호]
+            let sl = usize::from(c.data[0]).min(32);
+            let (ssid, pass) = (&c.data[1..1 + sl], &c.data[1 + sl..l.max(1 + sl)]);
+            if w.connect(ssid, pass) { 0 } else { -2 }
+        }),
+        Op::WifiDisconnect => w.map_or(-1, |w| {
+            w.disconnect();
+            0
+        }),
+        _ => -1,
+    };
+}
+
+/// IO 코어 쪽 랜카드 손잡이: `Net` 이 부르는 `net::Nic` 를 IO 코어가 가진 컨트롤러·USB 랜으로 이어 준다.
+/// 포인터는 IO 코어가 **한 걸음 동안만** 맞춰 두고(`set`) 끝나면 비운다(`clear`) — 같은 코어의 그 걸음 안에서만 쓰이므로 다른 `&mut` 와 겹치지 않는다(`VolLend` 와 같은 방식).
+pub(crate) struct IoNic {
+    x: *mut Xhci,
+    nic: *mut UsbNic,
+    /// PCI 랜카드(USB 랜 대신) — 컨트롤러 없이 레지스터·메모리만 만진다
+    pci: *mut PciNic,
+    /// 무선랜(QCA9377) — 켜졌으면 USB·PCI 랜 대신
+    wifi: *mut WifiRt,
+    mac: [u8; 6],
+    /// 사용자가 끈 쪽: 보내지 않고, 받은 것은 버리고, 링크 없음으로 보인다 (마스터님 2026-12-08 "off 면 아무 동작도 하면 안 됨")
+    off: bool,
+}
+
+impl IoNic {
+    pub(crate) const fn new(mac: [u8; 6]) -> Self {
+        Self { x: core::ptr::null_mut(), nic: core::ptr::null_mut(), pci: core::ptr::null_mut(), wifi: core::ptr::null_mut(), mac, off: true }
+    }
+    /// 끄고 켠다. 바뀌었으면 `true`
+    pub(crate) fn set_off(&mut self, off: bool) -> bool {
+        core::mem::replace(&mut self.off, off) != off
+    }
+    pub(crate) fn set(&mut self, x: &mut Xhci, nic: &mut UsbNic) {
+        self.x = x;
+        self.nic = nic;
+    }
+    pub(crate) fn set_pci(&mut self, nic: &mut PciNic) {
+        self.pci = nic;
+    }
+    pub(crate) fn set_wifi(&mut self, w: &mut WifiRt) {
+        self.wifi = w;
+    }
+    pub(crate) fn clear(&mut self) {
+        self.x = core::ptr::null_mut();
+        self.nic = core::ptr::null_mut();
+        self.pci = core::ptr::null_mut();
+        self.wifi = core::ptr::null_mut();
+    }
+}
+
+impl net::Nic for IoNic {
+    fn mac(&self) -> [u8; 6] {
+        self.mac
+    }
+    fn link(&mut self) -> bool {
+        if self.off {
+            return false;
+        }
+        if !self.wifi.is_null() {
+            // SAFETY: `set_wifi` 가 이번 걸음에 방금 만든 `&mut` 에서 얻은 포인터이고 걸음이 끝나면 `clear` 된다(널이 아니면 살아 있음).
+            return unsafe { net::Nic::link(&mut *self.wifi) };
+        }
+        if !self.pci.is_null() {
+            // SAFETY: `set_pci` 가 이번 걸음에 방금 만든 `&mut` 에서 얻은 포인터이고 걸음이 끝나면 `clear` 된다(널이 아니면 살아 있음).
+            return unsafe { (*self.pci).link() };
+        }
+        if self.x.is_null() || self.nic.is_null() {
+            return false;
+        }
+        // SAFETY: `set` 이 이번 걸음에 방금 만든 `&mut` 에서 얻은 포인터이고 걸음이 끝나면 `clear` 된다(널이 아니면 살아 있음).
+        unsafe { (*self.nic).link(&mut *self.x) }
+    }
+    fn tx(&mut self, frame: &[u8]) -> bool {
+        if self.off {
+            return false;
+        }
+        if !self.wifi.is_null() {
+            // SAFETY: 위와 같다.
+            return unsafe { net::Nic::tx(&mut *self.wifi, frame) };
+        }
+        if !self.pci.is_null() {
+            // SAFETY: 위와 같다.
+            return unsafe { (*self.pci).send(frame) };
+        }
+        if self.x.is_null() || self.nic.is_null() {
+            return false;
+        }
+        // SAFETY: 위와 같다.
+        unsafe { (*self.nic).send(&mut *self.x, frame) }
+    }
+    fn rx(&mut self, buf: &mut [u8]) -> usize {
+        let n = self.recv(buf);
+        if self.off { 0 } else { n } // 꺼진 쪽도 랜카드의 받기 칸은 비운다
+    }
+}
+
+impl IoNic {
+    fn recv(&mut self, buf: &mut [u8]) -> usize {
+        if !self.wifi.is_null() {
+            // SAFETY: 위와 같다.
+            return unsafe { net::Nic::rx(&mut *self.wifi, buf) };
+        }
+        if !self.pci.is_null() {
+            // SAFETY: 위와 같다.
+            return unsafe { (*self.pci).recv(buf) };
+        }
+        if self.x.is_null() || self.nic.is_null() {
+            return 0;
+        }
+        // SAFETY: 위와 같다.
+        unsafe { (*self.nic).recv(&mut *self.x, buf) }
+    }
+}
+
+/// `Net` 이 쓰는 큰 메모리(UEFI 에서 0 으로 채운 페이지에 놓는다 — `NetBufs` 는 0 이 유효).
+pub(crate) struct NetMem {
+    pub(crate) bufs: NetBufs,
+    pub(crate) aux: NetAux<'static>,
+    pub(crate) ionic: IoNic,
+}
+
+/// 메인 코어(MSX)가 쓰는 `NetHost` — 요청을 IO 코어에 넘기고 답을 기다린다.
+pub struct NetProxy {
+    ticks_per_ms: u64,
+    /// 부팅 중 롬 기다리기 (9.0.23 `net_bootwait` — 무선 카트리지면 안내 화면·F2·롬 화면 줄)
+    bw: msx_core::netboot::BootWait,
+    /// 이 손잡이의 요청이 가는 쪽 (`SIDE_*`)
+    side: u8,
+    wired: Option<WiredCard>,
+    wifi: Option<(&'static str, [u8; 6])>,
+}
+
+/// 켜진 유선 랜카드
+#[derive(Clone, Copy)]
+pub(crate) struct WiredCard {
+    pub(crate) chip: &'static str,
+    pub(crate) mac: [u8; 6],
+    /// PCI 카드(아니면 USB 랜)
+    pub(crate) pci: bool,
+}
+
+impl NetProxy {
+    pub(crate) fn new(ticks_per_us: u64, boot_wait_ms: u32, wired: Option<WiredCard>, wifi: Option<(&'static str, [u8; 6])>) -> Self {
+        BOOT_WAIT_MS.store(boot_wait_ms, Ordering::Relaxed);
+        Self { ticks_per_ms: ticks_per_us.max(1) * 1000, bw: msx_core::netboot::BootWait::new(), side: SIDE_ROUTE, wired, wifi }
+    }
+
+    /// MSX 에 보이는 네트워크 카트리지 종류(무선 x86wifi = `true`) — 부팅 중 롬 기다리기가 본다
+    pub fn set_cart(wifi_cart: bool) {
+        CART_WIFI.store(wifi_cart, Ordering::Relaxed);
+    }
+
+    /// 사용자 스위치를 IO 코어에 알린다 (기다리지 않음) — 인터넷은 켜진 쪽 가운데 유선 먼저
+    pub fn set_switches(wired_on: bool, wifi_on: bool) {
+        let old = SWITCHES.swap(u8::from(wired_on) | u8::from(wifi_on) << 1, Ordering::Relaxed);
+        if old & 2 != 0 && !wifi_on {
+            WIFI_OFFS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// 지금까지 무선 스위치를 끈 횟수
+    pub fn wifi_offs() -> u32 {
+        WIFI_OFFS.load(Ordering::Relaxed)
+    }
+
+    /// 붙을 공유기가 정해져 있는지 (설정의 `NetSSID`, 무선 창에서 접속하면 `true`) — 부팅 중 롬 기다리기가 본다
+    pub fn set_ssid_known(on: bool) {
+        SSID_SET.store(on, Ordering::Relaxed);
+    }
+
+    /// 롬이 부팅 중 F2 로 무선 네트워크 설정 창을 부탁했나 (셸이 창을 연 뒤 닫으면 [`NetProxy::boot_setup_closed`])
+    pub fn boot_setup_pending() -> bool {
+        BOOT_SETUP.load(Ordering::Relaxed)
+    }
+
+    /// F2 로 연 설정 창을 닫았다 — 롬 기다리기가 이제부터 주소를 기다린다
+    pub fn boot_setup_closed() {
+        BOOT_SETUP.store(false, Ordering::Relaxed);
+    }
+
+    /// 부팅 때 주소를 기다리는 시간을 바꾼다 (F2 설정 화면 — 기계가 첫 손잡이를 빌려 가 있어도 바로 반영)
+    pub fn set_boot_wait(ms: u32) {
+        BOOT_WAIT_MS.store(ms, Ordering::Relaxed);
+    }
+
+    /// 같은 요청 칸을 쓰는 두 번째 손잡이 — 기계가 첫 손잡이를 빌려 가 있는 동안 셸(네트워크 창·NTP)이 쓴다.
+    /// 둘 다 메인 코어에서만, 한 번에 한 요청씩 부르므로(동기 요청·답) 칸이 겹치지 않는다. 부팅 기다리기(`boot_wait`)는 하지 않는다.
+    pub fn sibling(&self) -> NetProxy {
+        self.to_side(self.side)
+    }
+
+    fn to_side(&self, side: u8) -> NetProxy {
+        Self { ticks_per_ms: self.ticks_per_ms, bw: msx_core::netboot::BootWait::new(), side, wired: self.wired, wifi: self.wifi }
+    }
+
+    /// 유선만 보는 손잡이 (유선 네트워크 창). 유선 랜카드가 없으면 `None`
+    pub fn wired_side(&self) -> Option<NetProxy> {
+        self.wired.map(|_| self.to_side(SIDE_WIRED))
+    }
+
+    /// 무선만 보는 손잡이 (무선 네트워크 창·자동 접속). 무선랜이 없으면 `None`
+    pub fn wifi_side(&self) -> Option<NetProxy> {
+        self.wifi.map(|_| self.to_side(SIDE_WIFI))
+    }
+
+    /// DHCP 로 받아 쓰는 것과 임대 초 (`wifi` = 무선 쪽). 요청 칸을 쓰지 않고 바로 읽는다
+    pub fn lease(wifi: bool) -> Option<(net::Manual, u32)> {
+        let v: [u32; 5] = core::array::from_fn(|i| LEASE[usize::from(wifi)][i].load(Ordering::Acquire));
+        let a = |i: usize| v[i].to_be_bytes();
+        (v[0] != 0).then(|| (net::Manual { ip: a(0), mask: a(1), gw: a(2), dns: a(3) }, v[4]))
+    }
+
+    /// 유선 랜카드가 켜졌나
+    pub fn has_wired(&self) -> bool {
+        self.wired.is_some()
+    }
+
+    /// 이 손잡이가 가리키는 쪽이 무선인가
+    fn on_wifi(&self) -> bool {
+        match self.side {
+            SIDE_WIRED => false,
+            SIDE_WIFI => true,
+            _ => ROUTE_WIFI.load(Ordering::Relaxed),
+        }
+    }
+
+    /// 랜카드 칩 이름 ("Realtek RTL8152/8153"·"ASIX AX88179"·"USB CDC-ECM"·PCI 카드는 "Realtek RTL8111/8168/8411" 등)
+    pub fn chip(&self) -> &'static str {
+        if self.on_wifi() { self.wifi.map_or("", |w| w.0) } else { self.wired.map_or("", |w| w.chip) }
+    }
+
+    /// 유선 랜카드가 PCI 카드인가(아니면 USB 랜)
+    pub fn is_pci(&self) -> bool {
+        self.wired.is_some_and(|w| w.pci)
+    }
+
+    pub fn mac(&self) -> [u8; 6] {
+        if self.on_wifi() { self.wifi.map_or([0; 6], |w| w.1) } else { self.wired.map_or([0; 6], |w| w.mac) }
+    }
+
+    /// 상태 한 벌 (IO 코어가 답하지 않거나 그쪽 랜카드가 없으면 `None`)
+    pub fn status(&mut self) -> Option<NetStatus> {
+        self.call(Op::Status, |_| {}, |c| (c.rc, c.status)).ok().filter(|r| r.0 == 0).map(|r| r.1)
+    }
+
+    /// 주소 설정을 바꾼다 (`Some` = 수동, `None` = DHCP — 9.0.23 `uefi_net_config`). 바로 쓰인다. 보냈으면 `true`
+    pub fn set_config(&mut self, m: Option<net::Manual>) -> bool {
+        self.call(
+            Op::SetConfig,
+            |c| {
+                c.flag = m.is_some();
+                if let Some(m) = m {
+                    c.manual = m;
+                }
+            },
+            |_| (),
+        )
+        .is_ok()
+    }
+
+    /// 다시 연결 (주소를 버리고 DHCP 처음부터, 수동이면 같은 주소를 다시). 보냈으면 `true`
+    pub fn renew(&mut self) -> bool {
+        self.call(Op::Renew, |_| {}, |_| ()).is_ok()
+    }
+
+    // ---------------------------------------------------------------- 무선 제어 (무선이 안 켜져 있으면 모두 실패/`None`)
+
+    /// 무선 상태 한 벌
+    pub fn wifi_status(&mut self) -> Option<WifiStatus> {
+        self.call(Op::WifiStatus, |_| {}, |c| (c.rc, c.wstat)).ok().filter(|r| r.0 == 0).map(|r| r.1)
+    }
+
+    /// 마지막으로 알려진 접속 상태 `(켜짐, 단계, 실패 코드, 찾는 중)` — IO 코어에 묻지 않고 **기다리지 않는다**.
+    /// 아직 한 번도 알려지지 않았으면 `None`
+    pub fn wifi_peek(&self) -> Option<(bool, u8, i16, bool)> {
+        let v = WIFI_NOW.load(Ordering::Relaxed);
+        (v & WIFI_KNOWN != 0).then_some((v & WIFI_READY != 0, (v >> 16) as u8, v as u16 as i16, v & WIFI_SCAN != 0))
+    }
+
+    /// 찾은 공유기 `i` 번째
+    pub fn wifi_ap(&mut self, i: u8) -> Option<WifiAp> {
+        self.call(Op::WifiAp, |c| c.h = i, |c| (c.rc, c.wap)).ok().filter(|r| r.0 == 0).map(|r| r.1)
+    }
+
+    /// 주변 공유기 찾기를 시작한다
+    pub fn wifi_scan(&mut self) -> bool {
+        self.call(Op::WifiScan, |_| {}, |c| c.rc).is_ok_and(|r| r == 0)
+    }
+
+    /// 공유기에 접속한다(WPA2-PSK, 암호 8~63 자). 요청을 받았으면 `true` — 진행은 `wifi_status` 로 본다
+    pub fn wifi_connect(&mut self, ssid: &[u8], pass: &[u8]) -> bool {
+        if ssid.is_empty() || ssid.len() > 32 || 1 + ssid.len() + pass.len() > DATA {
+            return false;
+        }
+        self.call(
+            Op::WifiConnect,
+            |c| {
+                c.data[0] = ssid.len() as u8;
+                c.data[1..1 + ssid.len()].copy_from_slice(ssid);
+                c.data[1 + ssid.len()..1 + ssid.len() + pass.len()].copy_from_slice(pass);
+                c.len = (1 + ssid.len() + pass.len()) as u16;
+            },
+            |c| c.rc,
+        )
+        .is_ok_and(|r| r == 0)
+    }
+
+    /// 무선 접속을 끊는다(칩은 켜 둠)
+    pub fn wifi_disconnect(&mut self) -> bool {
+        self.call(Op::WifiDisconnect, |_| {}, |c| c.rc).is_ok_and(|r| r == 0)
+    }
+
+    /// 무선랜이 켜졌나 (유선과 함께 돌 수 있음)
+    pub fn is_wifi(&self) -> bool {
+        self.wifi.is_some()
+    }
+
+    /// 요청 하나: `fill` 로 입력을 채우고 보내 답을 기다린 뒤 `take` 로 결과를 읽는다. 답이 없으면 `Err(E_HOST)`.
+    fn call<R>(&mut self, op: Op, fill: impl FnOnce(&mut Call), take: impl FnOnce(&Call) -> R) -> Result<R, i32> {
+        if RPC.state.load(Ordering::Acquire) != FREE {
+            return Err(i32::from(E_HOST)); // 앞 요청에 IO 코어가 답을 안 함
+        }
+        // SAFETY: FREE 인 동안 칸은 메인(여기) 것이다.
+        let c = unsafe { &mut *RPC.call.get() };
+        *c = Call::new();
+        c.op = op;
+        c.side = self.side;
+        fill(c);
+        RPC.state.store(REQ, Ordering::Release);
+        let end = hal::time::tsc() + CALL_TIMEOUT_MS * self.ticks_per_ms;
+        while RPC.state.load(Ordering::Acquire) != DONE {
+            if hal::time::tsc() > end {
+                return Err(i32::from(E_HOST));
+            }
+            core::hint::spin_loop();
+        }
+        // SAFETY: DONE 이 되었으니 칸은 다시 메인 것이다.
+        let c = unsafe { &*RPC.call.get() };
+        let r = take(c);
+        RPC.state.store(FREE, Ordering::Release);
+        Ok(r)
+    }
+}
+
+fn put(c: &mut Call, data: &[u8]) {
+    let n = data.len().min(DATA);
+    c.data[..n].copy_from_slice(&data[..n]);
+    c.len = n as u16;
+}
+
+impl NetHost for NetProxy {
+    fn net_state(&mut self) -> i32 {
+        i32::from(match self.side {
+            SIDE_WIRED => SIDE_STATE[0].load(Ordering::Relaxed),
+            SIDE_WIFI => SIDE_STATE[1].load(Ordering::Relaxed),
+            _ => NET_STATE.load(Ordering::Relaxed),
+        })
+    }
+
+    fn get_ipinfo(&mut self, out: &mut [u8; 20]) -> i32 {
+        self.call(Op::GetIpinfo, |_| {}, |c| (c.rc, c.ipinfo)).map_or_else(
+            |e| e,
+            |(rc, v)| {
+                if rc == 0 {
+                    *out = v;
+                }
+                rc
+            },
+        )
+    }
+
+    fn dns_start(&mut self, name: &[u8]) -> i32 {
+        self.call(Op::DnsStart, |c| put(c, name), |c| c.rc).unwrap_or_else(|e| e)
+    }
+
+    fn dns_result(&mut self, status: &mut u8, ip: &mut [u8; 4], err: &mut u8) -> i32 {
+        match self.call(Op::DnsResult, |_| {}, |c| (c.rc, c.dns_status, c.out_ip, c.dns_err)) {
+            Ok((rc, s, i, e)) => {
+                if rc == 0 {
+                    (*status, *ip, *err) = (s, i, e);
+                }
+                rc
+            }
+            Err(e) => e,
+        }
+    }
+
+    fn dns_cancel(&mut self) -> i32 {
+        self.call(Op::DnsCancel, |_| {}, |c| c.rc).unwrap_or_else(|e| e)
+    }
+
+    fn tcp_open(&mut self, lport: u16, rip: &[u8; 4], rport: u16, flags: u8, handle: &mut u8) -> i32 {
+        let r = self.call(
+            Op::TcpOpen,
+            |c| {
+                c.lport = lport;
+                c.ip = *rip;
+                c.rport = rport;
+                c.flags = flags;
+            },
+            |c| (c.rc, c.handle),
+        );
+        match r {
+            Ok((rc, h)) => {
+                if rc == 0 {
+                    *handle = h;
+                }
+                rc
+            }
+            Err(e) => e,
+        }
+    }
+
+    fn tcp_close(&mut self, handle: u8, abort: bool) -> i32 {
+        self.call(
+            Op::TcpClose,
+            |c| {
+                c.h = handle;
+                c.flag = abort;
+            },
+            |c| c.rc,
+        )
+        .unwrap_or_else(|e| e)
+    }
+
+    fn tcp_state(&mut self, handle: u8, state: &mut u8, rx_avail: &mut u16, tx_free: &mut u16, reason: &mut u8) -> i32 {
+        match self.call(Op::TcpState, |c| c.h = handle, |c| (c.rc, c.state, c.rx_avail, c.tx_free, c.reason)) {
+            Ok((rc, s, a, f, r)) => {
+                if rc == 0 {
+                    (*state, *rx_avail, *tx_free, *reason) = (s, a, f, r);
+                }
+                rc
+            }
+            Err(e) => e,
+        }
+    }
+
+    fn tcp_send(&mut self, handle: u8, data: &[u8], push: bool, accepted: &mut i32) -> i32 {
+        *accepted = 0;
+        let r = self.call(
+            Op::TcpSend,
+            |c| {
+                c.h = handle;
+                c.flag = push;
+                put(c, data);
+            },
+            |c| (c.rc, c.got),
+        );
+        match r {
+            Ok((rc, g)) => {
+                *accepted = g;
+                rc
+            }
+            Err(e) => e,
+        }
+    }
+
+    fn tcp_recv(&mut self, handle: u8, dst: &mut [u8], got: &mut i32) -> i32 {
+        *got = 0;
+        let max = dst.len().min(DATA);
+        let r = self.call(
+            Op::TcpRecv,
+            |c| {
+                c.h = handle;
+                c.len = max as u16;
+            },
+            |c| {
+                let n = (c.got.max(0) as usize).min(max);
+                dst[..n].copy_from_slice(&c.data[..n]);
+                (c.rc, c.got)
+            },
+        );
+        match r {
+            Ok((rc, g)) => {
+                *got = g;
+                rc
+            }
+            Err(e) => e,
+        }
+    }
+
+    fn tcp_flush(&mut self, handle: u8) -> i32 {
+        self.call(Op::TcpFlush, |c| c.h = handle, |c| c.rc).unwrap_or_else(|e| e)
+    }
+
+    fn tcp_info(&mut self, handle: u8, out: &mut [u8; 8]) -> i32 {
+        match self.call(Op::TcpInfo, |c| c.h = handle, |c| (c.rc, c.info8)) {
+            Ok((rc, v)) => {
+                if rc == 0 {
+                    *out = v;
+                }
+                rc
+            }
+            Err(e) => e,
+        }
+    }
+
+    fn udp_open(&mut self, lport: u16, handle: &mut u8) -> i32 {
+        match self.call(Op::UdpOpen, |c| c.lport = lport, |c| (c.rc, c.handle)) {
+            Ok((rc, h)) => {
+                if rc == 0 {
+                    *handle = h;
+                }
+                rc
+            }
+            Err(e) => e,
+        }
+    }
+
+    fn udp_close(&mut self, handle: u8) -> i32 {
+        self.call(Op::UdpClose, |c| c.h = handle, |c| c.rc).unwrap_or_else(|e| e)
+    }
+
+    fn udp_state(&mut self, handle: u8, count: &mut u8, oldest: &mut u16, lport: &mut u16) -> i32 {
+        match self.call(Op::UdpState, |c| c.h = handle, |c| (c.rc, c.count, c.oldest, c.rx_avail)) {
+            Ok((rc, n, o, l)) => {
+                if rc == 0 {
+                    (*count, *oldest, *lport) = (n, o, l);
+                }
+                rc
+            }
+            Err(e) => e,
+        }
+    }
+
+    fn udp_send(&mut self, handle: u8, rip: &[u8; 4], rport: u16, data: &[u8]) -> i32 {
+        self.call(
+            Op::UdpSend,
+            |c| {
+                c.h = handle;
+                c.ip = *rip;
+                c.rport = rport;
+                put(c, data);
+            },
+            |c| c.rc,
+        )
+        .unwrap_or_else(|e| e)
+    }
+
+    fn udp_recv(&mut self, handle: u8, dst: &mut [u8], srcip: &mut [u8; 4], srcport: &mut u16, got: &mut i32) -> i32 {
+        let max = dst.len().min(DATA);
+        let r = self.call(
+            Op::UdpRecv,
+            |c| {
+                c.h = handle;
+                c.len = max as u16;
+            },
+            |c| {
+                let n = (c.got.max(0) as usize).min(max);
+                dst[..n].copy_from_slice(&c.data[..n]);
+                (c.rc, c.got, c.out_ip, c.out_port)
+            },
+        );
+        match r {
+            Ok((rc, g, ip, port)) => {
+                if rc == 0 {
+                    (*got, *srcip, *srcport) = (g, ip, port);
+                }
+                rc
+            }
+            Err(e) => e,
+        }
+    }
+
+    fn echo_send(&mut self, rip: &[u8; 4], ttl: u8, id: u16, seq: u16, len: u16) -> i32 {
+        self.call(
+            Op::EchoSend,
+            |c| {
+                c.ip = *rip;
+                c.ttl = ttl;
+                c.id = id;
+                c.seq = seq;
+                c.len = len;
+            },
+            |c| c.rc,
+        )
+        .unwrap_or_else(|e| e)
+    }
+
+    fn echo_recv(&mut self, out: &mut [u8; 11]) -> i32 {
+        match self.call(Op::EchoRecv, |_| {}, |c| (c.rc, c.echo)) {
+            Ok((rc, v)) => {
+                if rc == 0 {
+                    *out = v;
+                }
+                rc
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// 부팅 중 롬(INIT)의 "계속 기다릴까?" (9.0.23 `net_bootwait`: 무선 카트리지만, 주소를 받거나 시간(`NetBootWait`)이 다 될 때까지, 안내 화면·F2 3 초·롬 화면 줄).
+    /// 이 대리자가 있다는 것은 그 카트리지 쪽(유선 또는 무선) 네트워크가 켜져 있다는 뜻이다 (꺼져 있으면 셸이 호스트를 달지 않음)
+    fn boot_wait(&mut self, start: bool) -> i32 {
+        let online = NET_STATE.load(Ordering::Relaxed) == NET_UP as u8;
+        let wifi_cart = CART_WIFI.load(Ordering::Relaxed);
+        let has_wifi = crate::wifisvc::is_active();
+        let i = msx_core::netboot::BwIn {
+            now: hal::time::tsc() / self.ticks_per_ms,
+            wifi_cart,
+            wired_on: !wifi_cart,
+            wifi_on: wifi_cart,
+            wait_ms: u64::from(BOOT_WAIT_MS.load(Ordering::Relaxed)),
+            online,
+            has_wifi,
+            wifi_unusable: i8::from(wifi_cart && !has_wifi),
+            ssid_set: SSID_SET.load(Ordering::Relaxed),
+            setup_open: BOOT_SETUP.load(Ordering::Relaxed),
+        };
+        self.bw.ask(start, &i)
+    }
+
+    /// 롬 화면에 찍을 줄 (9.0.23 `net_boottext`)
+    fn boot_text(&mut self, buf: &mut [u8]) -> i32 {
+        self.bw.text(buf)
+    }
+
+    /// 부팅 중 F2 (9.0.23 `net_bootsetup`): 무선 카트리지면 셸에 무선 네트워크 설정 창을 부탁한다
+    fn boot_setup(&mut self) {
+        if self.bw.setup(CART_WIFI.load(Ordering::Relaxed)) {
+            BOOT_SETUP.store(true, Ordering::Relaxed);
+        }
+    }
+}

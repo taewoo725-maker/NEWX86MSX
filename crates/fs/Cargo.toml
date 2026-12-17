@@ -1,0 +1,9 @@
+# made in Kim.T.W. 수정일 : 2026-11-24
+[package]
+name = "fs"
+description = "Read-only FAT12/16/32 (+ LFN) and exFAT over a sector-reader trait. no_std, no alloc, forbid(unsafe). Used by the own-USB-stack track (IO1-5) instead of the firmware's EFI_FILE."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

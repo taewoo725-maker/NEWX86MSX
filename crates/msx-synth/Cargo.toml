@@ -1,0 +1,14 @@
+# made in Kim.T.W. 수정일 : 2026-12-11
+[package]
+name = "msx-synth"
+description = "L3: MIDI sound modules (GM SoundFont synth, MT-32/CM-32L, SC-55); pure computation (restructure plan P2)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["sc8850"]
+sc8850 = []
+
+[dependencies]
+msx-types = { path = "../msx-types" }

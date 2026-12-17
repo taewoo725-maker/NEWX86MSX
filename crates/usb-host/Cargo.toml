@@ -1,0 +1,9 @@
+# made in Kim.T.W. 수정일 : 2026-11-24
+[package]
+name = "usb-host"
+description = "IO1: USB host logic without hardware access — xHCI TRB rings/event ring, Bulk-Only Transport (CBW/CSW), SCSI commands. Pure computation, host-testable."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

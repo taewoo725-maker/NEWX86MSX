@@ -1,0 +1,12 @@
+# made in Kim.T.W. 수정일 : 2026-11-28
+[package]
+name = "io-usb"
+description = "IO1: own xHCI + USB mass storage (BOT) driver. Takes over one xHCI controller (firmware driver detached), reads via BOT. UEFI-only for now (DMA buffers from firmware PCI_IO)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hal = { path = "../hal" }
+usb-host = { path = "../usb-host" }
+fs = { path = "../fs" }

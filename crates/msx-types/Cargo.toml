@@ -1,0 +1,9 @@
+# made in Kim.T.W. 수정일 : 2026-11-28
+[package]
+name = "msx-types"
+description = "L3 base: unit newtypes shared by every emulator crate (Cycles/Ticks/Samples, Addr16/Port/Bank, Rgb32, Lba/ClusterNo) - restructure plan P3-1, no dependencies"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

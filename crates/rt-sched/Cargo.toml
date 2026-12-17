@@ -1,0 +1,10 @@
+# made in Kim.T.W. 수정일 : 2026-12-12
+[package]
+name = "rt-sched"
+description = "L2: multitasking runtime (RT1). Host backend = std threads for tests, UEFI backend = AP cores"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hal = { path = "../hal" }

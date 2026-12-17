@@ -1,0 +1,10 @@
+# made in Kim.T.W. 수정일 : 2026-11-28
+[package]
+name = "msx-simd"
+description = "SIMD kernels (SSE2/AVX2) with one-time CPU feature detection; unsafe/SIMD lives only here, safe API outside (restructure plan P1)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+msx-types = { path = "../msx-types" }

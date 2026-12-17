@@ -1,0 +1,9 @@
+# made in Kim.T.W. 수정일 : 2026-11-28
+[package]
+name = "hal"
+description = "L1: CPU, paging, timer, AP wake, firmware boundary (only layer allowed to touch UEFI)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
