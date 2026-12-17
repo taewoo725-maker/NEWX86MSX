@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-14
+// made in Kim.T.W. 수정일 : 2026-12-17
 //! 파일 고르기 창의 정보 칸이 쓰는 자료: PC 의 msxsort 가 만든 `Databases\x86msx_gamedb.tsv` 를 읽는다.
 //! 꼴(기획서 3절): 첫 줄 `x86msx_gamedb<TAB>판`, 그 뒤 파일 하나에 한 줄, 탭으로 19칸(msxsort 의 20번째 "넣은것" 칸은 읽지 않음) —
 //! sha1 · 크기 · 경로(`Storage Device` 아래) · 매체 · 제목 · 세대 · 음원 · 매퍼 · 연도 · 회사 · 국가 · 분류 · 꼬리표 ·
@@ -66,6 +66,22 @@ pub fn shot_path(name: &str, sha: &str) -> ShotPath {
         p.push(name);
     }
     p
+}
+
+/// `n` 번째로 찾아볼 그림 파일: 0 = 게임 옆의 같은 이름 `.png`, 1 = [`SHOT_DIR`] 의 같은 이름, 2 = [`shot_path`]
+/// (DB 의 이름이나 SHA-1). 더 없으면 `None`
+pub fn shot_try(n: u8, game: &str, db_name: &str, sha: &str) -> Option<ShotPath> {
+    let file = game.rfind('/').map_or(0, |i| i + 1);
+    // 확장자를 뺀 것 (이름이 점으로 시작하면 그대로)
+    let end = game[file..].rfind('.').filter(|&i| i > 0).map_or(game.len(), |i| file + i);
+    let mut p = ShotPath::new();
+    match n {
+        0 => _ = p.push(&game[..end]).push(".png"),
+        1 => _ = p.push(SHOT_DIR).push(&game[file..end]).push(".png"),
+        2 if !db_name.is_empty() || !sha.is_empty() => p = shot_path(db_name, sha),
+        _ => return None,
+    }
+    Some(p)
 }
 
 fn text<const N: usize>(s: &str) -> Txt<N> {

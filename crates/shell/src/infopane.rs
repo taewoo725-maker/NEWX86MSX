@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-16
+// made in Kim.T.W. 수정일 : 2026-12-17
 //! 파일 고르기 창 오른쪽 정보 칸의 일감. 창이 키를 기다리는 빈 바퀴마다 [`InfoPane::step`] 이 한 조각씩 한다:
 //! 새 DB 읽기 → 지금 DB 읽기 → 고른 파일 찾기(경로·크기 → 이름표 → SHA-1) → 스크린샷.
 //! 새 DB 에 없는 값은 지금 DB 에서 채운다.
@@ -182,6 +182,8 @@ pub struct InfoPane {
     hash: File,
     /// 스크린샷
     shot: File,
+    /// 그림을 몇 번째 이름으로 찾는 중인지 ([`gameinfo::shot_try`])
+    shot_n: u8,
     /// 풀어 둔 그림: (폭, 높이, 번호)
     shown: (u32, u32, u32),
     /// 걸어 둔 읽기: (번호표, 위치, 경로의 해시)
@@ -216,6 +218,7 @@ impl InfoPane {
             hash: File::Done,
             shot: File::Done,
             shown: (0, 0, 0),
+            shot_n: 0,
             req: None,
             turn: 0,
             moved_at: 0,
@@ -270,7 +273,7 @@ impl InfoPane {
         self.turn = self.turn.wrapping_add(1);
         self.moved_at = hal::time::tsc();
         (self.shown.0, self.info, self.sha) = (0, None, Txt::new());
-        (self.hash, self.shot) = (File::Done, File::Done);
+        (self.hash, self.shot, self.shot_n) = (File::Done, File::Done, 0);
         self.sel = file.map(|(dir, name, size)| {
             let mut path: Txt<{ io_svc::PATH_MAX }> = Txt::from(dir);
             path.push("/").push(name);
@@ -422,7 +425,7 @@ impl InfoPane {
             }
             self.apply_xml();
             // 어느 DB 에도 없어도 그 이름의 그림이 있을 수 있다
-            self.shot = File::Want(0);
+            (self.shot, self.shot_n) = (File::Want(0), 0);
             return Some(Step::Panel);
         }
         if let Some((w, h)) = size {
@@ -555,7 +558,8 @@ impl InfoPane {
                 HASH_MAX
             };
             if sel.size == 0 || sel.size > limit as u64 {
-                self.hash = File::Done;
+                // 내용을 안 읽는 파일도 같은 이름의 그림은 찾는다
+                (self.hash, self.shot) = (File::Done, File::Want(0));
                 return Step::Panel;
             }
             if rest < tsc_hz * 3 / 10 {
@@ -567,26 +571,26 @@ impl InfoPane {
                 Gather::All(len) => {
                     self.hash = File::Done;
                     if !self.post(t, true, len) {
+                        self.shot = File::Want(0);
                         return Step::Panel;
                     }
                 }
                 Gather::Fail => {
-                    self.hash = File::Done;
+                    (self.hash, self.shot) = (File::Done, File::Want(0));
                     return Step::Panel;
                 }
             }
             return Step::Busy;
         }
         if let File::Want(off) = self.shot {
-            if self.sha.is_empty() {
-                self.shot = File::Done;
-                return Step::Panel;
-            };
             if rest < tsc_hz / 8 {
                 return Step::Idle;
             }
             let name = self.info.as_ref().map_or("", |i| i.shot.as_str());
-            let path = gameinfo::shot_path(name, self.sha.as_str());
+            let Some(path) = gameinfo::shot_try(self.shot_n, sel.path.as_str(), name, self.sha.as_str()) else {
+                self.shot = File::Done;
+                return Step::Panel;
+            };
             match self.gather(st, tsc_hz, scratch, path.as_str(), off, gameinfo::SHOT_FILE_MAX) {
                 Gather::Wait => {}
                 Gather::More => self.shot = File::Want(off + CH),
@@ -596,10 +600,8 @@ impl InfoPane {
                         return Step::Panel;
                     }
                 }
-                Gather::Fail => {
-                    self.shot = File::Done;
-                    return Step::Panel;
-                }
+                // 그 이름이 없으면 다음 이름
+                Gather::Fail => (self.shot, self.shot_n) = (File::Want(0), self.shot_n + 1),
             }
             return Step::Busy;
         }

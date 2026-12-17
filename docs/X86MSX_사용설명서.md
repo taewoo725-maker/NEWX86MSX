@@ -236,7 +236,9 @@ USB
 <img align="left" hspace="24" vspace="10" src="manual_img/cart_pick.png" width="520" alt="롬 고르기">
 
 - 왼쪽 위에 지금 폴더 위치, 왼쪽에 파일 목록, 오른쪽에 게임 화면 그림과 정보가 나옵니다.
-- 화면 그림은 `Storage Device\GameShots\` 에 있을 때 보입니다.
+- **게임과 같은 이름의 PNG 를 두면 선택창에 그 그림이 열립니다.** 예: `Aleste.rom` 옆에 `Aleste.png`. 디스크·테이프 파일도 같습니다.
+- 찾는 차례: ① 게임 파일 옆의 같은 이름 `.png` → ② `Storage Device\GameShots\` 의 같은 이름 `.png` → ③ 게임 데이터베이스에 적힌 그림, 없으면 `GameShots\<SHA-1 40글자>.png`.
+- 그림은 PNG, 가로 640 · 세로 480 이하, 512 KB 이하여야 합니다.
 
 | 키 | 하는 일 |
 |---|---|
