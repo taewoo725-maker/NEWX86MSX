@@ -6,6 +6,7 @@ USB 메모리로 PC 를 켜면 바로 MSX 화면이 나오는 UEFI MSX 에뮬레
 
 - **내려받기:** [Releases](../../releases/latest)
 - **사용설명서:** [docs/X86MSX_사용설명서.md](docs/X86MSX_사용설명서.md)
+- **기종·MIDI 음원 롬 이름 목록:** [docs/X86MSX_기종_MIDI_롬_목록.md](docs/X86MSX_기종_MIDI_롬_목록.md)
 
 ## 써 보기
 
