@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-16
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! 설정 파일: USB 루트의 `x86msx.ini` (9.0.23 과 같은 파일) — 시험용 표식 파일(`MACHINE.TXT`·`USBIO.TXT`·`DISKWRITE.TXT`·`MOUSE.TXT`)을 대신한다.
 //!
 //! 꼴은 9.0.23 `x86msx.ini` 와 같다(`fe.c ini_parse_lines`): `키=값` 한 줄에 하나, `;` 로 시작하면 주석, `[구역]` 줄은 무시,
@@ -388,6 +388,8 @@ pub struct Settings {
     mt_pcm_len: usize,
     /// IDE 하드디스크를 새 저장장치 구조(거울·쓰기 링·미리 읽기)로 — 시험판 전용 키 `HdBlock=1` (기본 꺼짐 = `HdCache` 경로)
     pub hd_block: Option<bool>,
+    /// 무선랜 드라이버 블록 시험 스위치 `WifiDrvTest=1` — 블록 폴더의 가장 새 판(보호 안 된 시험 파일 포함)을 먼저 쓴다 (기본 꺼짐 = 보호 파일·이 PC 에서 된 파일 먼저)
+    pub wifi_drv_test: Option<bool>,
     /// MP4 빠른 화면 처리(순서 디더·팔레트 8프레임마다) — 9.0.23 키 `Mp4Fast=1` (기본 꺼짐)
     pub mp4_fast: Option<bool>,
     /// 화면에 안 나올 비참조 프레임의 해독 생략(Main/High) — 9.0.23 키 `Mp4SkipNonRef=1` (기본 꺼짐)
@@ -1097,6 +1099,7 @@ impl Settings {
             mt_pcm: [0; NAME_MAX],
             mt_pcm_len: 0,
             hd_block: None,
+            wifi_drv_test: None,
             mp4_fast: None,
             mp4_skip_nonref: None,
             fw_switch: None,
@@ -1516,9 +1519,10 @@ impl Settings {
                 )
             }
             "AudioOut" => {
-                s.audio_out = int(v).map(|x| if (0..=3).contains(&x) { x as u8 } else { 0 })
+                s.audio_out = int(v).map(|x| if (0..=4).contains(&x) { x as u8 } else { 0 }) // 4 = USB 소리 장치 (R)
             }
             "FirmwareSwitch" => s.fw_switch = Some(clong(v) != 0),
+            "WifiDrvTest" => s.wifi_drv_test = Some(clong(v) != 0),
             "Mp4Fast" => s.mp4_fast = Some(clong(v) != 0),
             "Mp4SkipNonRef" => s.mp4_skip_nonref = Some(clong(v) != 0),
             // 9.0.23 fe.c 10202: `ini_old_syn` = 0~3 그대로(밖이면 FM), 방식 `midi_synth` = 3 → MT-32, 2 → SoundFont, 그 밖(0·1·4·밖) → FM.
@@ -1819,6 +1823,9 @@ impl Settings {
             } else {
                 "FirmwareSwitch=0\r\n"
             })?;
+        }
+        if let Some(h) = self.wifi_drv_test {
+            w.s(if h { "WifiDrvTest=1\r\n" } else { "WifiDrvTest=0\r\n" })?;
         }
         if let Some(h) = self.mp4_fast {
             w.s(if h { "Mp4Fast=1\r\n" } else { "Mp4Fast=0\r\n" })?;

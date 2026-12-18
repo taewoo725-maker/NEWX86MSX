@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-08
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! 등시성(isochronous) 전송 계산 — 하드웨어를 만지지 않는다(xHCI 1.2 §4.10.3·§4.11.2.3~5·§4.14.2.1.4·§6.4.1.3).
 //!
 //! - [`tbc_tlbpc`]·[`frame_window`]·[`ist_frames`]·[`esit_us`]: TD 칸 값 계산
@@ -160,11 +160,18 @@ impl Pcm {
 pub struct Resampler {
     pos: u64,
     step: u64,
+    /// 지난번 [`Self::take_peak`] 뒤 TD 버퍼에 넣은 소리의 가장 큰 크기 (시험판 로그 — 0 이면 0 만 보냄)
+    peak: u16,
 }
 
 impl Resampler {
     pub fn new(dev_rate: u32) -> Self {
-        Self { pos: 0, step: (u64::from(SRC_RATE) << 32) / u64::from(dev_rate.max(1)) }
+        Self { pos: 0, step: (u64::from(SRC_RATE) << 32) / u64::from(dev_rate.max(1)), peak: 0 }
+    }
+
+    /// TD 버퍼에 넣은 소리의 가장 큰 크기를 돌려주고 0 으로
+    pub fn take_peak(&mut self) -> u16 {
+        core::mem::take(&mut self.peak)
     }
 
     /// 지금 읽을 자리(32.32).
@@ -200,6 +207,7 @@ impl Resampler {
                     (l0 + ((i64::from(l1 - l0) * f) >> 32) as i32, r0 + ((i64::from(r1 - r0) * f) >> 32) as i32)
                 }
             };
+            self.peak = self.peak.max(l.unsigned_abs().max(r.unsigned_abs()).min(0xFFFF) as u16);
             for c in 0..ch {
                 let s = match (ch, c) {
                     (1, _) => (l + r) >> 1,
@@ -330,7 +338,10 @@ pub enum OutEvent {
 /// 등시성 OUT 계수(시험판 진단·셸 연결 뒤 상태 보기용).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OutStats {
+    /// 끝난 TD 수
     pub tds: u64,
+    /// 링에 넣은 TD 수 (끝난 수와 견주어 "컨트롤러가 TD 를 처리하나"를 본다)
+    pub sent: u64,
     pub missed: u32,
     pub underruns: u32,
     pub errors: u32,
@@ -394,6 +405,11 @@ impl<M: TrbWrite> OutStream<M> {
         ((self.played_frames() % ring_frames as u64) * 4) as u32
     }
 
+    /// TD 버퍼에 넣은 소리의 가장 큰 크기 (지난번 부른 뒤, 음 끄기 중이면 0)
+    pub fn take_peak(&mut self) -> u16 {
+        self.rs.take_peak()
+    }
+
     /// 링을 `depth` 까지 채운다. 넣은 TD 수를 돌려준다(0 이 아니면 부른 쪽이 도어벨을 울린다).
     pub fn fill<B: PacketBufs>(&mut self, src: &[i16], bufs: &mut B) -> usize {
         let mut scratch = [0u8; MAX_PAYLOAD];
@@ -414,6 +430,7 @@ impl<M: TrbWrite> OutStream<M> {
             self.q.push(Td { addr, tag: self.rs.pos() });
             pushed += 1;
         }
+        self.stats.sent += pushed as u64;
         pushed
     }
 
@@ -629,6 +646,30 @@ impl<M: TrbWrite> InStream<M> {
 
     pub fn into_mem(self) -> M {
         self.ring.into_mem()
+    }
+}
+
+/// "다른 코어가 살아 있나" 판정 — 상대 코어는 **센 값**만 올리고, 시각은 이 코어의 시계로만 잰다.
+/// 두 코어의 TSC 를 서로 빼면 안 된다: 코어마다 TSC 가 다를 수 있는 PC(2026-12-19 시험 PC 1, AMD)에서 IO 코어 시각 − 메인 코어 시각이
+/// 늘 "아주 오래 전"이 되어 USB 소리를 계속 0 으로 바꿨다 (셸 링에는 소리, 공유 링·TD 는 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Liveness {
+    seen: u64,
+    at: u64,
+}
+
+impl Liveness {
+    /// 지금(`now`, 이 코어 시계)부터 센다
+    pub fn reset(&mut self, beat: u64, now: u64) {
+        (self.seen, self.at) = (beat, now);
+    }
+
+    /// `beat` = 상대가 올린 센 값. 마지막으로 바뀐 뒤 `stale` 눈금 넘게 그대로면 `false`.
+    pub fn alive(&mut self, beat: u64, now: u64, stale: u64) -> bool {
+        if beat != self.seen {
+            (self.seen, self.at) = (beat, now);
+        }
+        now.wrapping_sub(self.at) <= stale
     }
 }
 

@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-18
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! PS/2 키보드(8042) 직접 받기 — 9.0.23 `uefi/main.c` 의 `detach_ps2_driver`·`kbc_init`·`kbd_revive`·`kbc_timer_init`·`kbc_poll` (S1b).
 //!
 //! 펌웨어 PS/2 키보드 드라이버(ACPI PNP0303/030B)를 떼고, 8042 를 세트 1 번역으로 켠 뒤
@@ -202,9 +202,27 @@ fn detach_firmware_mouse(t: &BspToken) {
     }
 }
 
+/// 1 ms 에 TSC 가 몇 오르나 ([`mouse_init`] 이 펌웨어 Stall 1 ms 로 잰다. 0 = 아직 모름 → 옛 횟수 기다림)
+static TSC_PER_MS: AtomicU32 = AtomicU32::new(0);
+/// 마우스 켜기에 걸린 ms (시험판 기록)
+static MOUSE_MS: AtomicU32 = AtomicU32::new(0);
+/// 보조 장치 답 기다림 (ms): 보통 명령의 FA (리눅스 libps2 200 ms 보다 조금 넉넉히), 리셋의 FA, 리셋 뒤 AA(자가 시험 — 터치패드는 0.5 초 안팎)
+const ACK_MS: u32 = 300;
+const RESET_ACK_MS: u32 = 500;
+const BAT_MS: u32 = 2000;
+
 /// 보조 장치 응답 하나 (상태 비트 5 가 선 바이트). 그사이 들어온 키보드 바이트는 고리에 넣는다. 9.0.23 `aux_read`.
-fn aux_read() -> Option<u8> {
-    for _ in 0..400_000 {
+/// 시간으로 끊는다 (2026-12-18 1번 노트북: 옛 40 만 번 돌기가 포트가 느린 PC 에서 한 번에 약 1.5 초 — 마우스 없는 PC 에서 다섯 번 = 7.4 초 멈춤)
+fn aux_read_ms(ms: u32) -> Option<u8> {
+    let per = u64::from(TSC_PER_MS.load(Ordering::Relaxed));
+    let t0 = crate::time::tsc();
+    let limit = per * u64::from(ms);
+    // TSC 를 모르면 옛 횟수 그대로, 알면 시간이 끝낸다 (횟수는 TSC 가 멎은 PC 를 위한 바닥 — 1 µs 포트로도 수십 초)
+    let tries: u32 = if per == 0 { 400_000 } else { 20_000_000 };
+    for _ in 0..tries {
+        if per != 0 && crate::time::tsc().wrapping_sub(t0) > limit {
+            return None;
+        }
         let st = inb(0x64);
         if st == 0xFF {
             return None;
@@ -222,20 +240,42 @@ fn aux_read() -> Option<u8> {
     None
 }
 
-fn aux_cmd(v: u8) -> bool {
+fn aux_read() -> Option<u8> {
+    aux_read_ms(ACK_MS)
+}
+
+fn aux_send(v: u8) {
     wait_write();
     outb(0x64, 0xD4);
     wait_write();
     outb(0x60, v);
+}
+
+fn aux_cmd(v: u8) -> bool {
+    aux_send(v);
     aux_read() == Some(0xFA)
 }
 
 /// PS/2 마우스 켜기 (9.0.23 `ps2_mouse_init`): 보조 장치 켜기 → 명령 바이트(보조 클럭 켬·보조 IRQ 끔) → 기본값(F6) → 휠 켜기(200·100·80) →
 /// ID 읽기(3·4 = 휠, 묶음 4 바이트) → 보내기 시작(F4). 마우스가 없으면 보조 장치를 다시 끈다. 타이머를 켜기 전에 부른다.
-fn mouse_init() -> bool {
+fn mouse_init(t: &BspToken) -> bool {
     if inb(0x64) == 0xFF {
         return false;
     }
+    // 기다림을 시간으로 재려고 TSC 빠르기를 한 번 잰다 (펌웨어 Stall 1 ms — 몇 % 틀려도 기다림 길이에만 영향)
+    let c0 = crate::time::tsc();
+    super::stall(t, 1000);
+    let per = crate::time::tsc().wrapping_sub(c0);
+    TSC_PER_MS.store(u32::try_from(per).unwrap_or(0), Ordering::Relaxed);
+    let t0 = crate::time::tsc();
+    let ok = mouse_init_inner();
+    if let Some(ms) = crate::time::tsc().wrapping_sub(t0).checked_div(per) {
+        MOUSE_MS.store(u32::try_from(ms).unwrap_or(u32::MAX), Ordering::Relaxed);
+    }
+    ok
+}
+
+fn mouse_init_inner() -> bool {
     wait_write();
     outb(0x64, 0xA8); // 보조 장치 켜기
     wait_write();
@@ -263,16 +303,23 @@ fn mouse_init() -> bool {
     MOUSE_DIAG[0].store(cb.map_or(0, |c| c.wrapping_add(1)), Ordering::Relaxed);
     let mut ok = cb.is_some() && aux_cmd(0xF6);
     MOUSE_DIAG[1].store(u8::from(ok), Ordering::Relaxed);
-    // 답이 없으면 리눅스 psmouse 처럼 리셋(FF → FA AA 00) 뒤 한 번 더 (2026-12-18 2번 PC Lenovo: 터치패드 안 잡힘)
+    // 답이 없으면 리눅스 psmouse 처럼 리셋(FF → FA AA 00) 뒤 한 번 더 (2026-12-18 2번 PC Lenovo: 터치패드 안 잡힘).
+    // 리셋에 아무 답도 없으면(첫 바이트 없음) 보조 장치가 없는 것 — AA·00 과 두 번째 F6 은 기다리지 않는다 (1번 노트북 7.4 초)
     if !ok && cb.is_some() {
-        wait_write();
-        outb(0x64, 0xD4);
-        wait_write();
-        outb(0x60, 0xFF);
-        for k in 0..3 {
-            MOUSE_DIAG[2 + k].store(aux_read().unwrap_or(0xEE), Ordering::Relaxed);
+        aux_send(0xFF);
+        let a = aux_read_ms(RESET_ACK_MS);
+        MOUSE_DIAG[2].store(a.unwrap_or(0xEE), Ordering::Relaxed);
+        if a.is_some() {
+            // FA 다음 AA(자가 시험 끝)는 늦게 옴. FA 가 아닌 바이트(FE·FC·AA 바로)여도 리눅스처럼 이어서 본다
+            let b = if a == Some(0xAA) { a } else { aux_read_ms(BAT_MS) };
+            MOUSE_DIAG[3].store(b.unwrap_or(0xEE), Ordering::Relaxed);
+            let c = if b.is_some() { aux_read() } else { None };
+            MOUSE_DIAG[4].store(c.unwrap_or(0xEE), Ordering::Relaxed);
+            ok = aux_cmd(0xF6);
+        } else {
+            MOUSE_DIAG[3].store(0xEE, Ordering::Relaxed);
+            MOUSE_DIAG[4].store(0xEE, Ordering::Relaxed);
         }
-        ok = aux_cmd(0xF6);
         MOUSE_DIAG[5].store(u8::from(ok), Ordering::Relaxed);
     }
     if ok {
@@ -297,6 +344,11 @@ fn mouse_init() -> bool {
 /// 마우스 켜기 단계별 응답 (시험판 기록) — [`MOUSE_DIAG`] 차례
 pub fn mouse_diag() -> [u8; 8] {
     core::array::from_fn(|i| MOUSE_DIAG[i].load(Ordering::Relaxed))
+}
+
+/// 마우스 켜기에 걸린 ms (시험판 기록, TSC 를 못 쟀으면 0)
+pub fn mouse_init_ms() -> u32 {
+    MOUSE_MS.load(Ordering::Relaxed)
 }
 
 /// 마우스 묶음 크기 (3 = 기본, 4 = 휠)
@@ -366,7 +418,7 @@ pub fn start(t: &BspToken) -> Ps2Info {
     info.f6 = kbd_cmd(0xF6);
     info.f4 = kbd_cmd(0xF4);
     detach_firmware_mouse(t);
-    info.mouse = mouse_init(); // 3.0: PS/2 마우스·터치패드가 있으면 켬
+    info.mouse = mouse_init(t); // 3.0: PS/2 마우스·터치패드가 있으면 켬
     HAVE.store(true, Ordering::Release);
     // 2 ms 타이머 (EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_NOTIFY)
     // SAFETY: CreateEvent·SetTimer 함수 모양은 규격대로. tick 은 정적 함수, 문맥 없음.

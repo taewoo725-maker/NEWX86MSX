@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-18
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! 무선랜(QCA9377/QCA6174 = `wifi` 크레이트의 ath10k 드라이버, RTL8822CE·RTL8821CE·RTL8822BE·RTL8723DE = rtw 드라이버, MediaTek MT7922·MT7921·MT7902 = mt7921 드라이버, 인텔 AX200·AX201·AX210·AX211 = iwl 드라이버, 인텔 AC 3165·7265D = iwl7 드라이버)을 UEFI 에 붙인다 (3차 W1).
 //!
 //! 순서: 메인 코어가 `start_mode` 에서 PCI 장치를 찾아 넘겨받고(펌웨어 드라이버 떼기) → BAR0 를 UC 로 → DMA 영역(2 MiB) → 칩을 켠다(리셋·펌웨어·HTC·WMI, 몇 초 — 9.0.23 도 같은 시점에 메인 코어에서
@@ -6,12 +6,14 @@
 //! IP 스택은 USB·PCI 유선과 같은 `net::Net` 이고, 랜카드 자리에 [`WifiRt`](`net::Nic`)가 들어간다(무선이 켜져 있으면 유선은 쓰지 않는다 — 9.0.23 처럼 한쪽만 켠다).
 //! 펌웨어 호출(PCI 설정 공간)은 켜는 동안(메인 코어)만 하고, 그 뒤 IO 코어는 MMIO·DMA 메모리·포트만 만진다.
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 
 use hal::BspToken;
 use hal::mmio::Mmio;
 use hal::uefi::bus::{DmaBuf, PciDev};
 use wifi::ath10k::{Ath10k, Bus, Files};
+use wifi::auto::{BootJoin, FastAp, FastRes, Plan};
 use wifi::dev::{AssocState, DevState, KeyInfo, LinkState, LogSink, WifiDev, WifiLink};
 use wifi::dot11::{Ap, ApList};
 use wifi::iwl::{self, Iwl};
@@ -85,6 +87,43 @@ pub fn set_iwl_files(idx: usize, file: usize, data: &'static [u8]) {
     }
     f[file * 2].store(data.as_ptr() as usize, Ordering::Relaxed);
     f[file * 2 + 1].store(data.len(), Ordering::Relaxed);
+}
+
+/// 이 PC 에 있는 무선 칩 (부팅 때 셸이 그 칩의 파일만 읽게): 칩 표마다 있는 줄 표시(비트 = 표 번호)
+#[derive(Clone, Copy, Default)]
+pub struct WifiPresent {
+    pub rtw: u32,
+    pub mt: u32,
+    pub iwl: u32,
+    pub qca: bool,
+    /// 무선 장치 (아는 칩 먼저 — `start` 가 고르는 차례와 같음, 없으면 PCI 분류 02:80 인 첫 장치)
+    pub dev: Option<PciDev>,
+}
+
+/// PCI 목록에서 무선 칩을 찾는다 (메인 코어, 부팅 때)
+pub fn wifi_present(pcis: &[Option<PciDev>]) -> WifiPresent {
+    let mut w = WifiPresent::default();
+    let mut first: [Option<PciDev>; 4] = [None; 4];
+    for p in pcis.iter().flatten() {
+        if let Some(i) = RTW_CHIPS.iter().position(|c| wifi::rtw::find_chip(p.vendor, p.device).is_some_and(|f| core::ptr::eq(f, c))) {
+            w.rtw |= 1 << i;
+            first[0].get_or_insert(*p);
+        }
+        if let Some(i) = MT_CHIPS.iter().position(|c| mt7921::find_chip(p.vendor, p.device).is_some_and(|f| core::ptr::eq(f, c))) {
+            w.mt |= 1 << i;
+            first[1].get_or_insert(*p);
+        }
+        if let Some(i) = IWL_CHIPS.iter().position(|c| iwl::find_chip(p.vendor, p.device).is_some_and(|f| core::ptr::eq(f, c))) {
+            w.iwl |= 1 << i;
+            first[2].get_or_insert(*p);
+        }
+        if p.vendor == 0x168C && DEVICES.contains(&p.device) {
+            w.qca = true;
+            first[3].get_or_insert(*p);
+        }
+    }
+    w.dev = first.iter().flatten().next().copied().or_else(|| pcis.iter().flatten().find(|p| p.class.0 == 0x02 && p.class.1 == 0x80).copied());
+    w
 }
 
 /// 무선이 켜져 있나(칩이 `Ready`) — 셸이 어느 창을 쓸지 가리는 데
@@ -177,6 +216,9 @@ impl Bus for PciBus {
         // SAFETY: 위와 같음.
         unsafe { core::arch::asm!("out dx, al", in("dx") port, in("al") v, options(nomem, nostack, preserves_flags)) };
     }
+    fn board_wifi_on(&mut self) -> Option<bool> {
+        hal::board_hook::wifi_switch_on()
+    }
     fn fence(&mut self) {
         // SAFETY: 순서 울타리.
         unsafe { core::arch::x86_64::_mm_mfence() };
@@ -237,6 +279,8 @@ pub(crate) enum Chip {
     Mt(Mt7921<'static, PciBus>),
     Iwl(Iwl<'static, PciBus>),
     Iwl7(Iwl7<'static, PciBus>),
+    /// USB 의 드라이버 블록(.DRV) — `DRV\WIFI\<블록>\`
+    Blk(crate::wifiblk::Blk),
 }
 
 impl Chip {
@@ -248,11 +292,14 @@ impl Chip {
             Chip::Mt(c) => c.start(),
             Chip::Iwl(c) => c.start(),
             Chip::Iwl7(c) => c.start(),
+            Chip::Blk(c) => c.dev.start(),
         }
     }
     fn bus_detach(&mut self) {
-        if let Chip::Ath(c) = self {
-            c.bus_detach();
+        match self {
+            Chip::Ath(c) => c.bus_detach(),
+            Chip::Blk(c) => Bus::detach(&mut c.bus),
+            _ => {}
         }
     }
     fn power_off(&mut self) {
@@ -262,6 +309,7 @@ impl Chip {
             Chip::Mt(c) => c.power_off(),
             Chip::Iwl(c) => c.power_off(),
             Chip::Iwl7(c) => c.power_off(),
+            Chip::Blk(c) => c.dev.power_off(),
         }
     }
     fn into_bus(self) -> PciBus {
@@ -271,6 +319,7 @@ impl Chip {
             Chip::Mt(c) => c.into_bus(),
             Chip::Iwl(c) => c.into_bus(),
             Chip::Iwl7(c) => c.into_bus(),
+            Chip::Blk(c) => c.bus,
         }
     }
 }
@@ -283,6 +332,7 @@ impl WifiDev for Chip {
             Chip::Mt(c) => c.name(),
             Chip::Iwl(c) => c.name(),
             Chip::Iwl7(c) => c.name(),
+            Chip::Blk(c) => c.dev.name(),
         }
     }
     fn mac(&self) -> [u8; 6] {
@@ -292,6 +342,7 @@ impl WifiDev for Chip {
             Chip::Mt(c) => c.mac(),
             Chip::Iwl(c) => c.mac(),
             Chip::Iwl7(c) => c.mac(),
+            Chip::Blk(c) => c.dev.mac(),
         }
     }
     fn poll(&mut self, now: u32) {
@@ -301,6 +352,7 @@ impl WifiDev for Chip {
             Chip::Mt(c) => c.poll(now),
             Chip::Iwl(c) => c.poll(now),
             Chip::Iwl7(c) => c.poll(now),
+            Chip::Blk(c) => c.dev.poll(now),
         }
     }
     fn state(&self) -> DevState {
@@ -310,6 +362,7 @@ impl WifiDev for Chip {
             Chip::Mt(c) => c.state(),
             Chip::Iwl(c) => c.state(),
             Chip::Iwl7(c) => c.state(),
+            Chip::Blk(c) => c.dev.state(),
         }
     }
     fn scan_start(&mut self) -> bool {
@@ -319,6 +372,7 @@ impl WifiDev for Chip {
             Chip::Mt(c) => c.scan_start(),
             Chip::Iwl(c) => c.scan_start(),
             Chip::Iwl7(c) => c.scan_start(),
+            Chip::Blk(c) => c.dev.scan_start(),
         }
     }
     fn scanning(&self) -> bool {
@@ -328,6 +382,7 @@ impl WifiDev for Chip {
             Chip::Mt(c) => c.scanning(),
             Chip::Iwl(c) => c.scanning(),
             Chip::Iwl7(c) => c.scanning(),
+            Chip::Blk(c) => c.dev.scanning(),
         }
     }
     fn aps(&self) -> &ApList {
@@ -337,6 +392,7 @@ impl WifiDev for Chip {
             Chip::Mt(c) => c.aps(),
             Chip::Iwl(c) => c.aps(),
             Chip::Iwl7(c) => c.aps(),
+            Chip::Blk(c) => c.dev.aps(),
         }
     }
     fn assoc_start(&mut self, ap: &Ap, ssid: &[u8]) -> bool {
@@ -346,6 +402,7 @@ impl WifiDev for Chip {
             Chip::Mt(c) => c.assoc_start(ap, ssid),
             Chip::Iwl(c) => c.assoc_start(ap, ssid),
             Chip::Iwl7(c) => c.assoc_start(ap, ssid),
+            Chip::Blk(c) => c.dev.assoc_start(ap, ssid),
         }
     }
     fn assoc_state(&self) -> AssocState {
@@ -355,6 +412,7 @@ impl WifiDev for Chip {
             Chip::Mt(c) => c.assoc_state(),
             Chip::Iwl(c) => c.assoc_state(),
             Chip::Iwl7(c) => c.assoc_state(),
+            Chip::Blk(c) => c.dev.assoc_state(),
         }
     }
     fn install_key(&mut self, k: &KeyInfo) -> bool {
@@ -364,6 +422,7 @@ impl WifiDev for Chip {
             Chip::Mt(c) => c.install_key(k),
             Chip::Iwl(c) => c.install_key(k),
             Chip::Iwl7(c) => c.install_key(k),
+            Chip::Blk(c) => c.dev.install_key(k),
         }
     }
     fn port_open(&mut self, open: bool) {
@@ -373,6 +432,7 @@ impl WifiDev for Chip {
             Chip::Mt(c) => c.port_open(open),
             Chip::Iwl(c) => c.port_open(open),
             Chip::Iwl7(c) => c.port_open(open),
+            Chip::Blk(c) => c.dev.port_open(open),
         }
     }
     fn disassoc(&mut self) {
@@ -382,6 +442,7 @@ impl WifiDev for Chip {
             Chip::Mt(c) => c.disassoc(),
             Chip::Iwl(c) => c.disassoc(),
             Chip::Iwl7(c) => c.disassoc(),
+            Chip::Blk(c) => c.dev.disassoc(),
         }
     }
     fn tx_eth(&mut self, eth: &[u8]) -> bool {
@@ -391,6 +452,7 @@ impl WifiDev for Chip {
             Chip::Mt(c) => c.tx_eth(eth),
             Chip::Iwl(c) => c.tx_eth(eth),
             Chip::Iwl7(c) => c.tx_eth(eth),
+            Chip::Blk(c) => c.dev.tx_eth(eth),
         }
     }
     fn rx_eth(&mut self, buf: &mut [u8]) -> usize {
@@ -400,6 +462,7 @@ impl WifiDev for Chip {
             Chip::Mt(c) => c.rx_eth(buf),
             Chip::Iwl(c) => c.rx_eth(buf),
             Chip::Iwl7(c) => c.rx_eth(buf),
+            Chip::Blk(c) => c.dev.rx_eth(buf),
         }
     }
     fn link_note(&mut self, st: LinkState, ap: &wifi::dot11::Ap) {
@@ -409,6 +472,7 @@ impl WifiDev for Chip {
             Chip::Mt(c) => c.link_note(st, ap),
             Chip::Iwl(c) => c.link_note(st, ap),
             Chip::Iwl7(c) => c.link_note(st, ap),
+            Chip::Blk(c) => c.dev.link_note(st, ap),
         }
     }
 
@@ -419,6 +483,7 @@ impl WifiDev for Chip {
             Chip::Mt(c) => c.link_lost(),
             Chip::Iwl(c) => c.link_lost(),
             Chip::Iwl7(c) => c.link_lost(),
+            Chip::Blk(c) => c.dev.link_lost(),
         }
     }
 }
@@ -427,6 +492,65 @@ impl WifiDev for Chip {
 pub(crate) struct WifiRt {
     pub(crate) link: WifiLink<Chip>,
     pci: PciDev,
+    /// 블록 드라이버일 때만: 지킴이 (됨·안 됨을 한 번 정한다)
+    watch: Option<drvmgr::wifi::Watch>,
+    /// 부팅 자동 접속 (셸이 [`set_wifi_boot`] 로 건넨 계획이 있을 때) — 칩이 켜지자마자 IO 코어가 접속한다
+    auto: Option<BootJoin>,
+    /// 마지막 걸음의 무선 스위치
+    auto_on: bool,
+    /// 이 접속에서 IP 를 받은 것을 이미 알렸다
+    ip_seen: bool,
+}
+
+// ---------------------------------------------------------------- 부팅 자동 접속 계획 · 빠른 다시 접속 기억
+
+static BOOT_PLAN: AtomicPtr<Plan> = AtomicPtr::new(core::ptr::null_mut());
+
+/// 셸이 부르는 곳 (부팅 중, `start_mode` 앞, 메인 코어): 자동 접속 계획 (저장한 곳 이름·암호, 이 PC 의 기억, PC 지문).
+/// 무선을 켤 때 IO 쪽이 베껴 가고 이 자리의 이름·암호는 지운다.
+pub fn set_wifi_boot(p: &'static mut Plan) {
+    BOOT_PLAN.store(p, Ordering::Release);
+}
+
+/// 계획을 가져가 자동 접속을 만든다 (한 번). 원래 자리의 이름·암호는 지움
+fn take_boot_join() -> Option<BootJoin> {
+    // SAFETY: `set_wifi_boot` 이 넣은 'static 값 (또는 널). 여기서 한 번만 꺼내고(널로 바꿈) 셸은 넘긴 뒤 다시 만지지 않는다.
+    let p = unsafe { BOOT_PLAN.swap(core::ptr::null_mut(), Ordering::AcqRel).as_mut() }?;
+    let j = BootJoin::new(*p);
+    p.wipe();
+    Some(j)
+}
+
+/// IP 를 준 공유기 알림 (IO 코어가 쓰고 메인이 가져감): 0 빔 · 1 쓰는 중 · 2 있음 · 3 메인이 읽는 중
+static FAST_ST: AtomicU8 = AtomicU8::new(0);
+struct FastSlot(UnsafeCell<(FastAp, FastRes, u32)>);
+// SAFETY: `FAST_ST` 로 쓰는 쪽(IO 코어)과 읽는 쪽(메인)이 같은 때 칸을 만지지 않는다 (1·3 은 한쪽만 잡음).
+unsafe impl Sync for FastSlot {}
+static FAST: FastSlot = FastSlot(UnsafeCell::new((
+    FastAp { tag: [0; 4], bssid: [0; 6], chan: 0, freq: 0, cap: 0, rsn: [0; 48], rsn_len: 0 },
+    FastRes::None,
+    0,
+)));
+
+/// IO 코어: 기억할 공유기를 내놓는다. 메인이 읽는 중이면 `false` (다음 걸음에 다시)
+fn fast_put(v: (FastAp, FastRes, u32)) -> bool {
+    let cas = |from: u8| FAST_ST.compare_exchange(from, 1, Ordering::Acquire, Ordering::Relaxed).is_ok();
+    if !cas(0) && !cas(2) {
+        return false;
+    }
+    // SAFETY: 상태 1 = 이 코어만 칸을 만진다
+    unsafe { *FAST.0.get() = v };
+    FAST_ST.store(2, Ordering::Release);
+    true
+}
+
+/// 메인 코어: IP 를 준 공유기 (새로 나왔을 때 한 번) — `(공유기, 바로 가기 결과, 칩이 켜진 뒤 IP 까지 ms)`. 기다리지 않는다
+pub fn wifi_fast_take() -> Option<(FastAp, FastRes, u32)> {
+    FAST_ST.compare_exchange(2, 3, Ordering::Acquire, Ordering::Relaxed).ok()?;
+    // SAFETY: 상태 3 = 메인만 칸을 만진다
+    let v = unsafe { *FAST.0.get() };
+    FAST_ST.store(0, Ordering::Release);
+    Some(v)
 }
 
 /// 창이 묻는 무선 상태
@@ -485,6 +609,7 @@ impl WifiRt {
             Chip::Mt(ref c) => c.chip().label,
             Chip::Iwl(ref c) => c.chip().label,
             Chip::Iwl7(ref c) => c.chip().label,
+            Chip::Blk(ref c) => c.label,
         }
     }
 
@@ -495,6 +620,39 @@ impl WifiRt {
     /// IO 코어가 반복마다 부른다(기다리지 않음)
     pub(crate) fn step(&mut self, now_ms: u64) {
         self.link.step(now_ms as u32);
+    }
+
+    /// 부팅 자동 접속 한 걸음 + IP 를 받으면 기억할 공유기를 내놓는다 (IO 코어, 기다리지 않음).
+    /// `on` = 무선 스위치, `has_ip` = 무선 IP 스택이 주소를 받았나
+    pub(crate) fn auto_step(&mut self, now_ms: u64, on: bool, has_ip: bool) {
+        let now = now_ms as u32;
+        self.auto_on = on;
+        if let Some(a) = self.auto.as_mut() {
+            a.step(&mut self.link, on, now, &mut |_x| {
+            });
+        }
+        let up = has_ip && self.link.state() == LinkState::Connected;
+        if up && !self.ip_seen {
+            let ready_at = self.auto.as_ref().map_or(0, |a| a.ready_at);
+            let since = if ready_at != 0 { now.wrapping_sub(ready_at) } else { 0 };
+            if let Some(a) = self.auto.as_ref() {
+                let f = FastAp::from_ap(wifi::auto::net_tag(&a.salt(), self.link.ssid()), self.link.target());
+                self.ip_seen = fast_put((f, a.fast_result(&f), since));
+            } else {
+                self.ip_seen = true;
+            }
+        } else if !up {
+            self.ip_seen = false;
+        }
+    }
+
+    /// 블록 드라이버 지킴이 한 걸음 (IO 코어, `has_ip` = 무선 IP 스택이 주소를 받았나). 결론은 원자 값으로 셸에.
+    pub(crate) fn watch(&mut self, now_ms: u64, has_ip: bool) {
+        let Some(w) = self.watch.as_mut() else { return };
+        let l = &self.link;
+        if let Some(v) = w.step(now_ms as u32, l.dev.state(), l.state(), l.dev.scanning(), l.dev.aps().len(), has_ip) {
+            crate::wifiblk::set_verdict(v);
+        }
     }
 
     pub(crate) fn status(&self) -> WifiStatus {
@@ -534,6 +692,13 @@ impl WifiRt {
         if l.state() != LinkState::Idle {
             s.rssi = l.target().rssi.clamp(-127, 0) as i8;
         }
+        // 부팅 자동 접속이 찾는 중(접속 계층은 아직 쉼·바로 가기 실패 뒤): 창·셸 자동 접속에는 "찾는 중" 으로 (셸이 끼어들지 않게)
+        if self.auto_on
+            && self.auto.as_ref().is_some_and(BootJoin::busy)
+            && matches!(l.state(), LinkState::Idle | LinkState::NotFound | LinkState::Failed(_))
+        {
+            (s.state, s.step, s.fail_code) = (1, 1, 0);
+        }
         s
     }
 
@@ -548,11 +713,19 @@ impl WifiRt {
         self.link.dev.scan_start()
     }
 
+    /// 손으로(창·셸 자동 접속) 접속: 부팅 자동 접속은 손을 뗀다
     pub(crate) fn connect(&mut self, ssid: &[u8], pass: &[u8]) -> bool {
+        if let Some(a) = self.auto.as_mut() {
+            a.cancel();
+        }
         self.link.connect(ssid, pass)
     }
 
+    /// 끊기 (창·스위치 끔): 부팅 자동 접속도 그만
     pub(crate) fn disconnect(&mut self) {
+        if let Some(a) = self.auto.as_mut() {
+            a.cancel();
+        }
         self.link.disconnect();
     }
 
@@ -564,7 +737,7 @@ impl WifiRt {
 
     /// 돌려준다(칩은 이미 `stop` 됨): DMA 풀기 + 펌웨어 드라이버 다시 붙이기
     pub(crate) fn free(self, t: &BspToken) -> hal::uefi::Status {
-        let WifiRt { link, pci } = self;
+        let WifiRt { link, pci, .. } = self;
         let bus = link.into_dev().into_bus();
         bus.dma.free(t);
         pci.give_back(t)
@@ -593,6 +766,20 @@ pub(crate) fn start(t: &BspToken, pcis: &[Option<PciDev>], ws: WifiSetup, ticks_
     let note = |a: core::fmt::Arguments<'_>| {
         let _ = a;
     };
+    // 드라이버 블록(USB 의 `DRV\WIFI\<블록>\`)이 이 PC 의 칩을 맡으면 먼저 켜 본다. 다 안 되면 아래 붙박이 드라이버 (블록이 없으면 지금과 똑같다)
+    if let Some(plan) = crate::wifiblk::plan()
+        && let Some(dev) = pcis.iter().flatten().find(|p| (p.vendor, p.device) == plan.chip)
+    {
+        for (i, c) in plan.cands.iter().enumerate() {
+            let Some(c) = c else { continue };
+            if let Some(rt) = start_block(t, *dev, plan, c, tpu, &note) {
+                crate::wifiblk::set_used(i);
+                return Some(rt);
+            }
+            crate::wifiblk::set_start_failed(i);
+        }
+        note(format_args!("DRVM.fallback to=built-in why=no_block_started"));
+    }
     // Realtek 칩 표에 있는 장치를 먼저 본다 — 파일이 건네졌고 장치가 있을 때만. 없으면 QCA.
     let rtl = pcis.iter().flatten().find_map(|p| {
         let i = RTW_CHIPS.iter().position(|c| wifi::rtw::find_chip(p.vendor, p.device).is_some_and(|f| core::ptr::eq(f, c)))?;
@@ -734,7 +921,7 @@ pub(crate) fn start(t: &BspToken, pcis: &[Option<PciDev>], ws: WifiSetup, ticks_
         Chip::Ath(Ath10k::new(bus, Files { fw: ws.fw, board2: ws.board2 }))
     };
     let seed = hal::time::tsc();
-    let rt = WifiRt { link: WifiLink::new(chip, seed ^ (seed << 21)), pci: dev };
+    let rt = WifiRt { link: WifiLink::new(chip, seed ^ (seed << 21)), pci: dev, watch: None, auto: None, auto_on: false, ip_seen: false };
     let p = mem.as_mut_ptr().cast::<WifiRt>();
     // SAFETY: `mem` 은 0 으로 채운 새 영역(4 KiB 정렬, 크기 충분, 안 돌려줌). 값을 한 번 써 넣고 `'static` 로 빌린다(이 메모리는 이 값 말고 아무도 안 만진다).
     let rt: &'static mut WifiRt = unsafe {
@@ -749,6 +936,7 @@ pub(crate) fn start(t: &BspToken, pcis: &[Option<PciDev>], ws: WifiSetup, ticks_
         let _ = release(rt, t);
         return None;
     }
+    rt.auto = take_boot_join(); // 켜진 뒤에만 가져감 (켜기에 실패한 후보가 계획을 버리지 않게)
     ACTIVE.store(true, Ordering::Relaxed);
     Some(rt)
 }
@@ -760,4 +948,86 @@ pub(crate) fn release(w: &'static mut WifiRt, t: &BspToken) -> hal::uefi::Status
     // SAFETY: 이 자리의 값은 `start` 가 쓴 것이고, 여기서 한 번만 읽어 간다(호출한 쪽은 이 참조를 더 쓰지 않는다 — 소유권을 넘겼다).
     let owned = unsafe { core::ptr::read(w) };
     owned.free(t)
+}
+
+/// 블록 드라이버 하나를 켠다 (메인 코어, 부팅 중). 못 켜면 칩을 끄고 돌려준 뒤 `None` + 이 PC 의 "안 되는 파일" 에 적는다.
+/// 드라이버 블록 열기·켜기에 주는 최대 시간 (초). 붙박이 드라이버가 가장 느린 칩에서도 몇 초면 켜지므로 넉넉히 30 초
+const BLOCK_START_WATCHDOG_S: usize = 30;
+
+fn start_block(t: &BspToken, dev: PciDev, plan: &crate::wifiblk::BlockPlan, c: &crate::wifiblk::BlockCand, tpu: u64, note: &dyn Fn(core::fmt::Arguments<'_>)) -> Option<&'static mut WifiRt> {
+    let api = c.api;
+    note(format_args!("DRVM.start file={} bar={} uc={:#x} dma={} below4g={}", c.file, api.bar, api.bar_uc_bytes, api.dma_bytes, api.dma_below_4g));
+    let Some(bar) = dev.bar(t, u8::try_from(api.bar).unwrap_or(9)).filter(|b| !b.io) else {
+        note(format_args!("DRVM.start file={} res=fail why=bar", c.file));
+        return None;
+    };
+    let s = dev.take_over_nic(t);
+    if s != hal::uefi::SUCCESS {
+        note(format_args!("DRVM.start file={} res=fail why=take_over status={s:#x}", c.file));
+        return None;
+    }
+    let _ = dev.enable_bus_master(t);
+    if api.bar_uc_bytes != 0 {
+        let _ = hal::uefi::set_mem_type(t, bar.addr, api.bar_uc_bytes, 0x18);
+    }
+    let pages = (api.dma_bytes as usize).div_ceil(4096).clamp(1, 4096);
+    let Some(dma) = dev.dma_alloc(t, pages) else {
+        note(format_args!("DRVM.start file={} res=fail why=dma pages={pages}", c.file));
+        let _ = dev.give_back(t);
+        return None;
+    };
+    if api.dma_below_4g != 0 && dma.dev + dma.len() as u64 > 0x1_0000_0000 {
+        note(format_args!("DRVM.start file={} res=fail why=dma_above_4g", c.file));
+        dma.free(t);
+        let _ = dev.give_back(t);
+        return None;
+    }
+    let Some(mem) = hal::uefi::alloc_pages(t, core::mem::size_of::<WifiRt>(), false) else {
+        note(format_args!("DRVM.start file={} res=fail why=memory", c.file));
+        dma.free(t);
+        let _ = dev.give_back(t);
+        return None;
+    };
+    // SAFETY: 이 장치의 메모리 BAR 물리 주소(UEFI 는 그대로 매핑).
+    let m = unsafe { Mmio::new(bar.addr) };
+    let bus = PciBus { dev, t: t as *const BspToken, m, dma, ticks_per_us: tpu };
+    let chip = Chip::Blk(crate::wifiblk::Blk::new(c, bus, plan.files));
+    let seed = hal::time::tsc();
+    let rt = WifiRt { link: WifiLink::new(chip, seed ^ (seed << 21)), pci: dev, watch: Some(drvmgr::wifi::Watch::default()), auto: None, auto_on: false, ip_seen: false };
+    let p = mem.as_mut_ptr().cast::<WifiRt>();
+    // SAFETY: `start` 와 같다 (0 으로 채운 새 영역, 안 돌려줌, 이 값만 쓴다). 자리가 정해진 뒤 호스트 표 ctx 를 맞춘다.
+    let rt: &'static mut WifiRt = unsafe {
+        p.write(rt);
+        &mut *p
+    };
+    let Chip::Blk(b) = &mut rt.link.dev else { unreachable!() };
+    // 켜다 멈추면 다음 부팅이 이 파일을 건너뛰게 — 바로 앞에 표시, 돌아오면 지움.
+    // 그리고 감시 타이머: 열기·켜기가 BLOCK_START_WATCHDOG_S 안에 안 돌아오면 펌웨어가 PC 를 다시 시작한다
+    // (사람이 전원을 누르지 않아도 다음 부팅에서 이 블록을 건너뛰고 보호 판·붙박이로 감 — 마스터님 2026-12-18)
+    crate::wifiblk::mark_try(t, plan.chip, &c.sha);
+    hal::uefi::watchdog_arm(t, BLOCK_START_WATCHDOG_S);
+    note(format_args!("DRVM.watchdog file={} on={}s", c.file, BLOCK_START_WATCHDOG_S));
+    let r = b.open();
+    if r != 0 {
+        hal::uefi::watchdog_off(t);
+        crate::wifiblk::clear_try(t);
+        note(format_args!("DRVM.start file={} res=fail why=open code={r}", c.file));
+        crate::wifiblk::mark_bad(t, plan.chip, &c.sha);
+        let _ = release(rt, t);
+        return None;
+    }
+    let st = rt.link.dev.start();
+    hal::uefi::watchdog_off(t);
+    crate::wifiblk::clear_try(t);
+    rt.link.dev.bus_detach();
+    if st != DevState::Ready {
+        note(format_args!("DRVM.start file={} res=fail why=start state={st:?}", c.file));
+        crate::wifiblk::mark_bad(t, plan.chip, &c.sha);
+        let _ = release(rt, t);
+        return None;
+    }
+    note(format_args!("DRVM.start file={} res=ok mac={:02x?}", c.file, rt.mac()));
+    rt.auto = take_boot_join(); // 켜진 뒤에만 가져감 (켜기에 실패한 후보가 계획을 버리지 않게)
+    ACTIVE.store(true, Ordering::Relaxed);
+    Some(rt)
 }

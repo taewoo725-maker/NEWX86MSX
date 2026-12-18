@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-18
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! 예약 코어 파일 서비스 켜기·끄기 (UEFI): 에뮬 껍데기(S1)와 시험 프로그램이 같이 쓰는 "한 번에 켜는" 묶음.
 //!
 //! [`Storage::start`]:
@@ -35,16 +35,26 @@ use io_svc::blockio::{BlockClient, BlockServer, BlockShared, Step as BlkStep};
 use io_svc::filedev::{FileDev, Lend};
 use io_svc::{Client, Server, Shared, Store};
 use io_usb::blk::UsbDisk;
-use io_usb::xhci::{Kbd, Midi, Mouse, Msc, Nic as UsbNic, Pad, Replug, StickEvent, Xhci};
+use io_usb::xhci::{Attach, Holder, Kbd, Midi, Mouse, Msc, Nic as UsbNic, Pad, Replug, StickEvent, Takers, Xhci};
 use nic_pci::uefi::PciNic;
 
 mod audiosvc;
 mod camsvc;
 pub use camsvc::{PIXELS as CAMERA_PIXELS, camera};
 pub mod iostat;
+mod lanblk;
 mod netsvc;
+mod wifiblk;
 mod wifisvc;
-pub use audiosvc::AudioPort;
+pub use audiosvc::{AudioPort, OutDiag as AudioOutDiag, set_usb_sound_hook};
+pub use lanblk::{LanPlan, LanResult, lan_block_result, lan_present, lan_try_guard, set_lan_block};
+pub use nic_pci::uefi::LanBlockInit;
+pub use wifiblk::{BlockCand, BlockPlan, set_wifi_block, wifi_block_result};
+pub use wifisvc::{WifiPresent, wifi_present};
+pub use io_usb::xhci::mouse_raw as usb_mouse_raw; // 시험판: USB 마우스 처음 보고들 (M590 진단)
+pub use wifisvc::{set_wifi_boot, wifi_fast_take};
+/// 부팅 자동 접속 계획·빠른 다시 접속 기억 글 (셸이 만들고 읽음)
+pub use wifi::auto as wifi_auto;
 pub use wifisvc::{IWL_CHIPS, IwlChip, MT_CHIPS, RTW_CHIPS, WifiAp, WifiSetup, set_iwl_files, set_mt_files, set_rtw_files, WifiStatus, is_active as wifi_active};
 pub use net::{LastLease, Manual};
 pub use netsvc::{NetProxy, NetStatus};
@@ -266,6 +276,18 @@ fn store_pad_mask(a: &Option<Pad>, b: &Option<Pad>) {
     PAD_MASK.store(on(a) | (on(b) << 1), Ordering::Release);
 }
 
+/// 넘겨받은 컨트롤러에 지금 붙어 있는 키보드·마우스 (비트 0 = 마우스 하나라도, 비트 1 = 키보드 하나라도). IO 코어가 쓰고 메인이 읽는다.
+static INPUT_MASK: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// 키보드·마우스 손잡이 수 (넘겨받을 때 붙어 있던 것 + 켠 뒤 꽂을 것을 위한 빈 손잡이)
+const INPUTS: usize = 2;
+
+fn store_input_mask(kbds: &[Option<Kbd>], mice: &[Option<Mouse>]) {
+    let m = mice.iter().flatten().any(Mouse::attached);
+    let k = kbds.iter().flatten().any(Kbd::attached);
+    INPUT_MASK.store(u8::from(m) | (u8::from(k) << 1), Ordering::Release);
+}
+
 /// 예약 코어로 넘기는 상태(소유권 이동: 메인이 넣고 → 코어가 쓰고 → 코어가 끝난 뒤 메인이 되찾음).
 struct IoState {
     vol: Volume<OwnDisk>,
@@ -275,8 +297,13 @@ struct IoState {
     next_watch: u64,
     two: Second,
     srv: Server<'static, CH, Q>,
-    kbd: Option<Kbd>,
-    mouse: Option<Mouse>,
+    /// 키보드·마우스 손잡이: 넘겨받을 때 붙어 있던 것과 켠 뒤 꽂을 것을 위한 빈 것 (부팅 방식만, 빈 것은 `attached() == false`).
+    /// 무선 수신기는 키보드 칸이 장치를 들고 마우스 칸이 같은 슬롯을 같이 쓴다
+    kbds: [Option<Kbd>; INPUTS],
+    mice: [Option<Mouse>; INPUTS],
+    /// USB 메모리 손잡이가 둘 다 차 있을 때 새 키보드·마우스·패드를 잡는 빈 장치 버퍼와 그 지켜보기 상태
+    holder: Option<Holder>,
+    new_replug: Replug,
     pad: Option<Pad>,
     /// 같은 컨트롤러의 둘째 패드 (포트 B)
     pad2: Option<Pad>,
@@ -342,6 +369,9 @@ impl IoState {
             switch(n, io, wired_on);
             if let Some(p) = pcinic.as_mut() {
                 io.set_pci(p);
+                if p.is_block() && n.diag().1 {
+                    lanblk::note_ip(); // 블록으로 켠 유선에서 IP 를 받았다 (셸이 PCMEM.INI 에 "됨" 으로)
+                }
             } else if let Some(u) = nic.as_mut() {
                 io.set(x, u);
             }
@@ -378,6 +408,9 @@ impl IoState {
             }
         }
         if let Some(w) = wifi.as_deref_mut() {
+            let has_ip = wnet.as_ref().is_some_and(|n| n.diag().1);
+            w.watch(now_ms, has_ip);
+            w.auto_step(now_ms, wifi_on, has_ip); // 부팅 자동 접속 (칩이 켜지자마자, 메인 고리를 기다리지 않음) + IP 를 준 공유기 기억
             netsvc::publish_wifi(&w.status());
             netsvc::publish_snap(w, wnet.as_mut(), now_ms as u32);
         }
@@ -416,6 +449,21 @@ impl IoState {
         }
     }
 
+    /// 붙어 있던 USB 오디오 장치가 빠졌는지 본다 (0.5 초마다). 빠지면 슬롯·버퍼를 정리하고 소리 상태를 비운다. 새로 꽂힌 것은 지켜보기들이 빈 버퍼에 붙인다.
+    fn audio_gone_step(&mut self) {
+        let Some(a) = self.audio.as_mut() else { return };
+        if !a.attached() {
+            return;
+        }
+        let ids = a.slot_mut().dev.as_ref().map(io_usb::xhci::UsbAudio::vendor_product);
+        let Some((g, was_running)) = self.vol.disk_mut().x.watch_audio(a.slot_mut()) else { return };
+        a.on_detached(was_running);
+        for st in [&mut self.replug, &mut self.two.replug, &mut self.new_replug] {
+            st.mark_empty(g);
+        }
+        let _ = ids;
+    }
+
     /// USB 메모리가 빠졌는지·다시 꽂혔는지 0.5 초마다 살핀다. 다시 꽂힌 것이 같은 볼륨이면 읽어 둔 것을 버리고 이어 쓴다(다른 볼륨이면 쓰지 않는다).
     fn stick_step(&mut self) {
         let now = hal::time::tsc();
@@ -424,9 +472,19 @@ impl IoState {
         }
         self.next_watch = now + self.ticks_per_us.saturating_mul(500_000);
         self.pad_step();
+        self.input_step();
+        self.audio_gone_step();
         self.second_step();
+        self.new_step();
         let d = self.vol.disk_mut();
-        let Some(ev) = d.x.watch_stick(&mut d.m, &mut self.replug, self.two.m.as_ref(), &mut []) else { return };
+        let pads = &mut [self.pad.as_mut(), self.pad2.as_mut()];
+        let take = &mut Takers { pads, kbds: &mut self.kbds, mice: &mut self.mice, audio: self.audio.as_mut().map(audiosvc::AudioCore::slot_mut) };
+        let Some(ev) = d.x.watch_stick(&mut d.m, &mut self.replug, self.two.m.as_ref(), take) else { return };
+        if let StickEvent::Device { what, vid, pid } = ev {
+            // 부팅 USB 가 빠진 동안 그 자리 지켜보기가 받은 새 장치(저장장치 아님): 저장장치 일로 세지 않는다
+            self.device_attached("boot slot", what, vid, pid);
+            return;
+        }
         MEDIA_GEN.fetch_add(1, Ordering::AcqRel);
         // 시험판 기록: IO 코어에서 만든 줄을 메인이 가져가는 통(무선 기록과 같은 통)
         if ev != StickEvent::Attached {
@@ -462,10 +520,74 @@ impl IoState {
     fn pad_step(&mut self) {
         let x = &mut self.vol.disk_mut().x;
         for p in [self.pad.as_mut(), self.pad2.as_mut()].into_iter().flatten() {
-            if x.watch_pad(p, &mut self.two.replug) {
+            if let Some(g) = x.watch_pad(p) {
+                for st in [&mut self.replug, &mut self.two.replug, &mut self.new_replug] {
+                    st.mark_empty(g);
+                }
             }
         }
         store_pad_mask(&self.pad, &self.pad2);
+    }
+
+    /// 붙어 있는 키보드·마우스(무선 수신기)가 빠졌는지 본다. 빠지면 슬롯만 돌려주고 손잡이는 빈 채로 두어 다시 꽂을 때 쓴다.
+    /// 눌린 채 빠진 키·단추가 남지 않게 빈 보고를 하나씩 메인에 넘긴다. 새로 꽂힌 것은 지켜보기들이 빈 손잡이에 붙인다.
+    fn input_step(&mut self) {
+        let x = &mut self.vol.disk_mut().x;
+        let mut gone = [None; INPUTS * 2];
+        let mut n = 0;
+        for k in self.kbds.iter_mut().flatten() {
+            if let Some(g) = x.watch_kbd(k) {
+                gone[n] = Some(g);
+                n += 1;
+                if let Some(tx) = self.key_tx.as_ref() {
+                    let _ = tx.push([0; 8]); // 모든 키 뗌
+                }
+            }
+        }
+        for m in self.mice.iter_mut().flatten() {
+            let shared_gone = gone[..n].iter().flatten().any(|g| m.drop_shared(g.slot));
+            let own = if shared_gone { None } else { x.watch_mouse(m) };
+            if let Some(g) = own {
+                gone[n] = Some(g);
+                n += 1;
+            }
+            if shared_gone || own.is_some() {
+                if let Some(tx) = self.mouse_tx.as_ref() {
+                    let _ = tx.push(MouseEvent::default()); // 단추 뗌
+                }
+            }
+        }
+        for g in gone[..n].iter().flatten() {
+            for st in [&mut self.replug, &mut self.two.replug, &mut self.new_replug] {
+                st.mark_empty(*g);
+            }
+        }
+        store_input_mask(&self.kbds, &self.mice);
+    }
+
+    /// USB 메모리 손잡이가 둘 다 차 있을 때만(그때는 아무 지켜보기도 빈 자리를 보지 않는다): 새로 꽂힌 키보드·마우스·패드를 잡는다.
+    fn new_step(&mut self) {
+        let d = self.vol.disk_mut();
+        // 부팅 자리가 비었으면 그 지켜보기가, 둘째 자리가 비었고 부팅 USB 가 살아 있으면 둘째 지켜보기가 빈 자리를 본다 (`second_step`)
+        let others_scan = d.m.slot() == 0 || (d.m.attached() && self.two.m.as_ref().is_some_and(|m| m.slot() == 0));
+        let (Some(h), false) = (self.holder.as_mut(), others_scan) else {
+            self.new_replug = Replug::default(); // 다른 지켜보기가 보는 동안의 일은 모르니 처음부터
+            return;
+        };
+        let pads = &mut [self.pad.as_mut(), self.pad2.as_mut()];
+        let take = &mut Takers { pads, kbds: &mut self.kbds, mice: &mut self.mice, audio: self.audio.as_mut().map(audiosvc::AudioCore::slot_mut) };
+        let Some(ev) = d.x.watch_new(h, &mut self.new_replug, [Some(&d.m), self.two.m.as_ref()], take) else { return };
+        match ev {
+            StickEvent::Device { what, vid, pid } => self.device_attached("new", what, vid, pid),
+            _ => {}
+        }
+    }
+
+    /// 새로 꽂힌 것이 저장장치가 아니었을 때: 패드·키보드·마우스 표시를 고치고 시험판 기록 줄을 남긴다.
+    #[allow(unused_variables)]
+    fn device_attached(&mut self, by: &str, what: Attach, vid: u16, pid: u16) {
+        store_pad_mask(&self.pad, &self.pad2);
+        store_input_mask(&self.kbds, &self.mice);
     }
 
     /// 둘째 USB 메모리가 꽂혔는지·빠졌는지 본다. 부팅 USB 가 빠져 있는 동안에는 새로 꽂힌 것을 부팅 자리가 먼저 받는다.
@@ -476,9 +598,11 @@ impl IoState {
             return;
         }
         let pads = &mut [self.pad.as_mut(), self.pad2.as_mut()];
-        let Some(ev) = d.x.watch_stick(m2, &mut self.two.replug, Some(&d.m), pads) else { return };
-        if ev == StickEvent::Pad {
-            store_pad_mask(&self.pad, &self.pad2);
+        let take = &mut Takers { pads, kbds: &mut self.kbds, mice: &mut self.mice, audio: self.audio.as_mut().map(audiosvc::AudioCore::slot_mut) };
+        let Some(ev) = d.x.watch_stick(m2, &mut self.two.replug, Some(&d.m), take) else { return };
+        if let StickEvent::Device { what, vid, pid } = ev {
+            // 저장장치가 아니었다(키보드·마우스·패드·그 밖): USB 메모리 일로 보지 않는다
+            self.device_attached("second slot", what, vid, pid);
             return;
         }
         MEDIA_GEN.fetch_add(1, Ordering::AcqRel);
@@ -499,13 +623,14 @@ impl IoState {
     /// # Safety
     /// `p` 의 입력·MIDI 칸을 이 호출 동안 다른 곳이 만지지 않아야 한다(`vol` 은 건드리지 않는다).
     unsafe fn poll_inputs_on(p: *mut Self, x: &mut Xhci) {
+        hal::uefi::i2ctp::io_step(); // I2C 터치패드(있을 때): 한 걸음만, 기다리지 않음
         // SAFETY: 함수 조건.
-        let (kbd, key_tx) = unsafe { (&mut (*p).kbd, &(*p).key_tx) };
+        let (kbds, key_tx) = unsafe { (&mut (*p).kbds, &(*p).key_tx) };
         // SAFETY: 위와 같음.
-        let (pad, pad2, pad_tx, mouse, mouse_tx) = unsafe { (&mut (*p).pad, &mut (*p).pad2, &(*p).pad_tx, &mut (*p).mouse, &(*p).mouse_tx) };
+        let (pad, pad2, pad_tx, mice, mouse_tx) = unsafe { (&mut (*p).pad, &mut (*p).pad2, &(*p).pad_tx, &mut (*p).mice, &(*p).mouse_tx) };
         // SAFETY: 위와 같음.
         let (midi, midi_out, midi_dead, midi_in) = unsafe { (&mut (*p).midi, &mut (*p).midi_out, &mut (*p).midi_dead, &(*p).midi_in) };
-        if let (Some(k), Some(tx)) = (kbd.as_mut(), key_tx.as_ref()) {
+        for (k, tx) in kbds.iter_mut().flatten().filter_map(|k| Some((k, key_tx.as_ref()?))) {
             while let Some(r) = k.poll_report(x) {
                 if tx.push(r).is_err() {
                     break; // 가득이면 버린다(메인이 오래 안 읽음)
@@ -522,10 +647,10 @@ impl IoState {
                 }
             }
         }
-        if let (Some(m), Some(tx)) = (mouse.as_mut(), mouse_tx.as_ref())
-            && let Some(e) = m.poll(x)
-        {
-            let _ = tx.push(e);
+        for (m, tx) in mice.iter_mut().flatten().filter_map(|m| Some((m, mouse_tx.as_ref()?))) {
+            if let Some(e) = m.poll(x) {
+                let _ = tx.push(e);
+            }
         }
         // USB MIDI: 메인이 넣은 바이트를 장치로(작은 묶음), 장치가 보낸 바이트를 메인으로. 보내기에 실패하면 그 묶음은 버린다.
         if let Some(d) = midi.as_mut() {
@@ -708,6 +833,7 @@ extern "efiapi" fn io_core(_arg: *mut c_void) {
     if let Some(w) = s.wifi.as_mut() {
         w.stop();
     }
+    hal::uefi::i2ctp::io_release(); // 터치패드를 메인에 돌려줌 (이 뒤로 메인이 프레임마다 한 번 읽음)
     IO.exited.store(true, Ordering::Release);
 }
 
@@ -1126,7 +1252,13 @@ impl Storage {
             None
         };
         // 소리 복사 사본 링(IO 코어만 만진다). 못 잡으면 USB 오디오 없이 계속.
-        let audio = match audio_dev {
+        // 부팅 때 장치가 없어도 (소리를 켰으면) 빈 버퍼 한 벌을 잡아 둔다 — 뒤에 꽂힌 USB 오디오를 IO 코어가 그대로 붙이게 (펌웨어·할당 없이)
+        let audio_slot = match audio_dev {
+            Some(a) => Some(io_usb::xhci::AudioSlot { dev: Some(a), spare: None }),
+            None if mode == Mode::Boot => x.spare_audio(t).map(|s| io_usb::xhci::AudioSlot { dev: None, spare: Some(s) }),
+            None => None,
+        };
+        let audio = match audio_slot {
             Some(a) => match hal::uefi::alloc_pages(t, audiosvc::RING_FRAMES * 4, false) {
                 // SAFETY: AllocatePages 는 4 KiB 정렬(i16 정렬 충족)·0 으로 채운 영역을 주고, 길이는 RING_FRAMES × 4 바이트 = RING_FRAMES × 2 개의 i16 이다. 이 손잡이만 쓴다(돌려주지 않음).
                 Some(b) => Some(audiosvc::AudioCore::new(a, unsafe { core::slice::from_raw_parts_mut(b.as_mut_ptr().cast::<i16>(), audiosvc::RING_FRAMES * 2) }, clk.ticks_per_us)),
@@ -1176,7 +1308,12 @@ impl Storage {
             && let Some(setup) = net_setup
         {
             if let Some((dev, id)) = nic_pci::uefi::find(&pcis[..np]) {
-                if let Ok(p) = nic_pci::uefi::start(t, dev, id, clk.ticks_per_us) {
+                // 유선랜 블록(DRV\LAN)이 이 카드를 맡으면 먼저 블록으로, 안 되면 같은 부팅에서 내장 드라이버로 (`nic_pci::uefi::start_with`)
+                let blk = lanblk::plan_for(dev.vendor, dev.device);
+                lanblk::set_tpu(clk.ticks_per_us);
+                let (started, bfail) = nic_pci::uefi::start_with(t, dev, id, clk.ticks_per_us, blk);
+                lanblk::note_start(blk.is_some(), started.as_ref().is_ok_and(PciNic::is_block), bfail);
+                if let Ok(p) = started {
                     net_state = make_net(t, &clk, setup, p.mac());
                     if net_state.is_none() {
                         let _ = p.free(t);
@@ -1253,14 +1390,26 @@ impl Storage {
             two.vol = mount2(&mut vol.disk_mut().x, m2);
         }
         SECOND_IN.store(two.vol.is_some(), Ordering::Release);
-        // 켠 뒤에 꽂을 패드를 위한 빈 손잡이도 지금 잡아 둔다(부팅 방식만)
+        // 켠 뒤에 꽂을 패드·키보드·마우스(무선 수신기를 뺐다 다시 꽂기 포함)를 위한 빈 손잡이도 지금 잡아 둔다(부팅 방식만).
+        // 넘겨받을 때 붙어 있던 것 말고도 키보드·마우스 하나씩은 늘 빈 것이 있다. IO 코어는 메모리를 새로 잡지 못하므로 여기서.
         let (mut pad, mut pad2) = (pad, pad2);
+        let mut kbds: [Option<Kbd>; INPUTS] = [kbd, None];
+        let mut mice: [Option<Mouse>; INPUTS] = [mouse, None];
+        let mut holder = None;
         if mode == Mode::Boot {
             let x = &mut vol.disk_mut().x;
             pad = pad.or_else(|| x.spare_pad(t));
             pad2 = pad2.or_else(|| x.spare_pad(t));
+            for k in kbds.iter_mut().filter(|k| k.is_none()) {
+                *k = x.spare_kbd(t);
+            }
+            for m in mice.iter_mut().filter(|m| m.is_none()) {
+                *m = x.spare_mouse(t);
+            }
+            holder = x.spare_holder(t);
         }
         store_pad_mask(&pad, &pad2);
+        store_input_mask(&kbds, &mice);
         // 카메라(부팅 방식만): 받을 메모리를 지금 잡아 둔다. 못 잡으면 카메라 없이 계속.
         let camera = match camera_dev {
             Some(c) if mode == Mode::Boot => match (hal::uefi::alloc_pages(t, camsvc::WORK_BYTES, false), hal::uefi::alloc_pages(t, camsvc::OUT_BYTES, false)) {
@@ -1278,7 +1427,7 @@ impl Storage {
             None => None,
         };
         // SAFETY: IO 코어를 시작하기 전이라 메인만 만진다.
-        unsafe { (*IO.st.get()).put(IoState { vol, vol_ident, replug: Replug::default(), next_watch: 0, two, srv: server, kbd, mouse, pad, pad2, midi, midi_dead: false, audio, camera, midi_out: Some(midi_out), midi_in: Some(midi_in), pad_tx: Some(pad_tx), key_tx: Some(key_tx), mouse_tx: Some(mouse_tx), nic, pcinic, net: net_core, ionic, wifi: wifi_rt, wnet: wnet_core, wionic, route_wifi: false, ticks_per_us: clk.ticks_per_us }) };
+        unsafe { (*IO.st.get()).put(IoState { vol, vol_ident, replug: Replug::default(), next_watch: 0, two, srv: server, kbds, mice, holder, new_replug: Replug::default(), pad, pad2, midi, midi_dead: false, audio, camera, midi_out: Some(midi_out), midi_in: Some(midi_in), pad_tx: Some(pad_tx), key_tx: Some(key_tx), mouse_tx: Some(mouse_tx), nic, pcinic, net: net_core, ionic, wifi: wifi_rt, wnet: wnet_core, wionic, route_wifi: false, ticks_per_us: clk.ticks_per_us }) };
         // SAFETY: io_core 는 펌웨어를 부르지 않고, 상태는 'static.
         let s = unsafe { mp.start_this_nonblocking(t, io_core, cpu, core::ptr::null_mut()) };
         if s != hal::uefi::SUCCESS {
@@ -1303,8 +1452,14 @@ impl Storage {
         Ok(Self { client, keys: key_rx, mice: mouse_rx, pads: pad_rx, midi_tx, midi_rx, cpu, clk, exfat, has_kbd, has_mouse, has_midi, has_audio, net: net_proxy })
     }
 
-    /// USB 오디오를 켜고 끌 손잡이. 장치가 붙어 있을 때만(`has_audio`). 셸 `AudioOut` 어댑터가 가진다(복사 가능, 늘 같은 하나를 가리킴).
+    /// USB 오디오를 켜고 끌 손잡이. 장치가 붙어 있을 때만(`has_audio` 이고 지금 꽂혀 있음 — 뒤에 꽂힌 장치도 잡힌다). 셸 `AudioOut` 어댑터가 가진다(복사 가능, 늘 같은 하나를 가리킴).
     pub fn audio_port(&self) -> Option<AudioPort> {
+        (self.has_audio && AudioPort::attached()).then(AudioPort::new)
+    }
+
+    /// USB 오디오 손잡이 — 지금 꽂혀 있지 않아도 IO 코어가 오디오 자리(장치 또는 뒤에 꽂힐 빈 버퍼)를 들고 있으면 준다.
+    /// 셸이 부팅 때 하나 받아 두고, 꽂힘·빠짐은 [`AudioPort::present`] 로 프레임마다 본다(실행 중 출력 전환).
+    pub fn audio_port_any(&self) -> Option<AudioPort> {
         self.has_audio.then(AudioPort::new)
     }
 
@@ -1313,8 +1468,19 @@ impl Storage {
         self.has_kbd
     }
 
+    /// 넘겨받을 때 같은 컨트롤러에 USB 마우스가 있었는가 (켠 뒤 꽂거나 뺀 것은 [`Storage::mouse_now`])
     pub fn has_mouse(&self) -> bool {
         self.has_mouse
+    }
+
+    /// 지금 넘겨받은 컨트롤러에 USB 마우스(무선 수신기 포함)가 붙어 있는가. 켠 뒤에 꽂거나 뺀 것도 따른다.
+    pub fn mouse_now(&self) -> bool {
+        INPUT_MASK.load(Ordering::Acquire) & 1 != 0
+    }
+
+    /// 지금 넘겨받은 컨트롤러에 USB 키보드(무선 수신기 포함)가 붙어 있는가. 켠 뒤에 꽂거나 뺀 것도 따른다.
+    pub fn keyboard_now(&self) -> bool {
+        INPUT_MASK.load(Ordering::Acquire) & 2 != 0
     }
 
     /// 같은 컨트롤러의 게임패드·조이스틱(·서술자로 해석되는 비부트 마우스/태블릿)이 있는가.
@@ -1504,7 +1670,7 @@ fn make_net(t: &BspToken, clk: &Clock, setup: NetSetup, mac: [u8; 6]) -> Option<
 
 /// 상태를 풀어 키보드·마우스·디스크 버퍼를 돌려주고 컨트롤러를 펌웨어에 돌려준다(IO 코어가 서 있을 때만).
 fn free_state(st: IoState, t: &BspToken) -> Status {
-    let IoState { vol, two, kbd, mouse, pad, pad2, midi, audio, camera, nic, pcinic, wifi, net, wnet, .. } = st;
+    let IoState { vol, two, kbds, mice, holder, pad, pad2, midi, audio, camera, nic, pcinic, wifi, net, wnet, .. } = st;
     if let Some(c) = camera {
         c.into_dev().free(t);
     }
@@ -1525,11 +1691,14 @@ fn free_state(st: IoState, t: &BspToken) -> Status {
     if let Some(d) = midi {
         d.free(t);
     }
-    if let Some(k) = kbd {
+    for k in kbds.into_iter().flatten() {
         k.free(t);
     }
-    if let Some(o) = mouse {
+    for o in mice.into_iter().flatten() {
         o.free(t);
+    }
+    if let Some(h) = holder {
+        h.free(t);
     }
     if let Some(p) = pad {
         p.free(t);

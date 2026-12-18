@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-18
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! 무선랜 공통 계층 + QCA9377(ath10k) 드라이버 (3차 W1).
 //!
 //! 구성
@@ -17,6 +17,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ath10k;
+pub mod auto;
 pub mod dev;
 pub mod dot11;
 pub mod iwl;

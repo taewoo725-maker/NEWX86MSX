@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-08
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! Qualcomm Atheros QCA6174/QCA9377 (ath10k, PCIe) 무선랜 구동 — 9.0.23 `uefi/ath10k.c`(8.7.36~8.7.70)를 옮긴 것.
 //!
 //! 순서(C 와 같음): 칩 깨우기 → 콜드·웜 리셋 → 복사엔진(CE) 링 → 진단 CE 로 타깃 설정(init_config) → BMI 로 타깃 설정·보드데이터·OTP·펌웨어 올리기 → BMI_DONE
@@ -197,6 +197,10 @@ pub trait Bus: LogSink {
     /// 포트 입출력(Lenovo EC 의 무선 스위치용)
     fn inb(&mut self, port: u16) -> u8;
     fn outb(&mut self, port: u16, v: u8);
+    /// 기종 블록(BOARD)이 무선 스위치를 켜 주나: `Some(켜졌나)` = 블록이 했다 (내장 EC 방법을 또 하지 않는다), `None` = 블록 없음·못 함 (내장 방법이 한다)
+    fn board_wifi_on(&mut self) -> Option<bool> {
+        None
+    }
     /// 메모리 울타리(DMA 쓰기가 장치에 보이게)
     fn fence(&mut self) {}
     /// 켜기가 끝났다 — 켜는 동안만 쓰던 것(펌웨어를 부르는 PCI 설정 공간 접근 등)을 놓는다
@@ -2314,7 +2318,11 @@ impl<'a, B: Bus> Ath10k<'a, B> {
         dnote!(self.bus, "ATH.find id={:#010x} sub={:#010x} rev={}", id, sub, rev);
         let _ = rev;
         if sub == 0x0901_17AA {
-            self.ec_wifi_on(); // 이 Lenovo 모듈일 때만 EC 무선 스위치를 켠다
+            // 이 Lenovo 모듈일 때만 EC 무선 스위치를 켠다 — 기종 블록이 먼저 (했으면 같은 EC 를 또 기다리지 않음), 없으면 내장 방법
+            match self.bus.board_wifi_on() {
+                Some(_) => {}
+                None => self.ec_wifi_on(),
+            }
         }
         // PCI: D0, MEM+BM 켜기 (ASPM 은 BIOS 상태 그대로)
         let cmd = self.bus.cfg_read(4) & 0xFFFF;

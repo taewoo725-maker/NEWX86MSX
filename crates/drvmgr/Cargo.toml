@@ -1,0 +1,10 @@
+# made in Kim.T.W. 수정일 : 2026-12-19
+[package]
+name = "drvmgr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+drvabi = { path = "../drvabi" }
+wifi = { path = "../wifi" }

@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-17
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! Intel High Definition Audio 출력 (베어메탈, 폴링) — 9.0.23 `kernel/hda.c` 의 하드웨어 부분 (S1c).
 //!
 //! - 찾기: PCI(포트 CF8h/CFCh) 전부에서 분류 04:03(HD Audio)·04:01. 1차 = 아날로그 출력이 있는 장치, 2차 = 아무 출력(HDMI 등). 장치마다 4번까지 다시 시도.
@@ -24,6 +24,12 @@
 use crate::BspToken;
 use crate::dmar::DmaMaps;
 use crate::hda_amp;
+use drvabi::sound::{BlockResult, CodecInfo, SoundHook};
+
+/// 소리 블록 연결 (코덱 준비를 블록에게 먼저 묻기 — `hda_block.rs`)
+#[path = "hda_block.rs"]
+mod block_hook;
+pub use block_hook::set_sound_hook;
 use crate::hda_core::{self, ConnBuilder, DeadCodecs, QStep, QUIRKS, Watchdog, power_state, rirb_accept};
 use crate::uefi::stall;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -309,6 +315,9 @@ pub struct Hda {
     orig_pci: Option<(u32, u32)>,
     /// 지금 쓰는 코덱 퀴크 (주소, 표 항목) — 끝낼 때 `on_close` 실행
     quirk: Option<(u8, u8, &'static hda_core::Quirk)>,
+    /// 블록 갈고리 (`set_sound_hook` 으로 건 것을 열 때 가져옴) · 이번에 블록이 준비를 끝낸 코덱 (끝낼 때 블록 `close`)
+    block: Option<&'static dyn SoundHook>,
+    blk: Option<CodecInfo>,
     sd: u32,
     sd_index: usize,
     use_posbuf: bool,
@@ -324,6 +333,10 @@ pub struct Hda {
     pref: u8,
     /// 열린 컨트롤러의 코덱 마스크 (STATESTS) — 출력 선택을 바꿀 때 다시 훑으려고
     codecs: u16,
+    /// 훑어본 코덱에 있던 출력 핀 (비트 0 아날로그 스피커·라인·이어폰, 비트 1 HDMI·DP) — 셸 출력 장치 목록이 없는 것을 감추려고
+    outs: u8,
+    /// PCI 에서 찾은 HD Audio 컨트롤러 수 (둘 이상이면 열지 않은 쪽에 다른 출력이 있을 수 있음 — 그래픽 쪽 HDMI 등)
+    ctrls: u8,
     /// 장치 주소 − 물리 주소 (VT-d 로 다르게 보이는 PC, 0 = 같음) — 지금 열린 컨트롤러 것
     dma_off: i64,
     /// 컨트롤러별 허락 결과 (`uefi::vtd::hda_map`)
@@ -637,6 +650,9 @@ impl Hda {
         }
         let Some(afg) = afg else { return 0 };
         let vid = self.param(t, cad, 0, 0x00);
+        if matches!(vid >> 16, 0x8086 | 0x1002 | 0x10DE) {
+            self.outs |= 2; // 그래픽(인텔·AMD·엔비디아) 코덱 = HDMI·DP 출력
+        }
         if vid >> 16 == 0x8086 && analog_only == 1 {
             return 0; // 스피커 선택 때는 그래픽(HDMI) 코덱을 건드리지 않음
         }
@@ -673,9 +689,29 @@ impl Hda {
         }
         // GPIO 현재 값 읽기(진단 — 시험판만) + 퀴크 표 조회. SSID 가 표에 있을 때만 시퀀스를 쓴다.
         let quirk = hda_core::lookup_quirk(QUIRKS, vid, ssid);
+        // 블록에게 먼저 묻는다: 끝냈으면(Done) 내장 표의 `on_open` 은 건너뛴다. 못 했거나(Failed) 내 것이 아니면(NotMine) 내장 표로 (같은 부팅 안에서).
+        // 내장 표 항목은 블록이 끝냈어도 기억해 둔다 — 끝낼 때 블록 `close` 가 안 되면 내장 `on_close` 로 앰프를 끄기 위해.
+        let mut by_block = false;
+        if let Some(hook) = self.block {
+            let ci = CodecInfo { cad: cad as u8, afg: afg as u8, vid, ssid, ..CodecInfo::default() };
+            let r = hook.init(&ci, &mut block_hook::HalIo { h: self, t, cad, waited_us: 0 });
+            match r {
+                BlockResult::Done => {
+                    by_block = true;
+                    self.blk = Some(ci);
+                    self.info.add(" blk");
+                }
+                BlockResult::Failed => {
+                    self.info.add(" blkfail");
+                }
+                BlockResult::NotMine => {}
+            }
+        }
         if let Some(q) = quirk {
             self.quirk = Some((cad as u8, afg as u8, q));
-            self.run_steps(t, cad, afg, q.on_open);
+            if !by_block {
+                self.run_steps(t, cad, afg, q.on_open);
+            }
         }
         let afg_out = self.param(t, cad, afg, 0x12);
         let afg_in = self.param(t, cad, afg, 0x0D);
@@ -692,6 +728,16 @@ impl Hda {
             if w[n].ty == 4 {
                 w[n].pincaps = self.param(t, cad, n as u32, 0x0C);
                 w[n].config = self.cmd(t, cad, n as u32, 0xF_1C00);
+                // 출력 장치 목록용: 연결이 있는 출력 핀의 종류 (0 라인·1 스피커·2 이어폰 = 아날로그, HDMI 핀·4·5 = 디지털)
+                let (pc, cf) = (w[n].pincaps, w[n].config);
+                if pc & (1 << 4) != 0 && (cf >> 30) & 3 != 1 {
+                    let dev = (cf >> 20) & 0xF;
+                    if pc & (1 << 7) != 0 || dev == 4 || dev == 5 {
+                        self.outs |= 2;
+                    } else if dev <= 2 {
+                        self.outs |= 1;
+                    }
+                }
             }
             if caps & (1 << 8) != 0 {
                 self.read_connections(t, &mut w, cad, n);
@@ -1118,6 +1164,7 @@ impl Hda {
         self.cmd_failed = false;
         self.dead = DeadCodecs::new();
         self.quirk = None;
+        self.blk = None;
         // 리셋 전: 상태 기록 → 도는 엔진 멈춤 확인 (사양 3.3.7) → STATESTS 지우기 (낡은 비트가 없는 코덱을 가리키지 않게)
         if self.r32(0x08) & 1 != 0 {
             self.state_line("pre");
@@ -1270,7 +1317,12 @@ impl Hda {
             self.cmd(t, u32::from(u.cad), u32::from(u.pin), 0x7_0700);
             self.cmd(t, u32::from(u.cad), u32::from(u.dac), 0x7_0600);
         }
-        if let Some((cad, afg, q)) = self.quirk {
+        // 블록이 켰으면 블록 `close` (앰프 끄기). 못 하면 내장 표의 `on_close` 로 — 블록이 반쯤 하고 멈춰도 앰프는 꺼진다
+        let mut closed = false;
+        if let (Some(ci), Some(hook)) = (self.blk.take(), self.block) {
+            closed = hook.close(&ci, &mut block_hook::HalIo { h: self, t, cad: u32::from(ci.cad), waited_us: 0 }) == BlockResult::Done;
+        }
+        if !closed && let Some((cad, afg, q)) = self.quirk {
             self.run_steps(t, u32::from(cad), u32::from(afg), q.on_close);
         }
         // 스트림 SRST (RUN 이 꺼진 것 확인 뒤): 1 쓰기 → 1 읽힘 → 0 쓰기 → 0 읽힘
@@ -1348,6 +1400,8 @@ impl Hda {
             cmei: false,
             orig_pci: None,
             quirk: None,
+            block: block_hook::get(),
+            blk: None,
             sd: 0,
             sd_index: 0,
             use_posbuf: false,
@@ -1360,6 +1414,8 @@ impl Hda {
             hp_dead: false,
             pref,
             codecs: 0,
+            outs: 0,
+            ctrls: 0,
             dma_off: 0,
             maps,
             info: Info::new(),
@@ -1398,6 +1454,7 @@ impl Hda {
         if n == 0 {
             return Err(("snd: no HDA", h.info));
         }
+        h.ctrls = n as u8;
         let mut last = "snd: no output";
         let mut skip = [false; crate::dmar::MAX_HDA]; // 코덱이 없다고 끝난 컨트롤러는 다음 바퀴에서 건너뜀
         for pass in 0..2 {
@@ -1499,6 +1556,15 @@ impl Hda {
     /// 지금 고른 출력 (0 자동 · 1 스피커·라인 · 2 HDMI · 3 이어폰)
     pub fn pref(&self) -> u8 {
         self.pref
+    }
+
+    /// 이 PC 의 HD Audio 에 있는 출력 (스피커·라인·이어폰 아날로그, HDMI·DP) — 셸 "소리 출력 장치" 목록이 없는 줄을 감춘다.
+    /// 지금 쓰는 경로는 늘 있다고 보고, 컨트롤러가 둘 이상이면(열지 않은 쪽은 훑지 않음) 둘 다 있을 수 있다고 본다.
+    pub fn outputs(&self) -> (bool, bool) {
+        let multi = self.ctrls > 1;
+        let dig = self.digital();
+        let analog = self.outs & 1 != 0 || (self.nused > 0 && !dig) || multi;
+        (analog, self.outs & 2 != 0 || dig || multi)
     }
 
     /// 재생 위치 날값 (위치 버퍼 또는 LPIB, 바이트)
@@ -1629,3 +1695,4 @@ fn find_dac(w: &[Widget; MAX_NID], first: usize, last: usize, nid: usize, depth:
     }
     0
 }
+

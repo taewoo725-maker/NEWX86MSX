@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-12
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! xHCI 컨트롤러 하나를 넘겨받아 USB 대용량 저장장치(BOT)를 읽는다 — IO1-1·IO1-2 (`docs\IO1_USB저장장치_설계안.md`).
 //!
 //! 순서: [`Xhci::start`](펌웨어 드라이버 떼기 → 소유권 넘겨받기 → 멈춤·리셋 → 링·문맥 표 설정 → 돌리기)
@@ -16,6 +16,7 @@ use usb_host::cdc_ecm;
 use usb_host::ctx::{self, EpType, Speed};
 use usb_host::desc::{self, DeviceDesc, MscBot};
 use usb_host::hid;
+use usb_host::hotplug;
 use usb_host::midi;
 use usb_host::{hidpad, padmap};
 use usb_host::r8152;
@@ -24,7 +25,7 @@ use usb_host::ring::{EventRing, ProducerRing, TrbRead, TrbWrite};
 use usb_host::scsi;
 use usb_host::trb::{Trb, TrbType, code, ctl};
 use usb_host::xhci_logic::{self as logic, AbortCtl, CmdResult, EpCtl, EpState, PortMap, PortTrack, PortVerdict};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 // ---------------------------------------------------------------- 단계 기록 (실기 진단)
 // 넘겨받기의 각 단계·값을 위쪽(껍데기의 부팅 기록 `bootlog`)으로 흘려 보낸다. `io-usb` 는 껍데기를 모르므로 함수 하나를 등록받는다.
@@ -44,6 +45,10 @@ pub static STICK_NOW: AtomicU32 = AtomicU32::new(0);
 #[inline(always)]
 pub fn set_diag_sink(_f: DiagSink) {}
 
+/// 제품판: 아무것도 안 함
+#[inline(always)]
+pub fn set_io_diag_sink(_f: fn(&str)) {}
+
 // 제품판: 인자를 타입 검사만 하고(쓰지 않는 변수 경고가 안 나게) 계산하지 않는다 — `if false` 가지는 컴파일러가 지운다.
 macro_rules! dnote {
     ($($a:tt)*) => {
@@ -62,7 +67,7 @@ macro_rules! dstage {
 
 // USB 오디오(UAC1·UAC2 재생, 등시성 OUT) — 위의 진단 매크로를 쓰므로 그 뒤에 둔다
 mod audio;
-pub use audio::UsbAudio;
+pub use audio::{AudioSlot, AudioSpare, NAME_MAX as AUDIO_NAME_MAX, UsbAudio};
 
 // USB 카메라(UVC, 등시성 IN)
 mod video;
@@ -70,7 +75,7 @@ pub use video::{CameraStats, UsbCamera};
 
 // USB 메모리를 뺐다 다시 꽂기 (IO 코어에서, 펌웨어 없이)
 mod replug;
-pub use replug::{Replug, StickEvent};
+pub use replug::{Attach, Gone, Holder, Replug, StickEvent, Takers};
 
 /// DMA 버퍼 위의 TRB 링 메모리(volatile).
 pub struct DmaTrbs(DmaBuf);
@@ -925,7 +930,7 @@ impl Xhci {
             in_ctx,
             io,
             ep0,
-            device: DeviceDesc { usb_version: 0, max_packet0: 0, vendor: 0, product: 0, configs: 0 },
+            device: DeviceDesc { usb_version: 0, max_packet0: 0, vendor: 0, product: 0, i_product: 0, configs: 0 },
             cfg: [0; 512],
             cfg_len: 0,
             hub_ports: 0,
@@ -1082,10 +1087,16 @@ impl Xhci {
         f.devices += 1;
         let cfg = d.cfg;
         let cfg = &cfg[..d.cfg_len];
-        if desc::find_hub(cfg).is_some() && d.speed.is_super() {
-            // USB3(SuperSpeed) 허브는 쓰지 않고 둔다: "모르는 장치"로 세지 않음 (USB2 쪽 허브가 따로 보여 키보드·마우스는 그쪽에 있음)
-            dnote!("p{} r{:X} USB3 hub ignored", d.port, d.route);
-            f.usb3_hubs += 1;
+        if let Some((cv, ..)) = desc::find_hub(cfg)
+            && d.speed.is_super()
+        {
+            // USB3(SuperSpeed) 허브: 그 뒤의 SuperSpeed 장치(USB3 메모리)를 붙인다. 실패하면 예전처럼 쓰지 않고 둔 허브로 센다
+            // ("모르는 장치"로 세지 않음 — 같은 허브의 USB2 쪽이 따로 보여 키보드·마우스는 그쪽에 있음)
+            f.hubs += 1;
+            if let Err(e) = self.setup_hub3(t, f, &mut d, cv) {
+                dnote!("hub3 p{} r{:X} failed {:?} - USB3 hub ignored", d.port, d.route, e);
+                f.usb3_hubs += 1;
+            }
             self.keep(d);
         } else if let Some((cv, ..)) = desc::find_hub(cfg) {
             f.hubs += 1;
@@ -1142,7 +1153,7 @@ impl Xhci {
                     f.unsupported += 1;
                 }
             }
-        } else if (f.pad.is_none() || f.pad2.is_none()) && (desc::find_xbox360(cfg).is_some() || desc::find_hid_generic(cfg).is_some()) {
+        } else if (f.pad.is_none() || f.pad2.is_none()) && (desc::find_xbox360(cfg).is_some() || desc::find_hid_generic(cfg).is_some()) && !(self.audio_ok && usb_host::uac::find_audio(cfg).is_some()) {
             match self.setup_pad(t, d) {
                 Ok(p) if f.pad.is_none() => f.pad = Some(p),
                 Ok(p) => f.pad2 = Some(p),
@@ -1302,6 +1313,88 @@ impl Xhci {
         Ok(())
     }
 
+    /// USB3(SuperSpeed) 허브: 설정 → SS 허브 서술자(0x2A) → 슬롯 문맥에 허브 표시 → SET_HUB_DEPTH → 포트 전원·안정 →
+    /// 연결된 포트 리셋(갇혔으면 따뜻한 리셋) → 뒤 장치를 SuperSpeed 로 붙이기. 순서는 [`crate::hub3`] (USB 3.x 10장, Linux hub.c).
+    /// 기다림은 모두 끝이 있다: 전원·안정 ≤ 약 1 s, 포트 리셋 ≤ 0.8 s × 2.
+    fn setup_hub3(&mut self, t: &BspToken, f: &mut Found, hub: &mut Dev, config_value: u8) -> Result<(), Error> {
+        let t0 = self.now_us();
+        if hub.tier >= 4 {
+            return Err(Error::Unsupported("hub nesting too deep"));
+        }
+        hub.control_out(self, desc::set_configuration(config_value))?;
+        let mut hd = [0u8; crate::hub3::SS_HUB_DESC_LEN as usize];
+        hub.control_in(self, crate::hub3::get_ss_hub_descriptor(), &mut hd)?;
+        let h = hub_mod::parse_hub_desc(&hd, false).ok_or(Error::Unsupported("bad SS hub descriptor"))?;
+        if hd[1] != crate::hub3::DT_SS_HUB || h.ports == 0 {
+            return Err(Error::Unsupported("bad SS hub descriptor"));
+        }
+        let ports = h.ports.min(15);
+        // 슬롯 문맥: 지금 출력 문맥을 복사해 허브 표시·포트 수를 넣고 Configure Endpoint(슬롯만). SS 는 TT 칸 없음
+        let c64 = self.ctx64;
+        hub.in_ctx.zero();
+        put_ctx(&hub.in_ctx, 0, ctx::input_control(1, 0), c64);
+        let mut sc = [0u32; 8];
+        for (i, v) in sc.iter_mut().enumerate() {
+            *v = hub.out_ctx.read32(ctx::output_offset(0, c64) + i * 4);
+        }
+        put_ctx(&hub.in_ctx, 1, crate::hub3::hub_slot_ctx(sc, ports), c64);
+        self.command(Trb::configure_endpoint(hub.in_ctx.dev, hub.slot))?;
+        f.hub_ports += ports;
+        hub.hub_ports = ports;
+        dnote!("hub3 p{} r{:X} ports={} depth={} pwr={}ms", hub.port, hub.route, ports, hub.tier, h.power_good_ms);
+        // 허브 깊이: 루트 포트 바로 밑 허브 = 0 (Linux `hdev->level - 1`)
+        let depth = hub.tier;
+        let (mask, settle_us) = crate::hub3::power_and_settle(&mut Hub3Io { x: self, d: hub }, depth, ports, h.power_good_ms)?;
+        dnote!("hub3 p{} r{:X} settled +{}ms mask={:X}", hub.port, hub.route, settle_us / 1000, mask);
+        for port in 1..=ports {
+            if let Ok(ps) = crate::hub3::port_status(&mut Hub3Io { x: self, d: hub }, port) {
+                dnote!("hub3 p{} r{:X} port {}: st={:04X} ch={:04X} link={} conn={} en={}", hub.port, hub.route, port, ps.raw_status, ps.raw_change, ps.link, ps.connected as u8, ps.enabled as u8);
+            }
+            if mask & (1 << port) == 0 {
+                continue;
+            }
+            let r = crate::hub3::reset_port(&mut Hub3Io { x: self, d: hub }, port);
+            let r = match r {
+                Ok(r) => r,
+                Err(e) => {
+                    f.unsupported += 1;
+                    f.last_error = Some(e);
+                    continue;
+                }
+            };
+            dnote!(
+                "hub3 p{} r{:X} port {}: reset warm={} ok={} st={:04X} ch={:04X} link={} speed={}",
+                hub.port,
+                hub.route,
+                port,
+                r.warm as u8,
+                r.ok as u8,
+                r.after.raw_status,
+                r.after.raw_change,
+                r.after.link,
+                r.after.speed
+            );
+            if !r.ok {
+                if r.after.connected {
+                    f.unsupported += 1;
+                }
+                continue;
+            }
+            self.clk.wait(logic::PORT_RESET_RECOVERY_US, || false);
+            // SuperSpeed 허브 뒤는 SuperSpeed 장치뿐(USB2 장치는 같은 허브의 USB2 쪽에 보인다), 번역기 없음, 루트 포트는 허브의 루트 포트
+            let route = hub_mod::route_string(hub.route, hub.tier, port);
+            match self.address_device(t, hub.port, Speed::Super, route, None, hub.tier + 1) {
+                Ok(d) => self.probe(t, f, d),
+                Err(e) => {
+                    f.unsupported += 1;
+                    f.last_error = Some(e);
+                }
+            }
+        }
+        dnote!("hub3 p{} r{:X} done +{}ms", hub.port, hub.route, (self.now_us() - t0) / 1000);
+        Ok(())
+    }
+
     /// 늦게 붙는 장치(무선 수신기 등)를 놓치지 않게: 허브 포트의 연결 모양이 100 ms 동안 그대로일 때까지 기다린다.
     /// 전원을 켠 뒤(`us` = 이미 지난 시간) 적어도 0.5 s, 길어야 1 s.
     fn hub_settle(&mut self, hub: &mut Dev, ports: u8, mut us: u64) {
@@ -1378,7 +1471,7 @@ impl Xhci {
             in_ctx,
             io,
             ep0: ProducerRing::new(DmaTrbs(ep0_buf), ep0_dev).ok()?,
-            device: DeviceDesc { usb_version: 0, max_packet0: 0, vendor: 0, product: 0, configs: 0 },
+            device: DeviceDesc { usb_version: 0, max_packet0: 0, vendor: 0, product: 0, i_product: 0, configs: 0 },
             cfg: [0; 512],
             cfg_len: 0,
             hub_ports: 0,
@@ -1460,7 +1553,9 @@ impl Xhci {
     fn setup_mouse(&mut self, t: &BspToken, mut d: Dev) -> Result<Mouse, Error> {
         let cfg = d.cfg;
         let info = desc::find_hid_mouse(&cfg[..d.cfg_len]).ok_or(Error::Unsupported("no HID mouse"))?;
-        self.hid_prelude(&mut d, &info, true)?;
+        d.control_out(self, desc::set_configuration(info.config_value))?;
+        let (b, i) = self.hid_iface_setup(&mut d, &info, true);
+        self.mouse_diag(&mut d, &info, b, i);
         Ok(Mouse { pipe: self.hid_pipe(t, d, info, 8)?, state: hid::Mouse::new() })
     }
 
@@ -1501,14 +1596,112 @@ impl Xhci {
 
     /// 장치가 아직 없는 빈 패드 손잡이: 버퍼·링만 미리 잡아 둔다. 켠 뒤에 꽂은 패드를 [`Xhci::watch_stick`] 이 여기에 잡는다.
     pub fn spare_pad(&mut self, t: &BspToken) -> Option<Pad> {
+        let pipe = self.spare_pipe(t)?;
+        Some(Pad { pipe, kind: PadKind::Hid, map: padmap::ReportMap::default(), hp: hidpad::HidPad::default(), last: [0; 16] })
+    }
+
+    /// 장치가 아직 없는 빈 키보드 손잡이 (버퍼·링만). 켠 뒤에 꽂은 키보드·무선 수신기를 [`Xhci::watch_stick`]·[`Xhci::watch_new`] 가 여기에 잡는다.
+    pub fn spare_kbd(&mut self, t: &BspToken) -> Option<Kbd> {
+        Some(Kbd { pipe: self.spare_pipe(t)?, state: hid::Keyboard::new() })
+    }
+
+    /// 장치가 아직 없는 빈 마우스 손잡이 (버퍼·링만). [`Xhci::spare_kbd`] 와 같은 쓰임.
+    pub fn spare_mouse(&mut self, t: &BspToken) -> Option<Mouse> {
+        Some(Mouse { pipe: self.spare_pipe(t)?, state: hid::Mouse::new() })
+    }
+
+    /// 빈 HID 파이프: 장치 버퍼 한 벌 + 인터럽트 IN 링·받는 버퍼. 펌웨어로 메모리를 잡으므로 메인 코어(넘겨받기 전)에서만 부른다.
+    fn spare_pipe(&mut self, t: &BspToken) -> Option<HidPipe> {
         let d = self.spare_dev(t)?;
         let pci = self.pci;
         let (ring_buf, rep) = (pci.dma_alloc(t, RING_PAGES)?, pci.dma_alloc(t, 1)?);
         let ring_dev = ring_buf.dev;
         let inr = InRing::new(ProducerRing::new(DmaTrbs(ring_buf), ring_dev).ok()?, rep, 3, 0x81, 8, false);
         let info = desc::HidKbd { config_value: 0, iface: 0, ep_addr: 0x81, max_packet: 8, interval: 10 };
-        let pipe = HidPipe { d: Some(d), slot: 0, ids: (0, 0), inr, info };
-        Some(Pad { pipe, kind: PadKind::Hid, map: padmap::ReportMap::default(), hp: hidpad::HidPad::default(), last: [0; 16] })
+        Some(HidPipe { d: Some(d), shared: false, slot: 0, ids: (0, 0), inr, info })
+    }
+
+    /// 주소까지 준 장치 `from` 이 키보드·마우스(·둘 다인 무선 수신기)면 빈 손잡이에 붙인다 — 처음 열거와 같은 설정
+    /// (설정 선택 → 부트 프로토콜 → SET_IDLE → 시험판 마우스 진단 → 인터럽트 IN 끝점). 붙이면 `from` 에는 손잡이가 갖고 있던 빈 장치 버퍼가 남는다.
+    /// 펌웨어를 부르지 않고 메모리를 새로 잡지 않는다(IO 코어). `Ok(None)` = 맞는 빈 손잡이가 없다.
+    fn adopt_input(&mut self, from: &mut Dev, kind: &hotplug::NewDev, kbds: &mut [Option<Kbd>], mice: &mut [Option<Mouse>]) -> Result<Option<replug::Attach>, Error> {
+        let look = |p: &HidPipe| hotplug::Spare { free: p.slot == 0, own_dev: p.d.is_some() };
+        let mut ks = [hotplug::Spare::default(); 4];
+        let mut ms = [hotplug::Spare::default(); 4];
+        for (s, k) in ks.iter_mut().zip(kbds.iter()) {
+            *s = k.as_ref().map_or_else(hotplug::Spare::default, |k| look(&k.pipe));
+        }
+        for (s, m) in ms.iter_mut().zip(mice.iter()) {
+            *s = m.as_ref().map_or_else(hotplug::Spare::default, |m| look(&m.pipe));
+        }
+        let (ki, mi) = hotplug::pick(kind, &ks[..kbds.len().min(4)], &ms[..mice.len().min(4)]);
+        let (kinfo, minfo) = match *kind {
+            hotplug::NewDev::KbdMouse { kbd, mouse } => (ki.map(|_| kbd), mi.map(|_| mouse)),
+            hotplug::NewDev::Kbd(k) => (ki.map(|_| k), None),
+            hotplug::NewDev::Mouse(m) => (None, mi.map(|_| m)),
+            _ => (None, None),
+        };
+        // 고른 칸 (pick 이 준 번호는 Some 이 든 칸)
+        let mut kh = ki.and_then(|i| kbds[i].as_mut()).filter(|_| kinfo.is_some());
+        let mut mh = mi.and_then(|i| mice[i].as_mut()).filter(|_| minfo.is_some());
+        let (kinfo, minfo) = (kinfo.filter(|_| kh.is_some()), minfo.filter(|_| mh.is_some()));
+        // 장치 버퍼는 키보드 칸 것(있으면), 아니면 마우스 칸 것. 실패하면 다시 바꿔 놓아 부른 쪽이 슬롯을 돌려주게 한다
+        let (slot, ids) = match (kh.as_deref_mut(), mh.as_deref_mut()) {
+            (Some(k), m) => {
+                let d = k.pipe.d.as_mut().ok_or(Error::NoDevice)?;
+                core::mem::swap(d, from);
+                if let Err(e) = self.input_bring_up(d, kinfo.zip(Some(&mut k.pipe.inr)), minfo.zip(m.map(|m| &mut m.pipe.inr))) {
+                    core::mem::swap(d, from);
+                    return Err(e);
+                }
+                (d.slot, (d.device.vendor, d.device.product))
+            }
+            (None, Some(m)) => {
+                let d = m.pipe.d.as_mut().ok_or(Error::NoDevice)?;
+                core::mem::swap(d, from);
+                if let Err(e) = self.input_bring_up(d, None, minfo.zip(Some(&mut m.pipe.inr))) {
+                    core::mem::swap(d, from);
+                    return Err(e);
+                }
+                (d.slot, (d.device.vendor, d.device.product))
+            }
+            (None, None) => return Ok(None),
+        };
+        if let (Some(k), Some(info)) = (kh, kinfo) {
+            (k.pipe.slot, k.pipe.ids, k.pipe.info, k.pipe.shared) = (slot, ids, info, false);
+            k.state = hid::Keyboard::new();
+        }
+        if let (Some(m), Some(info)) = (mh, minfo) {
+            // 무선 수신기의 마우스 쪽은 키보드 칸의 장치를 같이 쓴다
+            (m.pipe.slot, m.pipe.ids, m.pipe.info, m.pipe.shared) = (slot, ids, info, kinfo.is_some());
+            m.state = hid::Mouse::new();
+        }
+        Ok(Some(match (kinfo.is_some(), minfo.is_some()) {
+            (true, true) => replug::Attach::KbdMouse,
+            (true, false) => replug::Attach::Kbd,
+            _ => replug::Attach::Mouse,
+        }))
+    }
+
+    /// 키보드·마우스 인터페이스(둘 중 있는 것)를 켠다. 링은 손잡이가 갖고 있던 것을 다시 쓴다.
+    fn input_bring_up(&mut self, d: &mut Dev, k: Option<(desc::HidKbd, &mut InRing)>, m: Option<(desc::HidKbd, &mut InRing)>) -> Result<(), Error> {
+        let cv = k.as_ref().map(|k| k.0.config_value).or(m.as_ref().map(|m| m.0.config_value)).ok_or(Error::NoDevice)?;
+        d.control_out(self, desc::set_configuration(cv))?;
+        let mut entries = 0usize;
+        if let Some((ki, inr)) = k {
+            let _ = self.hid_iface_setup(d, &ki, true);
+            let ring = inr.reuse(ctx::dci(ki.ep_addr), ki.ep_addr, 8, d.tt.is_none());
+            entries = ctx::dci(ki.ep_addr);
+            self.config_in_ep(d, &ki, ring, entries)?;
+        }
+        if let Some((mi, inr)) = m {
+            let (b, i) = self.hid_iface_setup(d, &mi, true);
+            self.mouse_diag(d, &mi, b, i);
+            let ring = inr.reuse(ctx::dci(mi.ep_addr), mi.ep_addr, 8, d.tt.is_none());
+            entries = entries.max(ctx::dci(mi.ep_addr));
+            self.config_in_ep(d, &mi, ring, entries)?;
+        }
+        Ok(())
     }
 
     /// 주소까지 준 장치 `from` 이 게임패드·조이스틱이면 빈 손잡이 `pad` 에 붙인다. 붙이면 `from` 에는 `pad` 가 갖고 있던 빈 버퍼가 남는다.
@@ -1675,23 +1868,29 @@ impl Xhci {
     /// HID 장치 공통 앞 단계: 설정 → (부트 장치면) 부트 프로토콜·유휴 0.
     fn hid_prelude(&mut self, d: &mut Dev, info: &desc::HidKbd, boot: bool) -> Result<(), Error> {
         d.control_out(self, desc::set_configuration(info.config_value))?;
-        self.hid_iface_setup(d, info, boot);
+        let _ = self.hid_iface_setup(d, info, boot);
         Ok(())
     }
 
     /// 인터페이스 하나의 부트 프로토콜·유휴 0 설정(설정 선택은 하지 않음).
-    fn hid_iface_setup(&mut self, d: &mut Dev, info: &desc::HidKbd, boot: bool) {
-        if boot {
-            let _ = d.control_out(self, hid::set_boot_protocol(info.iface)); // 이미 부트면 거절해도 됨
-        }
-        let _ = d.control_out(self, hid::set_idle(info.iface)); // 일부 장치는 거절(stall)
+    /// 돌려주는 값 = (부트 프로토콜 전환이 받아들여졌나, SET_IDLE 이 받아들여졌나) — 시험판 마우스 진단용
+    fn hid_iface_setup(&mut self, d: &mut Dev, info: &desc::HidKbd, boot: bool) -> (bool, bool) {
+        let b = !boot || d.control_out(self, hid::set_boot_protocol(info.iface)).is_ok(); // 이미 부트면 거절해도 됨
+        let i = d.control_out(self, hid::set_idle(info.iface)).is_ok(); // 일부 장치는 거절(stall)
+        (b, i)
+    }
+
+    /// 시험판 USB 마우스 진단 (2026-12-18 마스터님 "M590 무선 동글이 안 맞음"): 설정 안 모든 인터페이스, 고른 통로,
+    /// 부트 전환·SET_IDLE 결과, 지금 프로토콜(GET_PROTOCOL), 보고 서술자. 제품판은 아무것도 하지 않는다.
+    #[allow(unused_variables)]
+    fn mouse_diag(&mut self, d: &mut Dev, mi: &desc::HidKbd, boot_ok: bool, idle_ok: bool) {
     }
 
     /// 인터럽트 IN 끝점 하나를 켜고 보고 `len` 바이트를 받는 파이프를 만든다.
     fn hid_pipe(&mut self, t: &BspToken, d: Dev, info: desc::HidKbd, len: usize) -> Result<HidPipe, Error> {
         let inr = self.hid_in_ring(t, &d, &info, len, ctx::dci(info.ep_addr))?;
         let (slot, ids) = (d.slot, (d.device.vendor, d.device.product));
-        Ok(HidPipe { d: Some(d), slot, ids, inr, info })
+        Ok(HidPipe { d: Some(d), shared: false, slot, ids, inr, info })
     }
 
     /// 인터럽트 IN 끝점의 설정 명령 (링은 부른 쪽이 마련한 것).
@@ -1721,12 +1920,13 @@ impl Xhci {
     /// 키보드와 마우스가 한 장치의 서로 다른 인터페이스에 있는 경우(무선 수신기 등): 한 슬롯에 두 끝점을 켠다.
     fn setup_kbd_mouse(&mut self, t: &BspToken, mut d: Dev, ki: desc::HidKbd, mi: desc::HidKbd) -> Result<(Kbd, Mouse), Error> {
         self.hid_prelude(&mut d, &ki, true)?;
-        self.hid_iface_setup(&mut d, &mi, true);
+        let (b, i) = self.hid_iface_setup(&mut d, &mi, true);
+        self.mouse_diag(&mut d, &mi, b, i);
         let kin = self.hid_in_ring(t, &d, &ki, 8, ctx::dci(ki.ep_addr))?;
         let min = self.hid_in_ring(t, &d, &mi, 8, ctx::dci(ki.ep_addr).max(ctx::dci(mi.ep_addr)))?;
         let (slot, ids) = (d.slot, (d.device.vendor, d.device.product));
-        let kbd = Kbd { pipe: HidPipe { d: Some(d), slot, ids, inr: kin, info: ki }, state: hid::Keyboard::new() };
-        let mouse = Mouse { pipe: HidPipe { d: None, slot, ids, inr: min, info: mi }, state: hid::Mouse::new() };
+        let kbd = Kbd { pipe: HidPipe { d: Some(d), shared: false, slot, ids, inr: kin, info: ki }, state: hid::Keyboard::new() };
+        let mouse = Mouse { pipe: HidPipe { d: None, shared: true, slot, ids, inr: min, info: mi }, state: hid::Mouse::new() };
         Ok((kbd, mouse))
     }
 
@@ -1915,6 +2115,25 @@ pub struct Dev {
     cfg_len: usize,
     /// 허브로 설정했으면 포트 수(아니면 0) — 뺐다 꽂기를 지켜볼 때 쓴다
     hub_ports: u8,
+}
+
+/// [`crate::hub3`] 이 허브에 제어 요청을 보내는 길: 이 컨트롤러 + 허브 장치.
+struct Hub3Io<'a> {
+    x: &'a mut Xhci,
+    d: &'a mut Dev,
+}
+
+impl crate::hub3::HubIo for Hub3Io<'_> {
+    type Err = Error;
+    fn ctrl_in(&mut self, setup: [u8; 8], buf: &mut [u8]) -> Result<(), Error> {
+        self.d.control_in(self.x, setup, buf)
+    }
+    fn ctrl_out(&mut self, setup: [u8; 8]) -> Result<(), Error> {
+        self.d.control_out(self.x, setup)
+    }
+    fn wait_us(&mut self, us: u64) {
+        self.x.clk.wait(us, || false);
+    }
 }
 
 const IO_CSW: usize = 512;
@@ -2147,6 +2366,9 @@ impl InRing {
 struct HidPipe {
     /// 장치 자원. 한 장치의 둘째 인터페이스(키보드+마우스 수신기의 마우스 쪽)는 `None` — 첫째 쪽이 들고 있다.
     d: Option<Dev>,
+    /// 이 파이프의 장치는 다른 파이프(수신기의 키보드 쪽)가 들고 있다 — `d` 는 있어도 이 장치 것이 아니다(켠 뒤 꽂을 마우스용 빈 버퍼)
+    shared: bool,
+    /// 0 = 장치 없음(빈 손잡이 또는 빠짐)
     slot: u8,
     ids: (u16, u16),
     inr: InRing,
@@ -2155,9 +2377,22 @@ struct HidPipe {
 
 impl HidPipe {
     fn poll(&mut self, x: &mut Xhci, r: &mut [u8]) -> bool {
-        let got = self.inr.poll(x, self.slot, self.d.as_ref().map(|d| &d.out_ctx), r);
-        self.inr.clear_if_needed(x, self.d.as_mut());
+        if self.slot == 0 {
+            return false; // 빈 손잡이 (도어벨 0 은 명령 링이라 울리면 안 됨)
+        }
+        let own = if self.shared { None } else { self.d.as_mut() };
+        let got = self.inr.poll(x, self.slot, own.as_ref().map(|d| &d.out_ctx), r);
+        self.inr.clear_if_needed(x, own);
         got
+    }
+
+    /// 장치가 빠졌다: 슬롯 번호를 지운다(슬롯 반납은 부른 쪽). 버퍼·링은 다음에 꽂을 장치를 위해 그대로 둔다.
+    fn detach(&mut self) {
+        self.slot = 0;
+        if let Some(d) = self.d.as_mut().filter(|_| !self.shared) {
+            d.slot = 0;
+        }
+        self.shared = false;
     }
 
     fn free(self, t: &BspToken) {
@@ -2182,6 +2417,11 @@ impl Kbd {
 
     pub fn info(&self) -> desc::HidKbd {
         self.pipe.info
+    }
+
+    /// 장치가 붙어 있는가 (아니면 나중에 꽂을 것을 위한 빈 손잡이)
+    pub fn attached(&self) -> bool {
+        self.pipe.slot != 0
     }
 
     /// 새 보고가 있으면 원본 8바이트(수식 키 + 예약 + 키 6개)를 그대로 돌려준다. 기다리지 않는다.
@@ -2213,15 +2453,46 @@ impl Mouse {
         self.pipe.ids
     }
 
+    /// 장치가 붙어 있는가 (아니면 나중에 꽂을 것을 위한 빈 손잡이)
+    pub fn attached(&self) -> bool {
+        self.pipe.slot != 0
+    }
+
+    /// 무선 수신기의 마우스 쪽이고 그 장치(슬롯 `slot`)가 빠졌으면 빈 손잡이로 돌린다. 돌렸으면 `true`.
+    pub fn drop_shared(&mut self, slot: u8) -> bool {
+        if slot == 0 || !self.pipe.shared || self.pipe.slot != slot {
+            return false;
+        }
+        self.pipe.detach();
+        true
+    }
+
     /// 새 보고가 있으면(이동·단추·휠 변화) 돌려준다. 기다리지 않는다(프레임마다 불러도 됨).
     pub fn poll(&mut self, x: &mut Xhci) -> Option<hid::MouseEvent> {
         let mut r = [0u8; 8];
-        if self.pipe.poll(x, &mut r) { self.state.update(&r) } else { None }
+        if !self.pipe.poll(x, &mut r) {
+            return None;
+        }
+        // 처음 보고 몇 개를 그대로 남긴다 (메인 코어가 시험판 기록 줄로 — M590 진단)
+        let k = MOUSE_RAW_N.fetch_add(1, Ordering::Relaxed) as usize;
+        if let Some(slot) = MOUSE_RAW.get(k) {
+            slot.store(u64::from_le_bytes(r), Ordering::Relaxed);
+        }
+        self.state.update(&r)
     }
 
     pub fn free(self, t: &BspToken) {
         self.pipe.free(t);
     }
+}
+
+/// USB 마우스가 보낸 처음 보고 8 개(8 바이트씩)와 받은 보고 수 — IO 코어가 쓰고 메인 코어가 [`mouse_raw`] 로 읽어 기록 줄로 남긴다
+static MOUSE_RAW: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static MOUSE_RAW_N: AtomicU32 = AtomicU32::new(0);
+
+/// (받은 USB 마우스 보고 수, 처음 8 개 보고) — 시험판 진단
+pub fn mouse_raw() -> (u32, [u64; 8]) {
+    (MOUSE_RAW_N.load(Ordering::Relaxed), core::array::from_fn(|i| MOUSE_RAW[i].load(Ordering::Relaxed)))
 }
 
 /// 패드 종류.

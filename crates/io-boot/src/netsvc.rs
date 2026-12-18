@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-18
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! 네트워크 서비스 (N3): 랜카드·IP 스택(`net::Net`)은 **IO 코어**가 돌리고(USB 컨트롤러를 IO 코어가 넘겨받았으므로), MSX 쪽(메인 코어)의 `NetHost` 는
 //! 요청을 IO 코어에 보내고 답을 기다리는 대리자([`NetProxy`])다 — 파일 서비스와 같은 생각이지만 호출이 작고 짧아 **칸이 하나인 동기 요청·답**으로 한다.
 //!
@@ -437,13 +437,18 @@ pub(crate) struct IoNic {
     /// 무선랜(QCA9377) — 켜졌으면 USB·PCI 랜 대신
     wifi: *mut WifiRt,
     mac: [u8; 6],
+    /// 유선랜 블록 지킴이 (블록으로 켠 PCI 랜카드의 `tx`·`rx`·`link` 한 번 시간을 TSC 로 재어 알린다 — 느리면 블록만 멈추고 IO 코어는 안 막힌다)
+    watch: drvmgr::lan::Watch,
+    slack_set: bool,
+    /// 지킴이가 블록을 멈췄다 (이 부팅 동안 링크 없음으로 보인다)
+    stopped: bool,
     /// 사용자가 끈 쪽: 보내지 않고, 받은 것은 버리고, 링크 없음으로 보인다 (마스터님 2026-12-08 "off 면 아무 동작도 하면 안 됨")
     off: bool,
 }
 
 impl IoNic {
     pub(crate) const fn new(mac: [u8; 6]) -> Self {
-        Self { x: core::ptr::null_mut(), nic: core::ptr::null_mut(), pci: core::ptr::null_mut(), wifi: core::ptr::null_mut(), mac, off: true }
+        Self { x: core::ptr::null_mut(), nic: core::ptr::null_mut(), pci: core::ptr::null_mut(), wifi: core::ptr::null_mut(), mac, watch: drvmgr::lan::Watch::new(), slack_set: false, stopped: false, off: true }
     }
     /// 끄고 켠다. 바뀌었으면 `true`
     pub(crate) fn set_off(&mut self, off: bool) -> bool {
@@ -480,8 +485,7 @@ impl net::Nic for IoNic {
             return unsafe { net::Nic::link(&mut *self.wifi) };
         }
         if !self.pci.is_null() {
-            // SAFETY: `set_pci` 가 이번 걸음에 방금 만든 `&mut` 에서 얻은 포인터이고 걸음이 끝나면 `clear` 된다(널이 아니면 살아 있음).
-            return unsafe { (*self.pci).link() };
+            return self.pci_call(drvmgr::lan::Call::Link, false, |p| p.link());
         }
         if self.x.is_null() || self.nic.is_null() {
             return false;
@@ -498,8 +502,7 @@ impl net::Nic for IoNic {
             return unsafe { net::Nic::tx(&mut *self.wifi, frame) };
         }
         if !self.pci.is_null() {
-            // SAFETY: 위와 같다.
-            return unsafe { (*self.pci).send(frame) };
+            return self.pci_call(drvmgr::lan::Call::Tx, false, |p| p.send(frame));
         }
         if self.x.is_null() || self.nic.is_null() {
             return false;
@@ -514,14 +517,43 @@ impl net::Nic for IoNic {
 }
 
 impl IoNic {
+    /// PCI 랜카드를 한 번 부른다. 블록으로 켠 카드면 걸린 시간을 재어 지킴이에 알리고, 너무 느리면 블록을 멈춘다 (그 뒤는 링크 없음).
+    fn pci_call<R>(&mut self, call: drvmgr::lan::Call, stopped: R, f: impl FnOnce(&mut PciNic) -> R) -> R {
+        // SAFETY: `set_pci` 가 이번 걸음에 방금 만든 `&mut` 에서 얻은 포인터이고 걸음이 끝나면 `clear` 된다(널이 아닐 때만 부른다).
+        let p = unsafe { &mut *self.pci };
+        if !p.is_block() {
+            return f(p);
+        }
+        if self.stopped {
+            return stopped;
+        }
+        if !self.slack_set {
+            self.slack_set = true;
+            self.watch.slack_us = nic_pci::uefi::blk_read_us().saturating_mul(20);
+        }
+        let t0 = hal::time::tsc();
+        let r = f(p);
+        let t1 = hal::time::tsc();
+        let tpu = crate::lanblk::tpu();
+        let us = (t1.wrapping_sub(t0) / tpu).min(u64::from(u32::MAX)) as u32;
+        if self.watch.note((t1 / (tpu * 1000)) as u32, call, us) {
+            crate::lanblk::log(format_args!("DRVM.lan slow call={call:?} took={us}us worst={}us slack={}us", self.watch.worst_us, self.watch.slack_us));
+            self.stopped = true;
+            p.stop();
+            crate::lanblk::note_tripped();
+        }
+        r
+    }
+}
+
+impl IoNic {
     fn recv(&mut self, buf: &mut [u8]) -> usize {
         if !self.wifi.is_null() {
             // SAFETY: 위와 같다.
             return unsafe { net::Nic::rx(&mut *self.wifi, buf) };
         }
         if !self.pci.is_null() {
-            // SAFETY: 위와 같다.
-            return unsafe { (*self.pci).recv(buf) };
+            return self.pci_call(drvmgr::lan::Call::Rx, 0, |p| p.recv(buf));
         }
         if self.x.is_null() || self.nic.is_null() {
             return 0;

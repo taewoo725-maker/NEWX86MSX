@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-18
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! 무선 네트워크 창 (3차 W1) — 9.0.23 `kernel/fe_net.inc`(대화 창 18)의 무선 부분: 찾은 공유기 목록(세기) → 고르기(WPA2 만) → 암호 입력(`****`) → 연결하는 중 → 연결됨.
 //! 접속하면 그 공유기와 암호를 설정 파일(`NetSSID`·`NetPass`)에 저장해 다음 부팅부터 자동으로 접속한다(9.0.23 `net_sv_ssid` 의 한 칸짜리).
 //! 칩과 IP 스택은 IO 코어에 있고 창은 [`WifiCtl`] 로 요청을 보내 상태를 본다(UEFI 에서는 `io_boot::NetProxy`). 칩이 없거나 꺼져 있으면 그 이유를 창에 적는다.
@@ -1386,6 +1386,13 @@ impl WifiAuto {
     /// 마지막으로 접속을 요청한 이름 (아직이면 `None`)
     pub fn picked(&self) -> Option<&str> {
         Some(self.picked.as_str()).filter(|s| !s.is_empty())
+    }
+
+    /// 다른 곳(부팅 때 IO 코어의 자동 접속)이 `ssid` 에 접속했다: 이름만 적어 둔다 (다시 하기 횟수는 그대로)
+    pub fn adopt(&mut self, ssid: &str) {
+        if !ssid.is_empty() {
+            self.picked = Txt::from(ssid);
+        }
     }
 
     /// 손으로 `ssid` 에 접속했다 (그 뒤로는 안 건드림)

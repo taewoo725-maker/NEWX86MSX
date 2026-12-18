@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-16
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! 속성 창 (F10 → 옵션 → 에뮬레이션·비디오·소리·출력 장치·MIDI, 도구 → 입력 장치, 옵션 → 네트워크) — 9.0.23 `kernel/fe.c` 의 `open_props`·`props_items`·
 //! `props_change` 와 설정 표 `fe_opts[]` 의 속성 창 줄(`prop` 번호) 가운데 R 에 기능이 있는 것만, 9.0.23 탭·줄 차례대로.
 //!
@@ -218,7 +218,16 @@ pub struct Props {
     pub midi_in: bool,
     pub midi_in_port: u8,
     pub midi_in_dev: bool,
+    /// 이 PC 에 지금 있는 소리 출력 ([`crate::sndsel::Present::bits`] — 1 스피커 · 2 HDMI · 4 USB · 8 virtio). 없는 줄은 목록에 안 보임
+    pub audio_has: u8,
+    /// 지금 소리가 나는 줄의 값 ([`crate::sndsel::Entry::value`], [`AUDIO_NOW_NONE`] = 없음) — "자동"일 때 실제로 나는 곳에 "소리 남"
+    pub audio_now: u8,
+    /// USB 소리 장치 이름 (제품 이름, 없으면 `USB VVVV:PPPP`)
+    pub audio_usb: Txt<40>,
 }
+
+/// [`Props::audio_now`]: 소리가 나는 곳이 목록에 없음
+pub const AUDIO_NOW_NONE: u8 = 0xFF;
 
 /// MIDI 탭에서 꽂을 수 있는 기계 종류 (9.0.23 `mt_dd_plug` 차례)
 pub const PLUG_KINDS: [u8; 5] = [MDK_MT32, MDK_GM, MDK_GS, MDK_USB, MDK_FILE];
@@ -995,6 +1004,8 @@ pub struct PropWin {
     pub slots: SlotMap,
     /// 슬롯 확장 줄에서 RESET 단추에 있음 (→ 키 차례: SLOT 1 · RESET · SLOT 2 · RESET · 상태 아이콘, 마스터님 2026-12-16)
     slot_rst: bool,
+    /// 출력 장치 탭의 초점 카드 (열 0 = 왼쪽 화면 · 1 = 오른쪽 소리, 그 열에서 보이는 차례). `None` = 아직 안 움직임 → 고른 카드
+    out_at: Option<(u8, u8)>,
 }
 
 /// 롬 · 음원 고르기 항목의 뜻 (부르는 쪽이 `PickItem` 의 파일 이름과 함께 적용)
@@ -1370,6 +1381,7 @@ impl PropWin {
             mach_at: (0, 0),
             slots: SlotMap::new(),
             slot_rst: false,
+            out_at: None,
         }
     }
 
@@ -1628,12 +1640,20 @@ impl PropWin {
                         use crate::status::IconsMode as M;
                         p.icons = [M::On, M::Always, M::Off][usize::from(k.min(2))];
                     }
-                    _ => p.video_out = k,
+                    _ => {
+                        p.video_out = k;
+                        self.out_at = Some((0, k));
+                    }
                 }
                 return PropEvent::Changed;
             }
             HitAct::Audio { k, .. } => {
-                p.audio_out = k;
+                // `k` = 보이는 카드 차례
+                let (cards, n) = Self::audio_cards(p);
+                if usize::from(k) < n {
+                    p.audio_out = cards[usize::from(k)].0.value();
+                    self.out_at = Some((1, k));
+                }
                 return PropEvent::Changed;
             }
             HitAct::Quality { k, .. } => {
@@ -1895,11 +1915,15 @@ impl PropWin {
                 Ok(())
             }
             Row::AudioOut => {
-                Self::later(
-                    b,
-                    tr([S::PrAudioAuto, S::PrSndSpk, S::PrSndHdmi]
-                        [usize::from(Self::audio_ui(p.audio_out))]),
-                );
+                use crate::sndsel::Entry;
+                let e = crate::sndsel::shown(p.audio_out, crate::sndsel::Present::from_bits(p.audio_has));
+                let name = Self::audio_name(e, p);
+                // HDA 핀(스피커·HDMI)은 다시 시작한 뒤, 자동·USB 는 곧바로
+                if matches!(e, Entry::Speaker | Entry::Hdmi) {
+                    Self::later(b, name);
+                } else {
+                    let _ = b.write_str(name);
+                }
                 Ok(())
             }
             Row::Volume => write!(b, "{}", p.volume),
@@ -2160,13 +2184,97 @@ impl PropWin {
         }
     }
 
-    /// 9.0.23 출력 장치 창: 3(이어폰 = 아날로그)은 1(스피커·라인)로 보임
-    const fn audio_ui(v: u8) -> u8 {
-        match v {
-            1 | 3 => 1,
-            2 => 2,
-            _ => 0,
+    /// 소리 출력 줄의 이름 (USB 는 장치 이름)
+    fn audio_name(e: crate::sndsel::Entry, p: &Props) -> &str {
+        use crate::sndsel::Entry;
+        match e {
+            Entry::Auto => tr(S::PrAudioAuto),
+            Entry::Speaker => tr(S::PrSndSpk),
+            Entry::Hdmi => tr(S::PrSndHdmi),
+            Entry::Usb if p.audio_usb.as_str().is_empty() => tr(S::PrSndUsb),
+            Entry::Usb => p.audio_usb.as_str(),
         }
+    }
+
+    /// 소리 출력 카드들: (줄, 알약) — 알약 1 = 고른 것("사용 중"), 4 = 자동으로 지금 소리가 나는 곳("소리 남"), 2 = 있음("연결됨")
+    fn audio_cards(p: &Props) -> ([(crate::sndsel::Entry, u8); 4], usize) {
+        use crate::sndsel::{Entry, Present};
+        let pr = Present::from_bits(p.audio_has);
+        let (e, n) = crate::sndsel::entries(pr);
+        let pick = crate::sndsel::shown(p.audio_out, pr);
+        let mut out = [(Entry::Auto, 2u8); 4];
+        for (o, &x) in out.iter_mut().zip(&e[..n]) {
+            let badge = if x == pick {
+                1
+            } else if pick == Entry::Auto && x.value() == p.audio_now {
+                4
+            } else {
+                2
+            };
+            *o = (x, badge);
+        }
+        (out, n)
+    }
+
+    /// 출력 장치 탭 카드 수 (왼쪽 화면, 오른쪽 소리)
+    fn out_counts(p: &Props) -> (u8, u8) {
+        (p.video_outs.clamp(1, 6), Self::audio_cards(p).1 as u8)
+    }
+
+    /// 출력 장치 탭의 초점 카드 (열, 차례) — 아직 안 움직였으면 지금 고른 줄의 고른 카드. 줄이 사라졌으면(USB 를 뺌) 남은 카드 안으로.
+    fn out_focus(&self, p: &Props) -> (u8, u8) {
+        let (nv, na) = Self::out_counts(p);
+        let (col, i) = self.out_at.unwrap_or_else(|| {
+            let rr = rows(self.tab, p);
+            if rr.as_slice().get(self.sel) == Some(&Row::AudioOut) {
+                let (cards, n) = Self::audio_cards(p);
+                (1, cards[..n].iter().position(|c| c.1 == 1).unwrap_or(0) as u8)
+            } else {
+                (0, p.video_out)
+            }
+        });
+        let n = if col == 0 { nv } else { na };
+        (col.min(1), i.min(n.saturating_sub(1)))
+    }
+
+    /// 출력 장치 탭 키: 화살표는 화면 배치대로 **이동만** (↑·↓ 같은 열 안, ←·→ 왼쪽 화면 열 ↔ 오른쪽 소리 열의 같은 높이 카드),
+    /// Enter·Space = 초점 카드를 고름, `[`·`]` = 그 열에서 앞·뒤 카드를 고름(초점도 따라감), `\` = 처음 값(첫째 화면·자동). 다른 키는 `None`(공통 처리).
+    fn out_key(&mut self, k: Key, p: &mut Props) -> Option<PropEvent> {
+        let (nv, na) = Self::out_counts(p);
+        let (mut col, mut i) = self.out_focus(p);
+        let len = |c: u8| if c == 0 { nv } else { na };
+        let mut ev = PropEvent::None;
+        match k {
+            Key::Up => i = i.saturating_sub(1),
+            Key::Down => i = (i + 1).min(len(col).saturating_sub(1)),
+            Key::Left => col = 0,
+            Key::Right => col = 1,
+            Key::Enter | Key::Space | Key::PanLeft | Key::PanRight | Key::PanCenter => {
+                let n = i32::from(len(col).max(1));
+                i = match k {
+                    Key::PanLeft => (i32::from(i) - 1).rem_euclid(n) as u8,
+                    Key::PanRight => (i32::from(i) + 1).rem_euclid(n) as u8,
+                    Key::PanCenter => 0,
+                    _ => i,
+                };
+                if col == 0 {
+                    p.video_out = i;
+                } else {
+                    let (cards, n) = Self::audio_cards(p);
+                    p.audio_out = cards[usize::from(i).min(n - 1)].0.value();
+                }
+                ev = PropEvent::Changed;
+            }
+            _ => return None,
+        }
+        let i = i.min(len(col).saturating_sub(1));
+        self.out_at = Some((col, i));
+        let want = if col == 0 { Row::VideoOut } else { Row::AudioOut };
+        let rr = rows(self.tab, p);
+        if let Some(s) = rr.as_slice().iter().position(|&r| r == want) {
+            self.sel = s;
+        }
+        Some(ev)
     }
 
     /// 키 하나를 처리한다. 값은 `p` 에 바로 반영한다.
@@ -2189,6 +2297,11 @@ impl PropWin {
         let n = rs.len();
         self.sel = self.sel.min(n - 1);
         self.skip_hidden(rs, 1);
+        if self.tab == Tab::Output
+            && let Some(ev) = self.out_key(k, p)
+        {
+            return ev;
+        }
         if self.tab == Tab::Sound {
             let cur = rs[self.sel];
             // 탭 줄의 ←/→ 는 탭 바꾸기 (아래 공통), 나머지 화살표는 보이는 배치대로
@@ -2673,7 +2786,7 @@ impl PropWin {
                 };
             }
             Row::VideoOut => p.video_out = cyc(p.video_out, p.video_outs),
-            Row::AudioOut => p.audio_out = cyc(Self::audio_ui(p.audio_out), 3),
+            Row::AudioOut => p.audio_out = crate::sndsel::cycle(p.audio_out, crate::sndsel::Present::from_bits(p.audio_has), step),
             Row::Volume => {
                 // 9.0.23 A_VOL_UP/DOWN: 2 씩
                 if dir == 0 {
@@ -4488,6 +4601,14 @@ impl PropWin {
                     },
                     col::MUTED,
                 ),
+                4 => (
+                    if lang::get() == 0 {
+                        "소리 남"
+                    } else {
+                        "Playing"
+                    },
+                    col::ACC,
+                ),
                 _ => (if lang::get() == 0 { "없음" } else { "None" }, col::FAINT),
             };
             let (bw, bh2) = (ui.tw(bt) + 20 * s, lh + 4 * s);
@@ -4501,6 +4622,8 @@ impl PropWin {
                 ui.text_fit(c, tx, cy + 6 * s + lh + 2 * s, sub, col::MUTED, mw);
             }
         };
+        // 초점 카드 (화살표는 화면 배치대로 — `out_key`)
+        let (fcol, fi) = self.out_focus(p);
         // 왼쪽: 화면 출력
         let mut ly = top;
         ly += ui.section(c, x, ly, cw, tr(S::PrVidOut));
@@ -4538,7 +4661,7 @@ impl PropWin {
                 title,
                 "",
                 badge,
-                sel_row == Some(Row::VideoOut) && badge == 1,
+                (fcol, fi) == (0, k as u8),
                 true,
             );
             ly += ch + 6 * s;
@@ -4547,18 +4670,9 @@ impl PropWin {
         let rx = x + cw + gap;
         let mut ry = top;
         ry += ui.section(c, rx, ry, cw, tr(S::PrAudioOut));
-        let cur_a = Self::audio_ui(p.audio_out);
-        for (k, name) in [tr(S::PrAudioAuto), tr(S::PrSndSpk), tr(S::PrSndHdmi)]
-            .into_iter()
-            .enumerate()
-        {
-            let badge = if k == usize::from(cur_a) {
-                1
-            } else if k == 0 {
-                2
-            } else {
-                3
-            };
+        let (cards, na) = Self::audio_cards(p);
+        for (k, &(e, badge)) in cards[..na].iter().enumerate() {
+            let name = Self::audio_name(e, p);
             if let Some(i) = rs.iter().position(|&r| r == Row::AudioOut) {
                 hits.add(
                     rx,
@@ -4578,7 +4692,7 @@ impl PropWin {
                 name,
                 "",
                 badge,
-                sel_row == Some(Row::AudioOut) && badge == 1,
+                (fcol, fi) == (1, k as u8),
                 false,
             );
             ry += ch + 6 * s;

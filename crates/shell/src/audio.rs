@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-16
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! 소리 출력 단계 — 9.0.23 `kernel/hda.c` `hda_write2` 의 계산 부분 + `sndrs.h`(속도 맞춤·부드러운 자르기) + `sndlat.c`(목표 지연) (S1c).
 //!
 //! 프레임마다 MSX 소리(48 kHz 모노 약 800 샘플)를 HDA 링(스테레오 8192 프레임)에 쓴다:
@@ -47,6 +47,33 @@ pub fn silence_ring<D: AudioOut>(dev: &mut D) {
     r.fill(0);
     let frames = r.len() / 2;
     dev.flush(0, frames);
+}
+
+/// 소리 장치를 바꿀 때 앞 장치 링에서 줄여 끄는 길이 (프레임, 48 kHz 에서 10 ms)
+pub const SWITCH_FADE: i32 = 480;
+
+/// 앞 장치의 링을 끈다 (실행 중 출력 전환 — `sndsel::Switch::switch_to`): 재생 위치 바로 뒤 [`CLR_GUARD`] 는 그대로 두고(이미 나가는 중일 수 있음),
+/// 그다음 [`SWITCH_FADE`] 프레임은 점점 작게, 나머지는 0. 딱 소리 없이 끊기고 지난 바퀴 소리가 되풀이되지 않는다. 기다리지 않는다.
+pub fn fade_out_ring<D: AudioOut>(dev: &mut D) {
+    let pos = (dev.raw_pos() / 4) as i32;
+    let r = dev.ring();
+    let frames = (r.len() / 2) as i32;
+    if frames == 0 {
+        return;
+    }
+    let start = pos + CLR_GUARD;
+    for k in 0..frames - CLR_GUARD.min(frames) {
+        let q = ((start + k).rem_euclid(frames) * 2) as usize;
+        if k < SWITCH_FADE {
+            let g = SWITCH_FADE - k;
+            r[q] = (i32::from(r[q]) * g / SWITCH_FADE) as i16;
+            r[q + 1] = (i32::from(r[q + 1]) * g / SWITCH_FADE) as i16;
+        } else {
+            r[q] = 0;
+            r[q + 1] = 0;
+        }
+    }
+    dev.flush(0, frames as usize);
 }
 
 fn sndlat_max_target(ring: i32) -> i32 {
@@ -244,6 +271,10 @@ pub struct Writer {
     pub over: u32,
     pub clip: u32,
     pub peak: i32,
+    /// 링에 쓴 소리의 가장 큰 크기 (시험판 10 초 줄이 읽고 0 으로) · 들어온 소리(믹서 전, 넓은 값)의 가장 큰 크기 · 곱한 크기(마스터, 끔이면 0)
+    pub peak_win: i32,
+    pub in_peak_win: i32,
+    pub gain_last: i32,
     /// 쓴 횟수(프레임), 처음 8 번 모자람이 난 쓰기 번호 — 끊김이 언제 나는지
     pub writes: u32,
     pub under_at: [u32; 8],
@@ -255,6 +286,8 @@ pub struct Writer {
     lat_sum: i64,
     lat_n: u32,
     last_q: i32,
+    /// 장치를 바꾼 뒤 남은 키워 올리기 프레임 ([`Writer::switched`], 0 = 끝)
+    fade_in: i32,
 }
 
 impl Writer {
@@ -282,6 +315,9 @@ impl Writer {
             over: 0,
             clip: 0,
             peak: 0,
+            peak_win: 0,
+            in_peak_win: 0,
+            gain_last: 0,
             writes: 0,
             under_at: [0; 8],
             consumed: 0,
@@ -290,7 +326,29 @@ impl Writer {
             lat_sum: 0,
             lat_n: 0,
             last_q: 0,
+            fade_in: 0,
         }
+    }
+
+    /// 소리 장치를 바꾼 뒤(실행 중 HDA ↔ USB) 부른다: 새 장치의 재생 위치에 자리를 새로 맞추고(다음 쓰기에서 위치 + 목표 지연),
+    /// 위치 멈춤·다시 열기 기록을 지우고, 첫 [`SWITCH_FADE`] 프레임은 0 에서 키워 올린다(딱 소리 없이). 모자람으로 세지 않는다.
+    /// `estimated` = 새 장치가 위치를 안 알려 줌(HDA 의 `pos_estimated`). 스피커 보정 필터 상태도 새로.
+    pub fn switched(&mut self, estimated: bool) {
+        self.estimated = estimated;
+        self.est_pos = 0;
+        self.wpos = TARGET_LAT;
+        self.tgt_lat = TARGET_LAT;
+        self.ok_frames = 0;
+        self.rs = Rs::new(TARGET_LAT);
+        self.fx = crate::spkfx::SpkFx::default();
+        self.stall_frames = 0;
+        self.recoveries = 0;
+        self.clr = -1;
+        self.prev_pos = -1;
+        self.prev_q = 0;
+        self.last_raw = -1;
+        self.center_first = true;
+        self.fade_in = SWITCH_FADE;
     }
 
     /// 지난번 뒤 쓰기 때마다 링에 쌓여 있던 양 (가장 작은, 가장 큰, 평균: 프레임 = 48 kHz 에서 샘플, 쓴 횟수)을 돌려주고 지운다 — 소리가 얼마나 늦게 나가는지 (시험판 로그)
@@ -395,6 +453,10 @@ impl Writer {
     ) {
         let n = left.len().min(right.len());
         let (left, right) = (&left[..n], &right[..n]);
+        for (&a, &b) in left.iter().zip(right) {
+            let (a, b): (i32, i32) = (a.into(), b.into());
+            self.in_peak_win = self.in_peak_win.max(a.saturating_abs()).max(b.saturating_abs());
+        }
         self.writes = self.writes.wrapping_add(1);
         dev.poll();
         let raw = dev.raw_pos();
@@ -489,6 +551,7 @@ impl Writer {
         if dev.digital() {
             gain *= 2; // HDMI·DP 는 앰프가 없어 소리가 작음
         }
+        self.gain_last = gain;
         let fw0 = self.wpos;
         let mut fcnt = 0;
         let (left, right) = (&left[..n.min(2000)], &right[..n.min(2000)]);
@@ -505,12 +568,19 @@ impl Writer {
             }
             let (y, yr) = (self.dc[0].step(x), self.dc[1].step(xr)); // 직류 제거
             let (y, yr) = self.fx.step(self.speaker_fix, y, yr);
-            let (s, sr) = (((i64::from(y) * i64::from(gain)) / 50) as i32, ((i64::from(yr) * i64::from(gain)) / 50) as i32);
+            let (mut s, mut sr) = (((i64::from(y) * i64::from(gain)) / 50) as i32, ((i64::from(yr) * i64::from(gain)) / 50) as i32);
+            if self.fade_in > 0 {
+                // 장치를 바꾼 직후: 0 에서 키워 올림
+                let k = SWITCH_FADE - self.fade_in;
+                (s, sr) = (s * k / SWITCH_FADE, sr * k / SWITCH_FADE);
+                self.fade_in -= 1;
+            }
             if !(-32768..=32767).contains(&s) || !(-32768..=32767).contains(&sr) {
                 self.clip += 1;
             }
             let (s, sr) = (soft(s), soft(sr));
             self.peak = self.peak.max(s.abs()).max(sr.abs());
+            self.peak_win = self.peak_win.max(s.abs()).max(sr.abs());
             let ring = dev.ring();
             ring[self.wpos as usize * 2] = s as i16;
             ring[self.wpos as usize * 2 + 1] = sr as i16;

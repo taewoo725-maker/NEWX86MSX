@@ -1,4 +1,4 @@
-# made in Kim.T.W. 수정일 : 2026-12-11
+# made in Kim.T.W. 수정일 : 2026-12-19
 [package]
 name = "shell"
 description = "L5: new shell (S1) — UEFI app x86msx-r: boot, frame pacing, screen layout, input"
@@ -31,4 +31,6 @@ net = { path = "../net" }
 
 [target.'cfg(target_os = "uefi")'.dependencies]
 io-boot = { path = "../io-boot" }
+drvabi = { path = "../drvabi" }
+drvmgr = { path = "../drvmgr" }
 rt-sched = { path = "../rt-sched" }

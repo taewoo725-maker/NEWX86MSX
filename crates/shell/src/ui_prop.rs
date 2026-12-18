@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-16
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! 속성 창의 새 모양 — 시안 `PropsEmu`(에뮬레이션)·`PropsOut`(출력 장치 묶음)·`Sound`(소리 딥스위치)·`MidiTab`(MIDI)·`SubMenus`(풀다운).
 //! 글·줄 차례·키·마우스 동작은 옛 그리기([`PropWin::draw`])와 같고 곁모습만 바꾼다. 1280×800 기준 점([`Scale`]).
 //! 시안에만 있는 것(속도 배수·플래시 카드·다시 찾기·USB 오디오·앱에 없는 음원 스위치·Note On 불)은 넣지 않는다.
@@ -888,6 +888,14 @@ impl PropWin {
             );
             hs[n + 1] = ("Esc", l3("닫기", "Close", "閉じる"));
             n + 2
+        } else if self.tab == Tab::Output && !picking {
+            // 출력 장치 탭: 화살표는 화면 배치대로 이동만, 고르기는 Enter·[ ] (마스터님 2026-12-19)
+            hs[0] = ("Up/Down", l3("이동", "Move", "移動"));
+            hs[1] = ("Left/Right", l3("화면·소리 열", "Video/sound column", "映像・音声の列"));
+            hs[2] = ("Enter", l3("고르기", "Select", "選択"));
+            hs[3] = ("[ ]", l3("앞·뒤 장치", "Prev/next device", "前・次の機器"));
+            hs[4] = ("Esc", l3("닫기", "Close", "閉じる"));
+            5
         } else {
             let n = keys(
                 if picking {
@@ -1932,9 +1940,10 @@ impl PropWin {
     ) {
         let p = |v| g.p(v);
         let t = g.t();
-        let cur = x.rs.get(self.sel).copied();
         let cw = bw.saturating_sub(p(37)) / 2;
         let rx = bx + cw + p(37);
+        // 초점 카드 (화살표는 화면 배치대로 — `out_key`)
+        let (fcol, fi) = self.out_focus(x.p);
         rect(c, bx + cw + p(18), top, t, p(250), LINE);
         let mut ly = top;
         ly += g.section(c, bx, ly, cw, tr(S::PrVidOut)) + p(10);
@@ -1960,72 +1969,27 @@ impl PropWin {
                 (bx, ly, cw),
                 s.as_str(),
                 if on { 1 } else { 2 },
-                on && cur == Some(Row::VideoOut),
+                (fcol, fi) == (0, k as u8),
                 true,
             );
             hits.add(bx, ly, cw, p(58), HitAct::Video { i: vo, k: k as u8 });
             ly += p(66);
         }
-        // 화면 조정 · 효과 바로가기
-        let half = cw.saturating_sub(p(10)) / 2;
-        for (k, tab) in [Tab::Video, Tab::Effects].into_iter().enumerate() {
-            let kx = bx + k as u32 * (half + p(10));
-            boxed(c, kx, ly + p(4), half, p(44), p(10), t, LINE, HEADBG);
-            g.text(
-                c,
-                Face::Regular,
-                kx + p(16),
-                ly + p(4),
-                p(44),
-                tab.name(),
-                14,
-                TEXT,
-                half.saturating_sub(p(44)),
-            );
-            icon(
-                c,
-                (kx + half).saturating_sub(p(28)),
-                ly + p(19),
-                p(14),
-                &I_RIGHT,
-                MUTED,
-            );
-            hits.add(kx, ly + p(4), half, p(44), HitAct::Group(tab));
-        }
-        ly += p(58);
-        g.text(
-            c,
-            Face::Regular,
-            bx,
-            ly + p(2),
-            p(20),
-            x.status,
-            12,
-            MUTED,
-            cw,
-        );
+        // (화면 조정·효과 바로가기와 아래 알림 글은 이 탭에서 뺌 — 마스터님 2026-12-19: 화면 출력 카드와 소리 출력 카드만)
+        let _ = (ly, t);
         let mut ry = top;
         ry += g.section(c, rx, ry, cw, tr(S::PrAudioOut)) + p(10);
         let au = x.pos(Row::AudioOut).unwrap_or(0) as u8;
-        let cur_a = Self::audio_ui(x.p.audio_out);
-        for (k, name) in [tr(S::PrAudioAuto), tr(S::PrSndSpk), tr(S::PrSndHdmi)]
-            .into_iter()
-            .enumerate()
-        {
-            let badge = if k == usize::from(cur_a) {
-                1
-            } else if k == 0 {
-                2
-            } else {
-                3
-            };
+        let (cards, na) = Self::audio_cards(x.p);
+        for (k, &(e, badge)) in cards[..na].iter().enumerate() {
+            let name = Self::audio_name(e, x.p);
             Self::out_card(
                 g,
                 c,
                 (rx, ry, cw),
                 name,
                 badge,
-                badge == 1 && cur == Some(Row::AudioOut),
+                (fcol, fi) == (1, k as u8),
                 false,
             );
             hits.add(rx, ry, cw, p(58), HitAct::Audio { i: au, k: k as u8 });
@@ -2055,7 +2019,7 @@ impl PropWin {
             h,
             p(10),
             if focus { p(2).max(1) } else { t },
-            if on { ACC } else { LINE },
+            if on || focus { ACC } else { LINE },
             if on { SEL } else { HEADBG },
         );
         if on {
@@ -2109,6 +2073,13 @@ impl PropWin {
                     "Ready"
                 }
             }
+            4 => {
+                if lang::get() == 0 {
+                    "소리 남"
+                } else {
+                    "Playing"
+                }
+            }
             _ => {
                 if lang::get() == 0 {
                     "없음"
@@ -2131,6 +2102,8 @@ impl PropWin {
             11,
             if on {
                 OK
+            } else if badge == 4 {
+                ACC
             } else if badge == 2 {
                 MUTED
             } else {

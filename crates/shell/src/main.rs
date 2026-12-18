@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-18
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! X86MSX R 새 껍데기 — UEFI 앱 `x86msx-r` (S1a: 화면).
 //!
 //! 9.0.23 `uefi/main.c` `efi_main` 과 같은 순서: 감시 타이머 끔 → TSC 보정 → 기종 롬 읽기(부팅 볼륨
@@ -37,6 +37,7 @@ mod arcio;
 #[path = "bootlog_min.rs"]
 mod bootlog;
 mod bootvol;
+mod drvboot;
 mod capsave;
 mod cartio;
 mod copyjob;
@@ -355,8 +356,9 @@ impl AudioOut for VirtioDev {
     }
 }
 
-/// 열린 소리 백엔드 하나(HDA → USB audio → virtio-snd 차례로 처음 열린 것, `shell::sndsel`)
-type SndDev<'a> = shell::sndsel::Multi<HdaDev<'a>, UsbDev, VirtioDev>;
+/// 열린 소리 백엔드들(부팅 때 HDA → USB audio → virtio-snd 차례로 처음 열린 것 + 뒤에 꽂힐 USB 소리 장치 자리, `shell::sndsel::Switch`).
+/// 하나만 소리를 내고, USB 소리 장치가 꽂히고 빠지는 것·고른 출력에 따라 실행 중에 바뀐다 ([`snd_follow`]).
+type SndDev<'a> = shell::sndsel::Switch<HdaDev<'a>, UsbDev, VirtioDev>;
 
 /// USB 오디오를 연다: 부팅 USB 컨트롤러(IO 코어)에 재생 장치가 붙어 있어야 한다. 시작 협상은 IO 코어가 하고 여기서는 최대 3 초만 기다린다.
 fn open_usb_audio(
@@ -404,13 +406,116 @@ fn open_virtio_snd(t: &BspToken, tsc_hz: u64) -> Result<VirtioDev, shell::sndsel
 /// 끝낼 때 소리 백엔드를 정리한다 (HDA: 링 비움 → 스트림·CORB/RIRB 정지 → PCI 복원 → CRST=0 / virtio-snd: 멈춤·RELEASE·리셋·DMA 반납·펌웨어에 돌려줌 /
 /// USB 오디오: 요청만 — 스트림은 IO 코어가 끝날 때 멈춘다)
 fn snd_shutdown(d: SndDev<'_>, t: &BspToken) {
-    match d {
-        shell::sndsel::Multi::Hda(mut d) => d.h.shutdown(t),
-        shell::sndsel::Multi::Usb(d) => d.port.stop(),
-        shell::sndsel::Multi::Virtio(d) => {
-            let _ = hal::virtio_snd_pci::finish(d.drv, t, &d.pci);
+    if let Some(mut h) = d.hda {
+        h.h.shutdown(t);
+    }
+    if let Some(u) = d.usb {
+        u.port.stop();
+    }
+    if let Some(v) = d.virtio {
+        let _ = hal::virtio_snd_pci::finish(v.drv, t, &v.pci);
+    }
+}
+
+/// USB 소리 장치 손잡이(꽂혀 있지 않아도 — IO 코어가 뒤에 꽂힐 자리를 들고 있을 때)와 셸 링. 시작은 하지 않는다(실행 중 전환이 IO 코어에 요청).
+fn usb_audio_spare(t: &BspToken, usbio: Option<&io_boot::Storage>) -> Option<UsbDev> {
+    let port = usbio.and_then(io_boot::Storage::audio_port_any)?;
+    let ring = zeroed_slice::<i16>(t, shell::audio::RING_FRAMES as usize * 2)?;
+    Some(UsbDev { port, ring })
+}
+
+/// 실행 중 소리 출력 따라가기 — 프레임마다·속성 창에서 부른다(원자 변수 몇 개만 읽음, 기다리지 않음).
+/// - USB 소리 장치가 꽂히면 이름을 받아 목록에 보이게 하고, 고른 값이 "자동"·USB 면 **IO 코어에 시작만 요청**한다. 그동안은 HDA 가 계속 소리를 내고,
+///   IO 코어가 협상을 끝내 돌기 시작하면 그때 넘어간다(앞 장치 링은 줄여 끄고, `Writer` 는 새 장치 위치에 맞춤).
+/// - 빠지거나(IO 코어가 0.5 초마다 살핌) 다른 출력을 고르면 곧바로 HDA(없으면 virtio-snd)로 돌아가고, 필요 없는 USB 재생은 멈춤 요청.
+/// - 코어가 하나인 PC(IO 코어 없음)는 USB 자리가 없어 아무 일도 안 한다.
+///
+/// 목록(있는 출력·소리 나는 곳)이 바뀌었으면 `true` (속성 창을 다시 그림).
+fn snd_follow(sd: &mut Sound<'_>, w: &mut Writer, choice: u8) -> bool {
+    use shell::sndsel::Kind;
+    let Some(dev) = sd.dev.as_mut() else { return false };
+    let before = (sd.present, dev.kind());
+    let (usb_now, agen, running, starting) = dev.usb.as_ref().map_or((false, 0, false, false), |u| {
+        (u.port.present(), u.port.attach_gen(), u.port.running(), u.port.starting())
+    });
+    if usb_now != sd.present.usb || (usb_now && agen != sd.usb_gen) {
+        sd.present.usb = usb_now;
+        if usb_now {
+            sd.usb_gen = agen;
+            if let Some(u) = dev.usb.as_ref() {
+                let mut nm = [0u8; 32];
+                let n = u.port.name(&mut nm);
+                let (v, pd, _, _) = u.port.info();
+                sd.usb_name.set("");
+                match core::str::from_utf8(&nm[..n]) {
+                    Ok(s) if !s.is_empty() => sd.usb_name.set(s),
+                    _ => {
+                        let _ = write!(sd.usb_name, "USB {v:04X}:{pd:04X}");
+                    }
+                }
+                bootlog::diag_note(format_args!("sound: usb attached {v:04X}:{pd:04X} \"{}\" (AudioOut={choice})", sd.usb_name.as_str()));
+            }
+        } else {
+            sd.usb_req = None;
+            bootlog::diag_note(format_args!("sound: usb removed"));
         }
     }
+    let want = shell::sndsel::want(choice, sd.present, dev.hda.is_some());
+    // 돌던 USB 가 꺼짐(빠짐·고장): 더 기다리지 않고 바로 돌아감
+    let usb_live = running && usb_now;
+    match want {
+        Some(Kind::Usb) if usb_live => {
+            if dev.kind() != Kind::Usb {
+                dev.switch_to(Kind::Usb);
+                w.switched(false);
+                sd.status = "snd: on (USB audio)";
+                bootlog::diag_note(format_args!("sound: switch to USB audio \"{}\" (AudioOut={choice})", sd.usb_name.as_str()));
+            } else if !sd.usb_live {
+                w.switched(false); // 부팅 때부터 USB 만 있던 PC 에서 뒤에 꽂힌 장치가 돌기 시작
+                bootlog::diag_note(format_args!("sound: USB audio started \"{}\"", sd.usb_name.as_str()));
+            }
+        }
+        Some(Kind::Usb) => {
+            // 아직 안 돎: 이 장치에 한 번만 시작 요청 (실패하면 다시 꽂을 때까지 HDA 로 계속)
+            if !starting && sd.usb_req != Some(agen) {
+                if let Some(u) = dev.usb.as_ref() {
+                    u.port.request_start();
+                }
+                sd.usb_req = Some(agen);
+                bootlog::diag_note(format_args!("sound: usb start requested (IO core)"));
+            } else if !starting && sd.usb_fail != Some(agen) && dev.usb.as_ref().is_some_and(|u| u.port.failed()) {
+                sd.usb_fail = Some(agen);
+                bootlog::diag_note(format_args!("sound: usb start failed - staying on {}", dev.kind().name()));
+            }
+            // 쓰던 USB 가 멈췄는데 다른 장치가 있으면 그쪽으로 (다시 돌면 돌아옴)
+            if dev.kind() == Kind::Usb && sd.usb_live {
+                let back = if dev.hda.is_some() { Kind::Hda } else { Kind::Virtio };
+                if dev.switch_to(back) {
+                    w.switched(back == Kind::Hda && dev.hda.as_ref().is_some_and(|h| h.h.pos_estimated));
+                    sd.status = "snd: on";
+                    bootlog::diag_note(format_args!("sound: switch to {} (USB audio stopped)", back.name()));
+                }
+            }
+        }
+        Some(k) => {
+            if dev.kind() != k && dev.switch_to(k) {
+                w.switched(k == Kind::Hda && dev.hda.as_ref().is_some_and(|h| h.h.pos_estimated));
+                sd.status = if k == Kind::Hda { "snd: on" } else { "snd: on (virtio-snd)" };
+                bootlog::diag_note(format_args!(
+                    "sound: switch to {} ({}, AudioOut={choice})",
+                    k.name(),
+                    if usb_now { "chosen" } else { "usb removed" }
+                ));
+            }
+            if running && let Some(u) = dev.usb.as_ref() {
+                u.port.stop(); // 고르지 않은 USB 는 멈춤 요청 (IO 코어가 끝점을 끔)
+                sd.usb_req = None;
+            }
+        }
+        None => {}
+    }
+    sd.usb_live = usb_live;
+    before != (sd.present, dev.kind())
 }
 
 /// 믹서 값을 기계에 넣는다 (9.0.23 `mix_apply`: 채널마다 끔이면 0). 마스터는 소리 출력 단계(`Writer::write`)에서.
@@ -898,6 +1003,14 @@ struct Cart<'a> {
 struct Sound<'a> {
     /// 열린 소리 장치 (없으면 소리 없이 돈다)
     dev: Option<SndDev<'a>>,
+    /// 이 PC 에 지금 있는 소리 출력 (속성 창 목록, [`snd_follow`] 가 USB 꽂힘을 고침)
+    present: shell::sndsel::Present,
+    /// USB 소리 장치: 본 꽂힘 차례 · 시작을 요청한 차례 · 시작이 실패한 차례 · 돌고 있었나 · 이름
+    usb_gen: u32,
+    usb_req: Option<u32>,
+    usb_fail: Option<u32>,
+    usb_live: bool,
+    usb_name: shell::propwin::Txt<40>,
     /// 부팅 로그·About 창에 보일 한 줄 상태
     status: &'static str,
     /// 코덱 정보 글
@@ -4181,6 +4294,8 @@ impl App<'_> {
         prof.add(Zone::Emu, (a0 - c0).saturating_sub(dec));
         prof.add(Zone::Dec, dec);
         // 소리 (9.0.23 fe_frame: msx_run_frame → play_audio → present)
+        // USB 소리 장치 꽂힘·빠짐·고른 출력을 따라 소리 나는 장치를 바꿈 (원자 읽기 몇 개, 기다리지 않음)
+        snd_follow(&mut self.sd, &mut self.audio.snd, self.cur.audio_out.unwrap_or(0));
         if let Some(h) = self.sd.dev.as_mut() {
             // 속도가 100 % 가 아니거나 최대·터보·디스크 읽기·인쇄(`free_run`, 앞 프레임 기준)면 소리는 내지 않는다
             // (9.0.23 `play_audio`: 속도 0·200 % 초과는 무음; 여기는 안전하게 100 % 가 아니면 무음)
@@ -4890,6 +5005,7 @@ impl App<'_> {
                 ); // 창 위에서는 PC 포인터가 쓴다 (`inp.take_ptr`)
             }
             self.hid.inp.set_own_pads(st.pad_mask());
+            self.hid.inp.set_own_mouse(st.mouse_now());
             while let Some((kind, ps)) = st.poll_pad() {
                 if matches!(
                     kind,
@@ -5168,6 +5284,13 @@ impl App<'_> {
         self.pace.paused += self.pace.target - b0;
         self.perf.resume(self.pace.target);
         r
+    }
+
+    /// 지금 소리가 나는 출력 줄의 값 (속성 창 "소리 남" 표시)
+    fn snd_now(&self) -> u8 {
+        let d = self.sd.dev.as_ref();
+        shell::sndsel::playing(d.map(|d| d.kind()), d.is_some_and(shell::audio::AudioOut::digital))
+            .map_or(shell::propwin::AUDIO_NOW_NONE, |e| e.value())
     }
 
     /// F10 메뉴 막대가 읽는 현재 상태 (옛 매크로 `mb_env!`). `App` 밖 지역 값은 `MbIn` 으로 빌려 받는다.
@@ -8244,6 +8367,9 @@ impl App<'_> {
         back: Option<&mut [u32]>,
     ) {
         self.live_io(env, usb.as_deref_mut());
+        if let Some(st) = usb.as_deref_mut() {
+            drvboot::tick(st); // 무선랜 블록 결과를 PCMEM.INI 에 (기다리지 않음, 결과가 새로 났을 때만)
+        }
         self.wifi_auto_tick(((hal::time::tsc() - env.t_start) * 1000 / env.tsc_hz) as u32);
         let lf0 = hal::time::tsc();
         self.emu_frame(env, true, lf0, usb, back);
@@ -10800,6 +10926,7 @@ fn try_usbio(
         Some(n) => io_boot::Storage::start_boot_net(t, clk, n),
         None => io_boot::Storage::start_boot(t, clk),
     };
+    drvboot::usb_sound_boot_done(); // USB 소리 블록: 부팅 열거 끝 (이 뒤 `plan` 은 표시·감시 타이머 없이)
     match started {
         Ok(st) => {
             if net.is_some() {
@@ -10841,8 +10968,6 @@ fn try_usbio(
                 t,
                 format_args!("usbio: not used: {e:?} (firmware USB continues)\n"),
             );
-            // 곧 MSX 화면이 덮으므로 읽거나 사진 찍을 수 있게 잠깐 멈춘다 (기계는 아직 켜기 전)
-            hal::uefi::stall(t, TAKEOVER_FAIL_SHOW_US);
             // 컨트롤러는 펌웨어에 돌려줬다(io-boot 가 실패 경로마다 돌려줌). 진짜 고장(넘겨받기·마운트·코어 시작)은 경고, 그 밖(맞는 컨트롤러 없음 등)은 설명.
             if matches!(
                 e,
@@ -10850,6 +10975,9 @@ fn try_usbio(
                     | io_boot::StartError::Mount(_)
                     | io_boot::StartError::CoreStart
             ) {
+                // 곧 MSX 화면이 덮으므로 읽거나 사진 찍을 수 있게 잠깐 멈춘다 (기계는 아직 켜기 전) — 진짜 고장일 때만.
+                // 저장장치가 없는 것(NoStorage 등)은 고장이 아니라 멈추지 않는다 (2026-12-18 1번 노트북: 매 부팅 5 초 멈춤)
+                hal::uefi::stall(t, TAKEOVER_FAIL_SHOW_US);
                 bootlog::diag_warn(format_args!(
                     "USB takeover failed ({e:?}) - controller returned, firmware USB continues"
                 ));
@@ -11465,18 +11593,60 @@ struct BootNet {
 }
 
 /// 네트워크 카트리지·무선 파일·호스트 설정을 정한다 (`main_loop` 앞쪽을 옮긴 것). 펌웨어·보드 파일은 USB 를 넘겨받기 전에(펌웨어 길로) 읽어 둔다.
-fn boot_net(t: &BspToken, vol: &Option<BootVol>, ini: &Settings) -> BootNet {
+fn boot_net(t: &BspToken, vol: &Option<BootVol>, ini: &Settings, tsc_hz: u64) -> BootNet {
     let ath_ini = vol
         .as_ref()
         .and_then(|v| read_drv(t, v, "DRV\\ATH10K.INI", 512))
         .map(|b| shell::wifiwin::parse_ath10k_ini(b));
     let mut net_plan = ini.net_plan();
     let wifi_wanted = net_plan.wifi_wanted() || net_plan.may_migrate();
+    // 무선 칩 찾기 (PCI 먼저 — 그 칩의 파일만 읽는다). PCI 목록을 못 얻으면 예전처럼 모든 칩 표의 파일을 읽는다
+    let ms = |t0: u64| (hal::time::tsc() - t0) / (tsc_hz / 1000).max(1);
+    let mut present: Option<io_boot::WifiPresent> = None;
+    let mut block = false;
+    if wifi_wanted && let Some(v) = vol.as_ref() {
+        bootlog::diag_stage("wifi.find");
+        let t0 = hal::time::tsc();
+        let mut pcis = [None; 256];
+        let np = hal::uefi::bus::pci_devices(t, &mut pcis);
+        let w = (np > 0).then(|| io_boot::wifi_present(&pcis[..np]));
+        match w.and_then(|w| w.dev) {
+            Some(d) => bootlog::diag_note(format_args!(
+                "wifi.find: {:04x}:{:04x} at {}:{}.{} (pci {} devices) in {} ms",
+                d.vendor, d.device, d.bus, d.dev, d.func, np, ms(t0)
+            )),
+            None => bootlog::diag_note(format_args!("wifi.find: no Wi-Fi device (pci {} devices) in {} ms", np, ms(t0))),
+        }
+        present = w;
+        let dev = w.and_then(|w| w.dev);
+        // 시험판 전용: 무선 칩이 없으면 QEMU 시험 장치(edu 1234:11E8)를 무선 블록 자리로 내놓는다 — QEMUTEST 시험 블록만 맡을 수 있다 (drvboot)
+        // 드라이버 블록 (USB `DRV\WIFI\<블록>\`) — 이 칩을 맡는 블록이 있으면 고르고 올려 둔다
+        if let Some(d) = dev {
+            bootlog::diag_stage("wifi.load");
+            let t0 = hal::time::tsc();
+            block = drvboot::wifi_block(t, v, &d, ini.wifi_drv_test == Some(true));
+            bootlog::diag_note(format_args!("wifi.load: block={} in {} ms", u8::from(block), ms(t0)));
+        }
+        // 부팅 자동 접속 계획 + 이 PC 의 빠른 다시 접속 기억 (블록·붙박이 드라이버 모두) — 칩이 켜지자마자 IO 코어가 접속
+        if dev.is_some() || present.is_none() {
+            drvboot::wifi_fast_boot(t, v, dev.as_ref(), ini);
+        }
+        bootlog::diag_stage("wifi.read");
+    }
+    let wifi_read_t0 = hal::time::tsc();
+    // 칩이 이 PC 에 있나 (PCI 목록이 없으면 모두 있다고 본다 — 예전과 같이 다 읽음)
+    let here = |mask: fn(&io_boot::WifiPresent) -> u32, i: usize| present.as_ref().is_none_or(|p| mask(p) & (1 << i) != 0);
+    // 없는 칩의 파일은 읽지 않고 있는지만 본다 (무선 창의 "파일 없음/장치 없음" 알림이 예전과 같게)
+    let exists = |v: &BootVol, path: &str| v.size(t, path).is_some_and(|n| n > 0);
     // Realtek·MediaTek 칩 표(`io_boot::RTW_CHIPS`·`MT_CHIPS`)의 칩마다 파일이 둘 다 있으면 드라이버에 넘긴다 (칩이 있는 PC 에서만 쓰임). 하나도 없으면 Qualcomm 만.
     let rtw_files = if wifi_wanted {
         vol.as_ref().and_then(|v| {
-            let mut any = false;
+            let mut any = block;
             for (i, c) in io_boot::RTW_CHIPS.iter().enumerate() {
+                if !here(|p| p.rtw, i) {
+                    any |= exists(v, c.fw_file) && exists(v, c.phy_file);
+                    continue;
+                }
                 let Some(fw) = read_drv(t, v, c.fw_file, 300_000) else { continue };
                 let Some(phy) = read_drv(t, v, c.phy_file, 256_000) else { continue }; // 8822B 표는 조건째 담아 170 KB
                 io_boot::set_rtw_files(i, &*fw, &*phy);
@@ -11484,6 +11654,10 @@ fn boot_net(t: &BspToken, vol: &Option<BootVol>, ini: &Settings) -> BootNet {
             }
             // MediaTek 칩 표(`io_boot::MT_CHIPS`)도 같은 방식: 패치·RAM 펌웨어가 둘 다 있으면 넘긴다 (MT7922 RAM 은 1.2 MB)
             for (i, c) in io_boot::MT_CHIPS.iter().enumerate() {
+                if !here(|p| p.mt, i) {
+                    any |= exists(v, c.patch_file) && exists(v, c.ram_file);
+                    continue;
+                }
                 let Some(patch) = read_drv(t, v, c.patch_file, 300_000) else { continue };
                 let Some(ram) = read_drv(t, v, c.ram_file, 1_500_000) else { continue };
                 io_boot::set_mt_files(i, &*patch, &*ram);
@@ -11500,6 +11674,12 @@ fn boot_net(t: &BspToken, vol: &Option<BootVol>, ini: &Settings) -> BootNet {
             for (ci, c) in io_boot::IWL_CHIPS.iter().enumerate() {
                 for (slot, name) in slots(c) {
                     if name.is_empty() {
+                        continue;
+                    }
+                    // 이 이름을 쓰는 칩이 이 PC 에 없으면 읽지 않는다 (있는지만 봄)
+                    let needed = io_boot::IWL_CHIPS.iter().enumerate().any(|(cj, cc)| here(|p| p.iwl, cj) && slots(cc).iter().any(|x| x.1 == name));
+                    if !needed {
+                        any |= slot < 3 && exists(v, name);
                         continue;
                     }
                     let seen = io_boot::IWL_CHIPS[..ci].iter().any(|p| slots(p).iter().any(|x| x.1 == name));
@@ -11532,11 +11712,16 @@ fn boot_net(t: &BspToken, vol: &Option<BootVol>, ini: &Settings) -> BootNet {
     };
     let wifi_files = if wifi_wanted {
         vol.as_ref().and_then(|v| {
-            let fw = read_drv(t, v, "DRV\\ATH10K\\firmware-6.bin", 900_000);
-            let b2 = read_drv(t, v, "DRV\\ATH10K\\board-2.bin", 400_000);
+            // Qualcomm 칩이 없으면 900 KB 펌웨어는 읽지 않는다 (있는지만 보고 빈 것으로 — 칩이 없으면 쓰이지 않는다)
+            let qca = present.as_ref().is_none_or(|p| p.qca);
+            let (fw, b2) = if qca {
+                (read_drv(t, v, "DRV\\ATH10K\\firmware-6.bin", 900_000).map(|b| &*b), read_drv(t, v, "DRV\\ATH10K\\board-2.bin", 400_000))
+            } else {
+                (exists(v, "DRV\\ATH10K\\firmware-6.bin").then_some(&[][..]), None)
+            };
             match (fw, b2) {
                 (Some(fw), b2) => Some(io_boot::WifiSetup {
-                    fw: &*fw,
+                    fw,
                     board2: b2.map_or(&[][..], |b| &*b),
                 }),
                 // Qualcomm 파일이 없어도 Realtek·MediaTek 파일이 있으면 무선 서비스는 켠다 (Qualcomm 칩이 없으면 그 쪽은 알아서 꺼짐)
@@ -11550,7 +11735,12 @@ fn boot_net(t: &BspToken, vol: &Option<BootVol>, ini: &Settings) -> BootNet {
     } else {
         None
     };
+    if wifi_wanted {
+        bootlog::diag_note(format_args!("wifi.read: built-in files in {} ms", ms(wifi_read_t0)));
+    }
     net_plan = net_plan.migrate(wifi_files.is_some());
+    // 무선 스위치를 부팅 때부터 IO 코어에 (메인 고리가 나중에 같은 값을 다시 넣음) — 칩이 켜지자마자 접속·주소 받기가 시작되게. 유선은 지금처럼 나중에
+    io_boot::NetProxy::set_switches(false, net_plan.wifi_on);
     let wifi_files = wifi_files.filter(|_| net_plan.wifi_wanted());
     let wifi_off = if !wifi_wanted {
         shell::wifiwin::WifiOff::NotEnabled
@@ -12199,6 +12389,14 @@ impl App<'_> {
         // 상태를 쓰는 중에는 IO 코어가 네트워크 부름에 답하지 못함
         if self.wifi_hold || self.cur.net_wifi_on != Some(true) || shell::doneroute::bg_busy() {
             return;
+        }
+        // 부팅 때 IO 코어가 스스로 접속한 곳을 "쓰던 곳" 으로 (껐다 켤 때 바로 가기·안내 화면 이름) — 상태 사본만 읽음, 기다리지 않음
+        if self.wifi_auto.picked().is_none()
+            && let Some(s) = self.wifi_bg.as_ref().and_then(|p| p.wifi_status_now())
+            && s.step == 4
+            && let Ok(name) = core::str::from_utf8(&s.ssid[..usize::from(s.ssid_len).min(32)])
+        {
+            self.wifi_auto.adopt(name);
         }
         if let Some(p) = self.wifi_bg.as_mut() {
             self.wifi_auto.step(
@@ -14333,6 +14531,9 @@ impl App<'_> {
             video_out: self.cur.video_out.unwrap_or(0),
             video_outs: vid_outs,
             audio_out: self.cur.audio_out.unwrap_or(0),
+            audio_has: self.sd.present.bits(),
+            audio_now: self.snd_now(),
+            audio_usb: self.sd.usb_name,
             volume: self.audio.mixer.master,
             stereo: self.audio.mixer.stereo,
             midi_synth: self.cur.midi_synth.unwrap_or(2),
@@ -14412,6 +14613,13 @@ impl App<'_> {
             next,
             done,
         } = run;
+        // 소리 출력 목록: USB 소리 장치가 꽂히고 빠지면 곧바로 목록·소리 나는 곳이 바뀐다 (창이 떠 있는 동안에도, 바뀐 때만 다시 그림)
+        snd_follow(&mut self.sd, &mut self.audio.snd, self.cur.audio_out.unwrap_or(0));
+        let (has, now) = (self.sd.present.bits(), self.snd_now());
+        if (pv.audio_has, pv.audio_now, pv.audio_usb) != (has, now, self.sd.usb_name) {
+            (pv.audio_has, pv.audio_now, pv.audio_usb) = (has, now, self.sd.usb_name);
+            *redraw = true;
+        }
         // 기종 내장 장치가 든 슬롯은 켤 수 없다 — 창이 흐리게 보이고 키가 건너뜀 (`expand_clamp` 가 모두 켠 값에서 못 받는 비트)
         let lock = 3 ^ msx::expand_clamp(prof, native_sub, 3).0;
         pv.r800 = prof.s1990;
@@ -15983,13 +16191,19 @@ fn boot_sound<'a>(
     // (`shell::sndsel`). 어느 백엔드든 같은 `AudioOut` 이라 아래 프레임 고리는 그대로다.
     let mut sd = Sound {
         dev: None,
+        present: shell::sndsel::Present::default(),
+        usb_gen: 0,
+        usb_req: None,
+        usb_fail: None,
+        usb_live: false,
+        usb_name: shell::propwin::Txt::new(),
         status: "snd: no dma",
         info: hal::hda::Info::default(),
     };
     bootlog::diag_stage_risky("snd.init");
     usbmenu::bootlog_save(usbio.as_mut(), tsc_hz); // 넘겨받았으면 위험 단계 앞에서 기록 파일을 IO 코어로 (시험판 전용)
     if !bootlog::skip(bootlog::SKIP_SOUND) {
-        use shell::sndsel::{Kind, Miss, Multi};
+        use shell::sndsel::{Kind, Miss, Multi as SndOpen};
         let picked = shell::sndsel::pick(|kind| match kind {
             Kind::Hda => {
                 // 4 GiB 아래 2 MiB 정렬 UC 영역 (9.0.23 main.c) → 부팅 전 DMA 보호(VT-d) PC 에서 HDA 에 허락받기 (vtd.c) → 출력 선택(`AudioOut`)대로 열기.
@@ -15998,7 +16212,9 @@ fn boot_sound<'a>(
                 let dma_addr = dma.as_ptr() as usize;
                 let vt = hal::uefi::vtd::hda_map(t, dma_addr, hal::hda::DMA_BYTES);
                 note(t, format_args!("{}\n{}\n", vt.vt.as_str(), vt.map.as_str()));
-                let r = hal::hda::Hda::init_ex(t, dma, audio_out, vt.maps);
+                // 4(USB 소리 장치)는 HDA 에게는 "자동"
+                let hda_pref = if audio_out == shell::sndsel::OUT_USB { 0 } else { audio_out };
+                let r = hal::hda::Hda::init_ex(t, dma, hda_pref, vt.maps);
                 let hda_pref = match &r {
                     Ok(h) => {
                         sd.status = "snd: on";
@@ -16018,13 +16234,13 @@ fn boot_sound<'a>(
                 bootlog::diag_note(format_args!("{} [{}]", sd.status, sd.info.as_str()));
                 // 초기화 단계 줄 (코덱·GPIO·퀴크·코덱 0개 진단·멈춤 상태) — 시험판 전용
                 match r {
-                    Ok(h) => Ok(Multi::Hda(HdaDev { h, t })),
+                    Ok(h) => Ok(SndOpen::Hda(HdaDev { h, t })),
                     Err(("snd: no HDA", _)) => Err(Miss::Absent),
                     Err((e, _)) => Err(Miss::Failed(e.strip_prefix("snd: ").unwrap_or(e))),
                 }
             }
-            Kind::Usb => open_usb_audio(t, usbio.as_ref(), tsc_hz).map(Multi::Usb),
-            Kind::Virtio => open_virtio_snd(t, tsc_hz).map(Multi::Virtio),
+            Kind::Usb => open_usb_audio(t, usbio.as_ref(), tsc_hz).map(SndOpen::Usb),
+            Kind::Virtio => open_virtio_snd(t, tsc_hz).map(SndOpen::Virtio),
         });
         // 사용자 안내 줄 (유선·무선 안내와 같은 꼴). HDA 가 바로 열린 보통의 경우는 줄을 더하지 않는다.
         let mut line = [0u8; 200];
@@ -16036,10 +16252,16 @@ fn boot_sound<'a>(
             say(t, format_args!("{summary}\n"));
         }
         bootlog::diag_note(format_args!("{summary}"));
+        // 열린 것 하나 + (HDA·virtio 면) 뒤에 꽂힐 USB 소리 장치 자리를 같이 든다 — 실행 중 전환 (`snd_follow`)
+        let spare = || usb_audio_spare(t, usbio.as_ref());
         match picked.dev {
-            Some((Kind::Hda, d)) => sd.dev = Some(d),
-            Some((Kind::Usb, d)) => {
-                let Multi::Usb(u) = &d else { unreachable!() };
+            Some((Kind::Hda, SndOpen::Hda(h))) => {
+                let (spk, hdmi) = h.h.outputs();
+                (sd.present.speaker, sd.present.hdmi) = (spk, hdmi);
+                bootlog::diag_note(format_args!("sound: outputs speaker={} hdmi={} usb-slot={}", u8::from(spk), u8::from(hdmi), u8::from(usbio.as_ref().is_some_and(|s| s.audio_port_any().is_some()))));
+                sd.dev = SndDev::new(Some(h), spare(), None, Kind::Hda);
+            }
+            Some((Kind::Usb, SndOpen::Usb(u))) => {
                 let (vid, pid, rate, exact) = u.port.info();
                 sd.status = "snd: on (USB audio)";
                 let mut b = [0u8; 96];
@@ -16052,22 +16274,28 @@ fn boot_sound<'a>(
                 let n = c.n;
                 sd.info =
                     hal::hda::Info::from_text(core::str::from_utf8(&b[..n]).unwrap_or("USB audio"));
-                sd.dev = Some(d);
+                sd.usb_live = true;
+                sd.dev = SndDev::new(None, Some(u), None, Kind::Usb);
             }
-            Some((Kind::Virtio, d)) => {
+            Some((Kind::Virtio, SndOpen::Virtio(v))) => {
                 sd.status = "snd: on (virtio-snd)";
                 sd.info = hal::hda::Info::from_text("virtio-snd 1AF4:1059 S16 48000 2ch");
-                sd.dev = Some(d);
+                sd.present.virtio = true;
+                sd.dev = SndDev::new(None, spare(), Some(v), Kind::Virtio);
             }
-            None => {}
+            Some(_) => {}
+            // 소리 장치가 하나도 없어도 USB 자리가 있으면 든다 — 뒤에 꽂힌 USB 소리 장치로 소리를 낸다
+            None => sd.dev = SndDev::new(None, spare(), None, Kind::Usb),
         }
     }
-    let mut snd =
-        Writer::new(matches!(&sd.dev, Some(shell::sndsel::Multi::Hda(d)) if d.h.pos_estimated));
-    if matches!(
-        &sd.dev,
-        Some(shell::sndsel::Multi::Usb(_) | shell::sndsel::Multi::Virtio(_))
-    ) {
+    let mut snd = Writer::new(sd.dev.as_ref().is_some_and(|d| {
+        d.kind() == shell::sndsel::Kind::Hda && d.hda.as_ref().is_some_and(|h| h.h.pos_estimated)
+    }));
+    if sd
+        .dev
+        .as_ref()
+        .is_some_and(|d| d.kind() != shell::sndsel::Kind::Hda)
+    {
         snd.center_on_first_write(); // 이 둘은 열 때부터 돌고 있어 첫 쓰기 때 위치가 0 이 아니다 — 처음부터 목표 지연에 맞춘다
     }
     let audio = shell::audio::Audio::new(mixer, snd, midi_out); // 소리 묶음 (`App` 의 `audio` 필드가 됨)
@@ -16110,14 +16338,21 @@ fn boot_input<'a>(
     if usbio.is_some_and(|s| s.has_mouse()) {
         m.dev.io.mouse_port = mouse_port_cfg;
     }
+    bootlog::diag_stage("kbd.ps2"); // 아래 단계마다 걸린 시간 (2026-12-18 1번 노트북 7.4 초 조사)
     let ps2 = pre_ps2.unwrap_or_else(|| hal::uefi::ps2::start(t)); // 펌웨어 길 메뉴가 이미 시작했으면 그 결과
     usbmenu::pc_keys_init(t, ps2.present); // 넘겨받은 USB 의 창도 노트북 자판을 듣게
+    bootlog::diag_stage("kbd.usb");
     let n_usb = hal::uefi::usbkbd::scan(t);
     // 입력 장치: 마우스(USB·PS/2·터치패드)·게임패드·키보드 조이스틱 (9.0.23 `mouse_frame`·`update_joystick`)
     let mut inp = inputdev::InputDevs::new(&ini.input, mouse_port_cfg, ini.mouse_port.is_some());
     inp.set_own_pads(usbio.map_or(0, |s| s.pad_mask()));
+    inp.set_own_mouse(usbio.is_some_and(|s| s.mouse_now()));
     inp.init_ps2(ps2.mouse);
+    bootlog::diag_stage("kbd.i2c");
+    drvboot::touch_try(true); // 터치패드 블록 후보가 있으면 "시도 중" 표시 (멈추면 다음 부팅이 그 파일을 건너뜀)
     inp.init_i2c(t);
+    drvboot::touch_try(false);
+    bootlog::diag_stage("kbd.hid");
     inp.scan(t);
     // 기종 키보드 (9.0.23 kbd_apply): BIOS 가 DI; JP 로 시작하면 0x002C 바이트 + config.ini KeyLayout(C-BIOS = european).
     // 리셋 직후 칸 0 = 슬롯 0(-0) 주 BIOS
@@ -17329,7 +17564,11 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
         wifi_off,
         net_cart,
         net_setup,
-    } = boot_net(t, &vol, &ini);
+    } = boot_net(t, &vol, &ini, tsc_hz);
+    // 소리·터치패드·기종 드라이버 블록 (USB 를 넘겨받기 전 `vol` 로 한 번만 읽는다 — 블록 폴더가 없으면 아무 일도 안 하고 붙박이 코드가 그대로 맡는다)
+    if let Some(v) = vol.as_ref() {
+        drvboot::boot_blocks(t, v, tsc_hz);
+    }
     // 화면 언어 (S2e-3, 9.0.23 Language — 없으면 한국어)
     lang::set(ini.language.unwrap_or(0));
     // `MousePort` 가 없으면 9.0.23 처럼 마우스 없음(`mouse_port` = 0 → -1) — turbo R 만 아래(기종을 정한 뒤)에서 포트 1
@@ -17507,13 +17746,18 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
     // 키보드(PS/2·펌웨어 USB)도 여기서 먼저 시작한다(아래 키보드 단계에서 다시 시작하지 않음).
     let mut pre_ps2: Option<hal::uefi::ps2::Ps2Info> = carry.ps2;
     if usbio.is_none() {
+        // 펌웨어 USB 로 계속하는 길의 단계 (1번 노트북 12/18 기록: usbio.done → mp 사이 7.5 초가 이 구간 — 어디서 걸리는지 보려고)
+        bootlog::diag_stage("fw.connect");
         if !early_connect {
             hal::uefi::connect_all(t);
             early_connect = true;
         }
+        bootlog::diag_stage("fw.ps2");
         let p2 = carry.ps2.unwrap_or_else(|| hal::uefi::ps2::start(t));
         pre_ps2 = Some(p2);
+        bootlog::diag_stage("fw.kbd");
         let nk = hal::uefi::usbkbd::scan(t);
+        bootlog::diag_stage("fw.vol");
         link.fwv = carry
             .fwv
             .take()
@@ -18064,6 +18308,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
         mixer,
         midi_out,
     ); // 소리 열기 (HDA → USB audio → virtio-snd)
+    drvboot::sound_result(sd.info.as_str()); // 소리 블록 결과를 PC 기억에 (블록이 코덱을 켰나)
 
     {
         // PCI 랜카드 통계(시험판 진단): 링크·첫 송신·첫 수신(bit0 링크, bit1 송신, bit2 수신)이 여기까지 왔는지
@@ -18522,6 +18767,11 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
         }
         nt[1] = hal::time::tsc();
         // 시험판: 무선 켜기·스캔·접속 단계 기록(IO 코어가 쌓은 줄)을 껍데기 기록으로
+        // 무선랜 블록 결과(된·안 된 파일)를 PCMEM.INI 에 — 기다리지 않음(IO 코어 파일 서비스), 결과가 새로 났을 때만.
+        // (예전에는 창이 떠 있는 프레임(`live_tick`)에서만 불러, MSX 만 도는 동안은 `good` 이 적히지 않았다 — QEMU 시험 블록으로 찾음 2026-12-18)
+        if let Some(st) = usbio.as_mut() {
+            drvboot::tick(st);
+        }
         nt[2] = hal::time::tsc();
         // 인터넷 시간 (9.0.23 `net_tick` → `ntp_step`·`ntp_apply`): 주소를 받으면 한 번 SNTP 로 PC 시계와 MSX RTC 를 맞춘다. PC 시계를 못 바꾸면 MSX 시계도 그대로
         // 상태를 쓰는 중에는 IO 코어가 네트워크 부름에 답하지 못해 주 코어가 기다리게 되므로 인터넷 시간은 뒤로 미룬다
@@ -18613,6 +18863,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                 );
             }
             app.hid.inp.set_own_pads(st.pad_mask());
+            app.hid.inp.set_own_mouse(st.mouse_now());
             while let Some((kind, ps)) = st.poll_pad() {
                 if matches!(
                     kind,

@@ -1,10 +1,13 @@
-// made in Kim.T.W. 수정일 : 2026-12-08
-//! USB 메모리를 뺐다 다시 꽂기. IO 코어가 이따금(0.5 초) [`Xhci::watch_stick`] 을 부른다. 펌웨어를 부르지 않고 메모리를 새로 잡지 않는다:
-//! 처음 열거 때 잡은 [`Msc`] 의 버퍼·링을 그대로 써서 슬롯·주소·끝점을 다시 만든다.
+// made in Kim.T.W. 수정일 : 2026-12-19
+//! USB 장치를 뺐다 다시 꽂기. IO 코어가 이따금(0.5 초) [`Xhci::watch_stick`]·[`Xhci::watch_new`] 와 빠짐 살피기
+//! ([`Xhci::watch_pad`]·[`Xhci::watch_kbd`]·[`Xhci::watch_mouse`])를 부른다. 펌웨어를 부르지 않고 메모리를 새로 잡지 않는다:
+//! 처음 열거 때(또는 넘겨받기 전에 빈 손잡이로) 잡은 버퍼·링을 그대로 써서 슬롯·주소·끝점을 다시 만든다.
 //!
-//! - 빠짐: 스틱이 꽂힌 자리(루트 포트 또는 허브 포트)에 연결이 없거나 "연결 바뀜"이 섰다 → 장치를 죽은 것으로 표시하고 슬롯을 돌려준다.
+//! - 빠짐: 장치가 꽂힌 자리(루트 포트 또는 허브 포트)에 연결이 없거나 "연결 바뀜"이 섰다 → 슬롯을 돌려주고 손잡이는 빈 채로 둔다.
 //!   꽂혀 있는 동안에는 그 자리 하나만 본다.
-//! - 꽂힘: **비어 있던** 자리(루트 포트나 아는 허브의 포트)에 두 번 이어 연결이 보이면 다시 잡아 본다. 저장장치가 아니면 슬롯을 돌려주고 둔다.
+//! - 꽂힘: **비어 있던** 자리(루트 포트나 아는 허브의 포트)에 두 번 이어 연결이 보이면 주소를 주고 설정 서술자로 종류를 본다
+//!   (`usb_host::hotplug::classify` — 처음 열거와 같은 순서): USB 메모리면 저장장치 손잡이에, 키보드·마우스(무선 수신기는 둘 다)면
+//!   빈 키보드·마우스 손잡이에, 게임패드면 빈 패드 손잡이에 붙인다. 쓸 수 없거나 빈 손잡이가 없으면 슬롯을 돌려주고 둔다.
 
 use super::*;
 
@@ -13,17 +16,71 @@ const GROUPS: usize = DEVS + 1;
 /// 한 묶음에서 보는 포트 수
 const PORTS: u8 = 32;
 
-/// [`Xhci::watch_stick`] 이 알려 주는 일.
+/// 새로 꽂힌 장치를 무엇으로 붙였나 ([`StickEvent::Device`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attach {
+    Kbd,
+    Mouse,
+    /// 키보드+마우스 (무선 수신기)
+    KbdMouse,
+    Pad,
+    /// USB 오디오(재생) — 빈 버퍼(`AudioSlot`)에 붙임
+    Audio,
+    /// 쓸 수 있는 장치인데 빈 손잡이가 없다
+    NoSpare,
+    /// 쓰지 않는 장치 (또는 저장장치 손잡이가 모두 차 있는 USB 메모리)
+    Other,
+}
+
+impl Attach {
+    /// 기록 줄에 쓰는 이름
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Kbd => "kbd",
+            Self::Mouse => "mouse",
+            Self::KbdMouse => "kbd+mouse",
+            Self::Pad => "pad",
+            Self::Audio => "audio",
+            Self::NoSpare => "out of spare handles",
+            Self::Other => "other",
+        }
+    }
+
+    /// 손잡이에 붙였나
+    pub fn taken(self) -> bool {
+        matches!(self, Self::Kbd | Self::Mouse | Self::KbdMouse | Self::Pad | Self::Audio)
+    }
+}
+
+/// [`Xhci::watch_stick`]·[`Xhci::watch_new`] 가 알려 주는 일.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StickEvent {
     /// 스틱이 빠졌다
     Removed,
     /// 저장장치를 다시 잡았다. 같은 볼륨인지는 부른 쪽이 확인한다
     Attached,
-    /// 새로 꽂힌 것을 잡지 못했다
+    /// 새로 꽂힌 것에 주소를 주지 못했다(또는 저장장치로 켜지 못했다)
     Failed(Error),
-    /// 새로 꽂힌 것이 게임패드라 빈 패드 손잡이에 붙였다
-    Pad,
+    /// 새로 꽂힌 것이 저장장치가 아니었다: 무엇으로 붙였나와 (제조사, 제품)
+    Device { what: Attach, vid: u16, pid: u16 },
+}
+
+/// 새로 꽂힌 것이 저장장치가 아닐 때 붙일 빈 손잡이들 (붙어 있는 것은 건너뛴다).
+pub struct Takers<'a, 'p> {
+    pub pads: &'a mut [Option<&'p mut Pad>],
+    pub kbds: &'a mut [Option<Kbd>],
+    pub mice: &'a mut [Option<Mouse>],
+    /// USB 오디오 자리 (소리를 켜지 않았으면 `None`)
+    pub audio: Option<&'a mut audio::AudioSlot>,
+}
+
+/// 빠진 장치의 자리와 돌려준 슬롯 ([`Replug::mark_empty`] 에 넘긴다)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gone {
+    group: usize,
+    port: u8,
+    /// 빠진 장치의 (옛) 슬롯 — 같은 장치를 쓰던 수신기 마우스 쪽을 [`Mouse::drop_shared`] 로 치울 때
+    pub slot: u8,
 }
 
 /// 지켜보기 상태.
@@ -37,6 +94,33 @@ pub struct Replug {
     failed: u8,
 }
 
+impl Gone {
+    /// 빠진 자리 (묶음, 포트)와 돌려준 슬롯
+    pub(super) fn at(group: usize, port: u8, slot: u8) -> Self {
+        Self { group, port, slot }
+    }
+}
+
+impl Replug {
+    /// 장치가 빠진 자리를 빈 자리로 적는다(아주 빨리 다시 꽂아도 새 장치로 보게).
+    pub fn mark_empty(&mut self, g: Gone) {
+        if g.group < GROUPS && (1..=PORTS).contains(&g.port) {
+            self.empty[g.group] |= 1 << (g.port - 1);
+        }
+    }
+}
+
+/// 새 장치를 잡을 때 쓰는 빈 장치 버퍼 (저장장치 손잡이가 모두 차 있을 때 [`Xhci::watch_new`] 가 쓴다)
+pub struct Holder {
+    d: Dev,
+}
+
+impl Holder {
+    pub fn free(self, t: &BspToken) {
+        self.d.free(t);
+    }
+}
+
 /// 막 꽂혀 아직 준비가 안 된 장치를 위해 다시 해 보는 횟수
 const TRIES: u8 = 3;
 /// 꽂힌 채 죽은 저장장치를 다시 잡아 보는 횟수 한도
@@ -48,12 +132,20 @@ struct Look {
     changed: bool,
 }
 
+/// 리셋한 포트의 (루트 포트, 속도, 경로, 번역기, 층)
+type Place = (u8, Speed, u32, Option<(u8, u8)>, u8);
+
 impl Xhci {
+    /// 빈 장치 버퍼 한 벌 (메인 코어, 넘겨받기 전에)
+    pub fn spare_holder(&mut self, t: &BspToken) -> Option<Holder> {
+        self.spare_dev(t).map(|d| Holder { d })
+    }
+
     /// 스틱 `m` 의 자리와 빈 자리들을 한 번 살핀다. 기다림은 다시 잡을 때만(대개 수백 ms) 있다.
-    #[allow(clippy::needless_range_loop)] // 묶음 번호는 배열 자리이면서 포트를 읽는 곳
     /// `other` 는 다른 쪽 USB 메모리 손잡이(있으면): 그 자리는 건드리지 않는다(연결 바뀜 표시를 대신 지우지 않게).
-    /// `pads` 는 새로 꽂힌 것이 저장장치가 아니라 게임패드일 때 붙일 손잡이들(빈 것을 쓴다).
-    pub fn watch_stick(&mut self, m: &mut Msc, st: &mut Replug, other: Option<&Msc>, pads: &mut [Option<&mut Pad>]) -> Option<StickEvent> {
+    /// `take` 는 새로 꽂힌 것이 저장장치가 아닐 때 붙일 빈 손잡이들.
+    #[allow(clippy::needless_range_loop)] // 묶음 번호는 배열 자리이면서 포트를 읽는 곳
+    pub fn watch_stick(&mut self, m: &mut Msc, st: &mut Replug, other: Option<&Msc>, take: &mut Takers<'_, '_>) -> Option<StickEvent> {
         if self.dead {
             return None;
         }
@@ -92,10 +184,54 @@ impl Xhci {
             return Some(StickEvent::Removed);
         }
         // 비어 있던 자리에 새로 꽂힌 것이 있는지 본다
+        let (g, p) = self.next_new(st, &[taken])?;
+        let r = self.attach_stick(m, g, p, take);
+        dnote!("stick attach g{g} p{p} {r:?} {:04X}:{:04X} blocks={}", m.d.device.vendor, m.d.device.product, m.blocks);
+        Some(match r {
+            Ok(None) => StickEvent::Attached,
+            Ok(Some((what, vid, pid))) => StickEvent::Device { what, vid, pid },
+            Err(e) => {
+                Self::retry_later(st, g, p, e);
+                StickEvent::Failed(e)
+            }
+        })
+    }
+
+    /// 저장장치 손잡이가 모두 차 있을 때(USB 메모리 둘): 빈 자리에 새로 꽂힌 키보드·마우스·패드를 `h` 로 잡아 빈 손잡이에 붙인다.
+    /// `sticks` 의 자리는 건드리지 않는다. 쓰지 않는 동안 상태(`st`)는 부른 쪽이 비워 둔다(오래된 빈 자리 표시로 꽂혀 있던 장치를 다시 리셋하지 않게).
+    pub fn watch_new(&mut self, h: &mut Holder, st: &mut Replug, sticks: [Option<&Msc>; 2], take: &mut Takers<'_, '_>) -> Option<StickEvent> {
+        if self.dead {
+            return None;
+        }
+        let skip = sticks.map(|m| m.filter(|m| m.d.slot != 0).map(|m| self.place_of(&m.d)));
+        let (g, p) = self.next_new(st, &skip)?;
+        let r = (|| {
+            let at = self.reset_place(g, p)?;
+            let slot = self.command(Trb::enable_slot())?.slot_id();
+            if let Err(e) = self.readdress(&mut h.d, slot, at) {
+                self.disable_slot(slot);
+                h.d.slot = 0;
+                return Err(e);
+            }
+            Ok(self.adopt_any(&mut h.d, slot, take))
+        })();
+        dnote!("usb new g{g} p{p} {r:?}");
+        Some(match r {
+            Ok((what, vid, pid)) => StickEvent::Device { what, vid, pid },
+            Err(e) => {
+                Self::retry_later(st, g, p, e);
+                StickEvent::Failed(e)
+            }
+        })
+    }
+
+    /// 비어 있던 자리 중 두 번 이어 연결이 보인 첫 자리 (묶음, 포트). `skip` 의 자리는 보지 않는다(다른 손잡이가 지켜보는 곳).
+    #[allow(clippy::needless_range_loop)] // 묶음 번호는 배열 자리이면서 포트를 읽는 곳
+    fn next_new(&mut self, st: &mut Replug, skip: &[Option<(usize, u8)>]) -> Option<(usize, u8)> {
         for g in 0..GROUPS {
             for p in 1..=self.group_ports(g) {
                 let bit = 1u32 << (p - 1);
-                if taken == Some((g, p)) {
+                if skip.contains(&Some((g, p))) {
                     continue;
                 }
                 let Some(l) = self.look(g, p) else { break };
@@ -114,43 +250,79 @@ impl Xhci {
                 }
                 st.seen[g] &= !bit;
                 st.empty[g] &= !bit; // 한 번만 해 본다(다시 빠지면 또 해 본다)
-                let r = self.attach_stick(m, g, p, pads);
-                dnote!("stick attach g{g} p{p} {r:?} {:04X}:{:04X} blocks={}", m.d.device.vendor, m.d.device.product, m.blocks);
-                return Some(match r {
-                    Ok(false) => StickEvent::Attached,
-                    Ok(true) => StickEvent::Pad,
-                    Err(e) => {
-                        // 저장장치가 아니면(마우스 등) 두고, 그 밖의 실패는 몇 번 더 해 본다
-                        st.failed = st.failed.saturating_add(1);
-                        if st.failed < TRIES && !matches!(e, Error::Unsupported(_)) {
-                            st.empty[g] |= bit;
-                        }
-                        StickEvent::Failed(e)
-                    }
-                });
+                return Some((g, p));
             }
         }
         None
     }
 
-    /// 패드가 빠졌는지 본다. 빠졌으면 슬롯을 돌려주고 그 자리를 `st` 에 빈 자리로 적어 둔 뒤 `true`.
-    pub fn watch_pad(&mut self, pad: &mut Pad, st: &mut Replug) -> bool {
-        if self.dead || !pad.attached() {
-            return false;
+    /// 잡기에 실패했을 때: 지원 안 하는 장치는 두고, 그 밖의 실패(막 꽂혀 준비 안 됨 등)는 몇 번 더 해 본다.
+    fn retry_later(st: &mut Replug, g: usize, p: u8, e: Error) {
+        st.failed = st.failed.saturating_add(1);
+        if st.failed < TRIES && !matches!(e, Error::Unsupported(_)) {
+            st.empty[g] |= 1 << (p - 1);
         }
-        let Some(at) = pad.pipe.d.as_ref().map(|d| self.place_of(d)) else { return false };
-        let Some(l) = self.look(at.0, at.1) else { return false };
+    }
+
+    /// 패드가 빠졌는지 본다. 빠졌으면 슬롯을 돌려주고 그 자리를 알려 준다(부른 쪽이 지켜보기 상태들에 [`Replug::mark_empty`]).
+    pub fn watch_pad(&mut self, pad: &mut Pad) -> Option<Gone> {
+        let g = self.watch_pipe(&mut pad.pipe)?;
+        dnote!("pad removed g{} p{} slot={}", g.group, g.port, g.slot);
+        Some(g)
+    }
+
+    /// 키보드(무선 수신기면 그 장치 전체)가 빠졌는지 본다. 같은 장치의 마우스 쪽은 부른 쪽이 [`Mouse::drop_shared`] 로 치운다.
+    pub fn watch_kbd(&mut self, k: &mut Kbd) -> Option<Gone> {
+        let g = self.watch_pipe(&mut k.pipe)?;
+        dnote!("kbd removed g{} p{} slot={}", g.group, g.port, g.slot);
+        Some(g)
+    }
+
+    /// 마우스가 빠졌는지 본다 (수신기의 마우스 쪽은 키보드 쪽이 본다).
+    pub fn watch_mouse(&mut self, m: &mut Mouse) -> Option<Gone> {
+        let g = self.watch_pipe(&mut m.pipe)?;
+        dnote!("mouse removed g{} p{} slot={}", g.group, g.port, g.slot);
+        Some(g)
+    }
+
+    /// 붙어 있던 USB 오디오가 빠졌는지 본다. 빠졌으면 슬롯을 돌려주고 버퍼를 `slot.spare` 로 되돌린 뒤 (그 자리, 돌고 있었나)를 알려 준다.
+    /// 끝점째 사라지므로 더 보내는 TD 가 없다(남는 소리 없음). 부른 쪽이 공유 링 사본을 0 으로 비우고 자리를 [`Replug::mark_empty`] 에 알린다.
+    pub fn watch_audio(&mut self, slot: &mut audio::AudioSlot) -> Option<(Gone, bool)> {
+        if self.dead {
+            return None;
+        }
+        let a = slot.dev.as_ref()?;
+        if a.dev().slot == 0 {
+            return None;
+        }
+        let at = self.place_of(a.dev());
+        let l = self.look(at.0, at.1)?;
         if l.connected && !l.changed {
-            return false;
+            return None;
         }
-        dnote!("pad removed g{} p{} slot={}", at.0, at.1, pad.pipe.slot);
-        self.disable_slot(pad.pipe.slot);
-        pad.pipe.slot = 0;
-        if let Some(d) = pad.pipe.d.as_mut() {
-            d.slot = 0;
+        let a = slot.dev.take()?;
+        let (was_running, old_slot) = (a.running(), a.dev().slot);
+        self.disable_slot(old_slot);
+        self.purge_slot(old_slot);
+        slot.spare = a.into_spare();
+        dnote!("audio removed g{} p{} slot={}", at.0, at.1, old_slot);
+        Some((Gone::at(at.0, at.1, old_slot), was_running))
+    }
+
+    fn watch_pipe(&mut self, p: &mut HidPipe) -> Option<Gone> {
+        if self.dead || p.slot == 0 || p.shared {
+            return None;
         }
-        st.empty[at.0] |= 1 << (at.1 - 1);
-        true
+        let at = p.d.as_ref().map(|d| self.place_of(d))?;
+        let l = self.look(at.0, at.1)?;
+        if l.connected && !l.changed {
+            return None;
+        }
+        let slot = p.slot;
+        self.disable_slot(slot);
+        self.purge_slot(slot);
+        p.detach();
+        Some(Gone { group: at.0, port: at.1, slot })
     }
 
     /// `d` 가 꽂힌 자리 (묶음, 포트)
@@ -211,39 +383,102 @@ impl Xhci {
         r.ok().map(|()| Look { connected: ps.connected, changed: ps.c_connection })
     }
 
-    /// 묶음 `g`(0 = 루트)의 포트 `p` 를 리셋하고 거기 붙은 저장장치를 `m` 에 잡는다(`Ok(false)`).
-    /// 저장장치가 아니고 게임패드면 `pads` 의 빈 손잡이에 붙인다(`Ok(true)`). 실패하면 슬롯을 돌려주고 `m` 은 빈 상태로 남는다.
-    fn attach_stick(&mut self, m: &mut Msc, g: usize, p: u8, pads: &mut [Option<&mut Pad>]) -> Result<bool, Error> {
-        let (port, speed, route, tt, tier) = if g == 0 {
-            if !self.port_reset(p, false) {
-                return Err(Error::Timeout("port reset"));
-            }
-            let sc = self.port_finish(p);
-            let speed = Speed::from_portsc_for(sc, self.proto.is_usb3(p)).ok_or(Error::Unsupported("port speed"))?;
-            (p, speed, 0, None, 0)
-        } else {
-            self.reset_hub_port(g - 1, p)?
-        };
+    /// 묶음 `g`(0 = 루트)의 포트 `p` 를 리셋하고 거기 붙은 저장장치를 `m` 에 잡는다(`Ok(None)`).
+    /// 저장장치가 아니면 `take` 의 빈 손잡이에 붙여 보고 무엇이었는지 돌려준다(`Ok(Some(..))`, 붙이지 못했으면 슬롯은 돌려준 뒤).
+    /// 실패하면 슬롯을 돌려주고 `m` 은 빈 상태로 남는다.
+    fn attach_stick(&mut self, m: &mut Msc, g: usize, p: u8, take: &mut Takers<'_, '_>) -> Result<Option<(Attach, u16, u16)>, Error> {
+        let at = self.reset_place(g, p)?;
         let slot = self.command(Trb::enable_slot())?.slot_id();
-        let r = self.revive(m, slot, port, speed, route, tt, tier);
+        let r = self.revive(m, slot, at);
         if let Err(Error::Unsupported(_)) = r
-            && let Some(pad) = pads.iter_mut().flatten().find(|p| !p.attached())
-            && self.adopt_pad(&mut m.d, pad).is_ok()
+            && m.d.slot == slot
         {
+            // 주소는 받았고 저장장치가 아니다(또는 저장장치로 켤 수 없다): 키보드·마우스·패드로 붙여 본다
+            m.dead = true;
+            let got = self.adopt_any(&mut m.d, slot, take);
             m.d.slot = 0;
-            return Ok(true);
+            return Ok(Some(got));
         }
         if r.is_err() {
             m.dead = true;
             self.disable_slot(slot);
             m.d.slot = 0;
         }
-        r.map(|()| false)
+        r.map(|()| None)
     }
 
-    #[allow(clippy::type_complexity)]
-    fn reset_hub_port(&mut self, i: usize, p: u8) -> Result<(u8, Speed, u32, Option<(u8, u8)>, u8), Error> {
+    /// 주소를 준 장치 `d`(슬롯 `slot`)를 종류에 맞는 빈 손잡이에 붙인다. 붙이면 `d` 에는 손잡이의 빈 버퍼가 남는다.
+    /// 붙이지 못하면 슬롯을 돌려준다. 돌려주는 값 = (무엇으로, 제조사, 제품).
+    fn adopt_any(&mut self, d: &mut Dev, slot: u8, take: &mut Takers<'_, '_>) -> (Attach, u16, u16) {
+        let (vid, pid) = (d.device.vendor, d.device.product);
+        let cfg = d.cfg;
+        let kind = hotplug::classify(&cfg[..d.cfg_len]);
+        let what = match kind {
+            hotplug::NewDev::KbdMouse { .. } | hotplug::NewDev::Kbd(_) | hotplug::NewDev::Mouse(_) => match self.adopt_input(d, &kind, take.kbds, take.mice) {
+                Ok(Some(a)) => a,
+                Ok(None) => Attach::NoSpare,
+                Err(e) => {
+                    dnote!("usb new {vid:04X}:{pid:04X} {kind:?} setup failed {e:?}");
+                    Attach::Other
+                }
+            },
+            hotplug::NewDev::MaybePad => match take.pads.iter_mut().flatten().find(|p| !p.attached()) {
+                Some(pad) => match self.adopt_pad(d, pad) {
+                    Ok(()) => Attach::Pad,
+                    Err(_) => Attach::Other,
+                },
+                None => Attach::NoSpare,
+            },
+            hotplug::NewDev::Audio => match take.audio.as_deref_mut() {
+                Some(slot) if slot.spare.is_some() => match self.adopt_audio(d, slot) {
+                    Ok(()) => Attach::Audio,
+                    Err(e) => {
+                        dnote!("usb new {vid:04X}:{pid:04X} audio setup failed {e:?}");
+                        Attach::Other
+                    }
+                },
+                _ => Attach::NoSpare,
+            },
+            hotplug::NewDev::Stick | hotplug::NewDev::Other => Attach::Other,
+        };
+        if !what.taken() {
+            self.disable_slot(slot);
+            self.purge_slot(slot);
+        }
+        d.slot = 0; // 붙였으면 손잡이의 빈 버퍼, 아니면 돌려준 슬롯
+        (what, vid, pid)
+    }
+
+    /// 묶음 `g`(0 = 루트)의 포트 `p` 를 리셋한다.
+    fn reset_place(&mut self, g: usize, p: u8) -> Result<Place, Error> {
+        if g == 0 {
+            if !self.port_reset(p, false) {
+                return Err(Error::Timeout("port reset"));
+            }
+            let sc = self.port_finish(p);
+            let speed = Speed::from_portsc_for(sc, self.proto.is_usb3(p)).ok_or(Error::Unsupported("port speed"))?;
+            Ok((p, speed, 0, None, 0))
+        } else {
+            self.reset_hub_port(g - 1, p)
+        }
+    }
+
+    fn reset_hub_port(&mut self, i: usize, p: u8) -> Result<Place, Error> {
         let mut h = self.devs[i].take().ok_or(Error::NoDevice)?;
+        if h.speed.is_super() {
+            // USB3 허브: 포트 상태 비트가 USB2 와 달라(전원 비트 9 = USB2 의 저속 비트) SS 순서로 리셋한다. 뒤 장치는 SuperSpeed, 번역기 없음
+            let r = crate::hub3::reset_port(&mut super::Hub3Io { x: self, d: &mut h }, p);
+            let r = match r {
+                Ok(r) if r.ok => {
+                    self.clk.wait(logic::PORT_RESET_RECOVERY_US, || false);
+                    Ok((h.port, Speed::Super, hub_mod::route_string(h.route, h.tier, p), None, h.tier + 1))
+                }
+                Ok(_) => Err(Error::Timeout("hub3 port reset")),
+                Err(e) => Err(e),
+            };
+            self.devs[i] = Some(h);
+            return r;
+        }
         let r = (|| {
             h.control_out(self, hub_mod::set_port_feature(p, hub_mod::feature::PORT_RESET))?;
             let mut st = [0u8; 4];
@@ -280,11 +515,10 @@ impl Xhci {
         r
     }
 
-    /// 새 슬롯에 `m` 의 버퍼로 장치를 다시 만든다: 주소 → 서술자 → 저장장치 설정.
-    #[allow(clippy::too_many_arguments)]
-    fn revive(&mut self, m: &mut Msc, slot: u8, port: u8, speed: Speed, route: u32, tt: Option<(u8, u8)>, tier: u8) -> Result<(), Error> {
+    /// 새 슬롯에 `d` 의 버퍼로 장치를 다시 만든다: 주소 → 장치·설정 서술자.
+    fn readdress(&mut self, d: &mut Dev, slot: u8, at: Place) -> Result<(), Error> {
+        let (port, speed, route, tt, tier) = at;
         let c64 = self.ctx64;
-        let d = &mut m.d;
         (d.slot, d.port, d.speed, d.route, d.tt, d.tier) = (slot, port, speed, route, tt, tier);
         d.out_ctx.zero();
         d.in_ctx.zero();
@@ -296,7 +530,12 @@ impl Xhci {
         put_ctx(&d.in_ctx, 1, ctx::slot_ext(speed, port, 1, route, tt, None), c64);
         put_ctx(&d.in_ctx, 2, ctx::endpoint(EpType::Control, mps0, 0, 0, ep0_dev, 8), c64);
         self.purge_slot(slot);
-        self.address_steps(&mut m.d, mps0, ep0_dev)?;
+        self.address_steps(d, mps0, ep0_dev)
+    }
+
+    /// 새 슬롯에 `m` 의 버퍼로 장치를 다시 만든다: 주소 → 서술자 → 저장장치 설정.
+    fn revive(&mut self, m: &mut Msc, slot: u8, at: Place) -> Result<(), Error> {
+        self.readdress(&mut m.d, slot, at)?;
         let info = desc::find_msc_bot(&m.d.cfg[..m.d.cfg_len]).ok_or(Error::Unsupported("not a mass storage device"))?;
         m.info = Some(info);
         (m.dci_in, m.dci_out) = (ctx::dci(info.bulk_in.addr), ctx::dci(info.bulk_out.addr));

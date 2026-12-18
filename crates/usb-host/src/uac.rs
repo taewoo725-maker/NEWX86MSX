@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-11-28
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! USB Audio Class(UAC1 1998-03-18 · UAC2 2026-09 정오표판) — 서술자 해석·클래스 요청 만들기. 계산만 한다.
 //!
 //! 쪽수는 `베어메탈&드라이버에관한자료\sound-strategy\usb-audio-1.0.pdf`(「UAC1 p.」), `usb-audio-2.0-2026.pdf`(「UAC2 p.」).
@@ -56,6 +56,12 @@ pub const SAMPLING_FREQ_CONTROL: u8 = 0x01;
 pub const CS_SAM_FREQ_CONTROL: u8 = 0x01;
 pub const CX_CLOCK_SELECTOR_CONTROL: u8 = 0x01;
 pub const MUTE_CONTROL: u8 = 0x01;
+/// 소리 크기 VOLUME_CONTROL·FU_VOLUME_CONTROL(UAC1 표 A-11 p.102, UAC2 표 A-23 p.137). 값은 i16, 1/256 dB 단위(UAC1 §5.2.2.4.3.2 p.77)
+pub const VOLUME_CONTROL: u8 = 0x02;
+/// UAC1 GET_MIN·GET_MAX·GET_RES(표 A-9 p.101)
+pub const REQ_GET_MIN: u8 = 0x82;
+pub const REQ_GET_MAX: u8 = 0x83;
+pub const REQ_GET_RES: u8 = 0x84;
 
 /// 규격 판.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,7 +104,8 @@ impl Rates {
             consider(r);
         }
         if self.hi != 0 {
-            consider(want.clamp(self.lo, self.hi));
+            // 깨진 서술자·장치 응답으로 lo > hi 가 와도 패닉하지 않게 (clamp 는 min > max 에서 패닉)
+            consider(want.clamp(self.lo.min(self.hi), self.lo.max(self.hi)));
         }
         best
     }
@@ -158,6 +165,8 @@ pub struct Entity {
     pub clock: u8,
     /// 기능 단위: 음 끄기를 쓸 수 있는 채널 비트(0 = 마스터, 1·2 = 왼쪽·오른쪽). 클록 원천: bmAttributes | bmControls << 8
     pub bits: u16,
+    /// 기능 단위: 소리 크기를 쓸 수 있는 채널 비트(0 = 마스터, 1·2 = 왼쪽·오른쪽)
+    pub vol_bits: u16,
     /// 클록 선택기 입력(최대 4)
     pub inputs: [u8; 4],
     pub n_inputs: u8,
@@ -278,6 +287,33 @@ impl AudioFn {
         }
         None
     }
+
+    /// 재생 경로에 있는 소리 크기를 바꿀 수 있는 첫 기능 단위 (단위 번호, 채널 비트). 찾는 길은 [`Self::mute_unit`] 와 같다.
+    pub fn volume_unit(&self, terminal: u8) -> Option<(u8, u16)> {
+        for ot in self.ents[..usize::from(self.n_ents)].iter().filter(|e| e.subtype == AC_OUTPUT_TERMINAL && e.ty != TT_USB_STREAMING) {
+            let mut id = ot.source;
+            let mut fu = None;
+            for _ in 0..8 {
+                if id == terminal {
+                    if fu.is_some() {
+                        return fu;
+                    }
+                    break;
+                }
+                let Some(e) = self.entity(id) else { break };
+                if e.subtype == AC_FEATURE_UNIT && e.vol_bits != 0 && fu.is_none() {
+                    fu = Some((e.id, e.vol_bits));
+                }
+                id = e.source;
+            }
+        }
+        None
+    }
+
+    /// 재생 대체 설정 (`iface`, `alt`) 의 스트리밍 단자 — 블록 계획으로 켠 장치도 전체 서술자에서 기능 단위를 찾을 수 있게
+    pub fn terminal_of(&self, iface: u8, alt: u8) -> Option<u8> {
+        self.alts[..usize::from(self.n_alts)].iter().find(|a| a.iface == iface && a.alt == alt).map(|a| a.terminal)
+    }
 }
 
 fn le16(b: &[u8], i: usize) -> u16 {
@@ -393,6 +429,10 @@ pub fn parse(cfg: &[u8]) -> Option<AudioFn> {
                                 if o < len - 1 && d[o] & 1 != 0 {
                                     e.bits |= 1 << ch;
                                 }
+                                // D1 = 소리 크기
+                                if o < len - 1 && d[o] & 2 != 0 {
+                                    e.vol_bits |= 1 << ch;
+                                }
                             }
                         }
                     }
@@ -403,6 +443,10 @@ pub fn parse(cfg: &[u8]) -> Option<AudioFn> {
                             let o = 5 + ch * 4;
                             if o + 4 < len && le32(d, o) & 3 == 3 {
                                 e.bits |= 1 << ch;
+                            }
+                            // D3..2 = 소리 크기(0b11 = 호스트가 바꿈)
+                            if o + 4 < len && (le32(d, o) >> 2) & 3 == 3 {
+                                e.vol_bits |= 1 << ch;
                             }
                         }
                     }
@@ -566,6 +610,121 @@ pub fn uac2_set_selector(id: u8, ac_iface: u8) -> Setup {
 /// 둘 다 bmRequestType 0x21, bRequest 0x01, 1바이트(1 = 끔).
 pub fn set_mute(unit: u8, ch: u8, ac_iface: u8) -> Setup {
     req2(false, REQ_SET_CUR, MUTE_CONTROL, ch, unit, ac_iface, 1)
+}
+
+/// 기능 단위 소리 크기 요청(채널 `ch`, 0 = 마스터, 2바이트 i16 1/256 dB): UAC1 SET_CUR·GET_MIN·GET_MAX·GET_RES 는 `req` 그대로
+/// (bmRequestType 0x21 쓰기·0xA1 읽기 — UAC1 §5.2.2.4.1 p.75), UAC2 CUR 쓰기는 `REQ2_CUR`.
+pub fn volume(req: u8, unit: u8, ch: u8, ac_iface: u8) -> Setup {
+    req2(req & 0x80 != 0, req, VOLUME_CONTROL, ch, unit, ac_iface, 2)
+}
+
+/// UAC2 소리 크기 범위 읽기(RANGE: wNumSubRanges(2) + (wMIN, wMAX, wRES) 2바이트씩 — UAC2 §5.2.5.7.2 p.105, 표 5-9 p.94의 2바이트 판).
+/// 첫 범위만 쓰므로 8바이트.
+pub fn uac2_volume_range(unit: u8, ch: u8, ac_iface: u8) -> Setup {
+    req2(true, REQ2_RANGE, VOLUME_CONTROL, ch, unit, ac_iface, 8)
+}
+
+/// 시작할 때 소리 크기·음 끄기를 장치에 넣을 자리 (전체 서술자에서 — 블록 계획으로 켠 장치도 같이 씀)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Level {
+    pub v2: bool,
+    pub ac_iface: u8,
+    /// 음 끄기 기능 단위 (번호, 채널 비트)
+    pub mute: Option<(u8, u16)>,
+    /// 소리 크기 기능 단위 (번호, 채널 비트)
+    pub vol: Option<(u8, u16)>,
+}
+
+impl Level {
+    /// 스트리밍 단자 `terminal` 의 재생 경로에서 찾는다
+    pub fn find(f: &AudioFn, terminal: u8) -> Self {
+        Self { v2: f.version == Version::V2, ac_iface: f.ac_iface, mute: f.mute_unit(terminal), vol: f.volume_unit(terminal) }
+    }
+}
+
+/// 채널 하나의 소리 크기 결과 (시험판 로그 한 줄)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VolCh {
+    pub unit: u8,
+    pub ch: u8,
+    pub min: i16,
+    pub max: i16,
+    pub res: i16,
+    /// 넣은 값 (1/256 dB)
+    pub set: i16,
+    /// 범위를 읽었나 · 넣기가 받아들여졌나
+    pub range_ok: bool,
+    pub ok: bool,
+}
+
+/// [`apply_level`] 결과
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LevelReport {
+    /// 음 끄기 단위가 있었나 · 풀기가 하나라도 받아들여졌나
+    pub mute_unit: Option<u8>,
+    pub unmute_ok: bool,
+    /// 채널마다 (0 = 마스터, 1·2 = 왼쪽·오른쪽)
+    pub vol: [Option<VolCh>; 3],
+}
+
+/// 넣을 소리 크기: 0 dB 를 `[min, max]` 로 자르고, 걸음(`res`)이 있으면 `min` 에서 걸음 위의 값으로 (0 dB 아래로 내림 — 갑자기 커지지 않게).
+/// UAC1 0x8000 은 "−∞ dB"(CUR 전용)라 범위 끝으로 오면 하나 위로 본다.
+pub fn volume_target(min: i16, max: i16, res: i16) -> i16 {
+    let lo = i32::from(min.max(i16::MIN + 1));
+    let hi = i32::from(max).max(lo);
+    let mut v = 0i32.clamp(lo, hi);
+    let r = i32::from(res);
+    if r > 0 && v > lo {
+        v = lo + (v - lo) / r * r;
+    }
+    v as i16
+}
+
+fn i16_at(b: &[u8], i: usize) -> i16 {
+    i16::from_le_bytes([b[i], b[i + 1]])
+}
+
+/// 시작할 때(대체 설정을 고른 뒤): 기능 단위의 음 끄기를 풀고(SET_CUR 0) 소리 크기를 0 dB 로(범위 안으로 자름). 값싼 UAC1 장치는
+/// 켜질 때 가장 작은 소리이거나 음이 꺼진 채라 이것 없이는 소리가 안 난다(2026-12-19 AB13X 0020:0B21). 범위를 못 읽는 채널은 건너뛴다.
+/// 실패해도 재생은 계속(돌려주는 값은 시험판 로그용).
+pub fn apply_level<C: Control>(l: &Level, c: &mut C) -> LevelReport {
+    let mut r = LevelReport::default();
+    if let Some((unit, bits)) = l.mute {
+        r.mute_unit = Some(unit);
+        for ch in 0..3u8 {
+            if bits & (1 << ch) != 0 {
+                r.unmute_ok |= c.out(set_mute(unit, ch, l.ac_iface), &[0]).is_ok();
+            }
+        }
+    }
+    let Some((unit, bits)) = l.vol else { return r };
+    for ch in 0..3u8 {
+        if bits & (1 << ch) == 0 {
+            continue;
+        }
+        let mut v = VolCh { unit, ch, ..VolCh::default() };
+        let range = if l.v2 {
+            let mut b = [0u8; 8];
+            c.inp(uac2_volume_range(unit, ch, l.ac_iface), &mut b).ok().filter(|_| u16::from_le_bytes([b[0], b[1]]) >= 1).map(|_| (i16_at(&b, 2), i16_at(&b, 4), i16_at(&b, 6)))
+        } else {
+            let mut get = |req: u8| {
+                let mut b = [0u8; 2];
+                c.inp(volume(req, unit, ch, l.ac_iface), &mut b).ok().map(|_| i16_at(&b, 0))
+            };
+            match (get(REQ_GET_MIN), get(REQ_GET_MAX)) {
+                (Some(mn), Some(mx)) => Some((mn, mx, get(REQ_GET_RES).unwrap_or(1))),
+                _ => None,
+            }
+        };
+        if let Some((mn, mx, rs)) = range {
+            (v.min, v.max, v.res, v.range_ok) = (mn, mx, rs, true);
+            v.set = volume_target(mn, mx, rs);
+            let set_req = if l.v2 { REQ2_CUR } else { REQ_SET_CUR };
+            v.ok = c.out(volume(set_req, unit, ch, l.ac_iface), &v.set.to_le_bytes()).is_ok();
+        }
+        r.vol[usize::from(ch)] = Some(v);
+    }
+    r
 }
 
 /// UAC2 RANGE 응답 → 표본율. dMIN == dMAX 인 것은 낱값, 아니면 연속(가장 넓은 범위 하나).

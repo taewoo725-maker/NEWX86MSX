@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-02
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! USB 표준 요청(제어 전송 준비 8바이트)과 서술자 해석 — 대용량 저장 장치를 찾는 데 필요한 범위.
 
 /// 제어 요청 8바이트.
@@ -46,6 +46,8 @@ pub struct DeviceDesc {
     pub max_packet0: u8,
     pub vendor: u16,
     pub product: u16,
+    /// 제품 이름 문자열 번호 (iProduct, 0 = 없음)
+    pub i_product: u8,
     pub configs: u8,
 }
 
@@ -58,8 +60,34 @@ pub fn parse_device(b: &[u8]) -> Option<DeviceDesc> {
         max_packet0: b[7],
         vendor: u16::from_le_bytes([b[8], b[9]]),
         product: u16::from_le_bytes([b[10], b[11]]),
+        i_product: b[15],
         configs: b[17],
     })
+}
+
+/// 문자열 서술자(길이·종류 3 + UTF-16LE)를 화면에 쓸 글자(ASCII)로: 보이지 않는 글자·ASCII 밖은 `?`, 앞뒤 빈칸은 뺀다. 쓴 바이트 수(0 = 못 읽음·빈 이름).
+pub fn string_ascii(b: &[u8], out: &mut [u8]) -> usize {
+    if b.len() < 4 || b[1] != 3 {
+        return 0;
+    }
+    let n = usize::from(b[0]).min(b.len());
+    let mut k = 0;
+    let (pairs, _) = b[2..n.max(2)].as_chunks::<2>();
+    for c in pairs {
+        if k >= out.len() {
+            break;
+        }
+        let u = u16::from_le_bytes(*c);
+        if u == 0 {
+            break;
+        }
+        out[k] = if (0x20..0x7F).contains(&u) { u as u8 } else { b'?' };
+        k += 1;
+    }
+    let s = out[..k].iter().position(|&c| c != b' ').unwrap_or(k);
+    let e = out[..k].iter().rposition(|&c| c != b' ').map_or(s, |e| e + 1);
+    out.copy_within(s..e, 0);
+    e - s
 }
 
 /// bulk 끝점 하나.

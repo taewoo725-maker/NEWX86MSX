@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-08
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! 마우스 입력 — 9.0.23 `kernel/fe.c` 의 `mouse_frame`(MSX 마우스 쪽)·`mouse_wanted_off`·`mouse_is_ps2` 와 `uefi/main.c` 의 마우스 합치기
 //! (`plat_mouse_read`·`plat_mouse_dev`·`plat_mouse_set`)에 해당하는 순수한 계산.
 //!

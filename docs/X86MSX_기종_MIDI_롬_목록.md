@@ -1,4 +1,4 @@
-# MSX 기종과 MIDI 음원의 롬 이름 목록 (X86MSX 0.5.7)
+# MSX 기종과 MIDI 음원의 롬 이름 목록 (X86MSX 0.5.5)
 
 롬 파일은 들어 있지 않고 **이름만** 적은 목록입니다. 2026-12-17.
 
@@ -29,13 +29,15 @@
 | XV-3080 | `XV3080` | `xv3080_internal.bin` / `xv3080_cpu.bin`, `xv3080_program_1.11.bin` / `xv3080_program.bin`, `xv3080_wave.bin` |  |
 | MV-30 | `MV30` | `mv30_boot_1.03.bin` / `mv30_boot.bin`, `mv30_system_1.091.img` / `mv30_system_1.08.img` / `mv30_system.img`, `mv30_wave_d.bin`, `mv30_wave_e.bin`, `mv30_wave_f.bin` | `mv30_lcd_font.bin`(없어도 됨), 웨이브 A~C 는 `cm32p_wave0~2.bin` (`MV30\` 또는 `MT32\`) |
 
-**GM 음원(SoundFont):** `MidiSound\SoundFont\` 의 `.sf2` 파일. 꾸러미에 함께 드리는 것은 `TimGM6mb.sf2` 입니다.
+**GM 음원(SoundFont):** `MidiSound\SoundFont\` 의 `.sf2` 파일. 꾸러미에 함께 드리는 것은 `TimGM6mb.sf2` 입니다. 개인판에 있는 것: `ColomboMT32.sf2`, `DSoundFontV4.sf2`, `MT-32-32K-v1-r65-Full-Hedsound.sf2`, `MT32.sf2`, `Phoenix_MT-32.sf2`, `SGM-v2.01-NicePianosGuitarsBass-V1.2.sf2`, `TimGM6mb.sf2`, `Timbres Of Heaven GM_GS_XG_SFX V 3.4 Final.sf2`
 
 ## 2. MSX 기종
 
 모두 439 기종입니다. 폴더는 `Machines\<기종 이름>\` 이고, `Shared Roms/…` 로 적은 것은 `Machines\Shared Roms\` 에 둡니다.
 
-**기종 롬은 blueMSX 의 롬을 쓰면 됩니다.** blueMSX 를 설치하면 나오는 `Machines\` 폴더의 기종 폴더와 `Shared Roms` 를 `Machines\` 에 복사하세요 (이미 있는 파일은 덮지 않기).
+**기종 롬은 blueMSX 의 롬을 쓰면 됩니다.** blueMSX 를 설치하면 나오는 `Machines\` 폴더의 기종 폴더와 `Shared Roms` 를 `Machines\` 에 복사하세요 (이미 있는 파일은 덮지 않기). `※` 가 붙은 빠진 롬도 여기서 찾으면 됩니다.
+
+**개인판(0.5.5)에 없는 롬:** 기종 13개가 적어 둔 롬 파일 34곳이 개인판의 그 자리에 없습니다. 아래 표에서 `※` 를 붙인 것입니다.
 
 | 종류 | 기종 수 |
 |---|---|
@@ -181,7 +183,7 @@
 | MSX - Sony HB-20P | `20pbios.rom` |
 | MSX - Sony HB-501P | `501pbios.rom` |
 | MSX - Sony HB-55 Version 1 | `55-1bios.rom`, `55-1note.rom` |
-| MSX - Sony HB-55D | `55dbios.rom`, `55dnote.rom` |
+| MSX - Sony HB-55D | `55dbios.rom`※, `55dnote.rom`※ |
 | MSX - Sony HB-55P | `55pbios.rom`, `55pnote.rom` |
 | MSX - Sony HB-701 | `701bios.rom` |
 | MSX - Sony HB-701FD | `701fdbios.rom`, `701fddisk.rom` |
@@ -228,7 +230,7 @@
 | MSX - Yamaha CX5F-1 | `cx5fbios.rom`, `SFG01.ROM` |
 | MSX - Yamaha CX5F-2 | `cx5fbios.rom`, `SFG05.rom` |
 | MSX - Yamaha CX5M-1 | `cx5mbios.rom`, `SFG01.ROM` |
-| MSX - Yamaha CX5M-128 | `CX5M128BIOS.rom`, `CX5M128EXT.rom`, `YRM502.ROM`, `SFG05.rom` |
+| MSX - Yamaha CX5M-128 | `CX5M128BIOS.rom`※, `CX5M128EXT.rom`※, `YRM502.ROM`※, `SFG05.rom`※ |
 | MSX - Yamaha CX5M-2 | `cx5mbios.rom`, `SFG05.rom` |
 | MSX - Yamaha CX5MII | `CX5MIIBIOS.ROM`, `CX5MIIEXT.ROM`, `YRM502.ROM`, `SFG05.rom` |
 | MSX - Yamaha CX5MII-128 | `CX5MII128BIOS.ROM`, `CX5MII128EXT.ROM`, `YRM502.ROM`, `SFG05.rom` |
@@ -255,7 +257,7 @@
 | 기종 폴더 | 롬 파일 |
 |---|---|
 | MSX2 | `Shared Roms/MOONSOUND.rom`, `Shared Roms/MSX2.rom`, `Shared Roms/MSX2PMUS.rom`, `Shared Roms/MSX2EXT.rom`, `Shared Roms/PHILIPSDISK.rom`, `Shared Roms/XBASIC2.rom` |
-| MSX2 - Al Alamiah AX-350 | `AX350BIOS.rom`, `AX350EXT.rom`, `AX350ARAB.rom`, `AX350SWP.rom`, `AX350PAINT.rom`, `AX350DISK.rom` |
+| MSX2 - Al Alamiah AX-350 | `AX350BIOS.rom`※, `AX350EXT.rom`※, `AX350ARAB.rom`※, `AX350SWP.rom`※, `AX350PAINT.rom`※, `AX350DISK.rom`※ |
 | MSX2 - Al Alamiah AX-350II | `AX350IIBIOS.rom`, `AX350IIARAB.rom`, `AX350IISWP.rom`, `AX350IIPAINT.rom`, `AX350IIEXT.rom`, `AX350IIDISK.rom` |
 | MSX2 - Al Alamiah AX-350IIF | `AX350IIFBIOS.rom`, `AX350IIFARAB.rom`, `AX350IIFSWP.rom`, `AX350IIFPAINT.rom`, `AX350IIFEXT.rom`, `AX350IIFDISK.ROM` |
 | MSX2 - Al Alamiah AX-370 | `AX370BIOS.rom`, `AX370SWP.rom`, `AX370EXT.rom`, `AX370ARAB.rom`, `AX370DISK.ROM`, `AX370PAINT.rom` |
@@ -284,7 +286,7 @@
 | MSX2 - Fenner FPC-900 | `fpc900bios.rom`, `fpc900ext.rom`, `fpc900disk.rom` |
 | MSX2 - French | `Shared Roms/MOONSOUND.rom`, `Shared Roms/MSX2FR.rom`, `Shared Roms/MSX2PMUS.rom`, `Shared Roms/MSX2FREXT.rom`, `Shared Roms/PHILIPSDISK.rom`, `Shared Roms/XBASIC2.rom` |
 | MSX2 - German | `Shared Roms/MOONSOUND.rom`, `Shared Roms/MSX2G.rom`, `Shared Roms/MSX2PMUS.rom`, `Shared Roms/MSX2GEXT.rom`, `Shared Roms/PHILIPSDISK.rom`, `Shared Roms/XBASIC2.rom` |
-| MSX2 - Gradiente Expert 2.0 | `exp20bios.rom`, `exp20ext.rom`, `XBASIC2.rom`, `MICROSOLDISK.ROM` |
+| MSX2 - Gradiente Expert 2.0 | `exp20bios.rom`, `exp20ext.rom`, `XBASIC2.rom`, `MICROSOLDISK.ROM`※ |
 | MSX2 - Gradiente Expert GPC-20 | `exp20bios.rom`, `exp20ext.rom`, `XBASIC2.rom`, `ddx30e.rom` |
 | MSX2 - Haesung Virtual Console | `spinkick7.rom`, `spinkick5.rom` |
 | MSX2 - Hitachi MB-H3 | `mbh3bios.rom`, `mbh3ext.rom`, `mbh3firm.rom` |
@@ -330,7 +332,7 @@
 | MSX2 - Philips PTC MSX PC | `MSXPCBIOS.ROM`, `MSXPCEXT.ROM`, `MSXPCDISK.ROM` |
 | MSX2 - Philips VG-8230 | `8230bios.rom`, `8230ext.rom`, `8230disk.rom` |
 | MSX2 - Philips VG-8230J | `8230jkfn.rom`, `8230jbios.rom`, `8230jext.rom`, `8230jdisk.rom` |
-| MSX2 - Philips VG-8235 | `8235bios.rom`, `8235ext.rom`, `8235disk.rom` |
+| MSX2 - Philips VG-8235 | `8235bios.rom`※, `8235ext.rom`※, `8235disk.rom`※ |
 | MSX2 - Philips VG-8235-00 | `8235-00bios.rom`, `8235-00ext.rom`, `8235-00disk.rom` |
 | MSX2 - Philips VG-8235-20 | `8235-20bios.rom`, `8235-20ext.rom`, `8235-20disk.rom` |
 | MSX2 - Philips VG-8235F | `8235fbios.rom`, `8235fext.rom`, `8235fdisk.rom` |
@@ -345,8 +347,8 @@
 | MSX2 - Sanyo Wavy PHC-23 | `23bios.rom`, `23ext.rom` |
 | MSX2 - Sanyo Wavy PHC-55FD2 | `55fd2bios.rom`, `55fd2ext.rom`, `55fd2disk.rom` |
 | MSX2 - Sanyo Wavy PHC-77 | `77kfn.rom`, `77bios.rom`, `77ext.rom`, `77disk.rom`, `77msxwrite.rom` |
-| MSX2 - Sharp Epcom HotBit 2.0 | `HB2BIOS.rom`, `HB2EXT.rom`, `XBASIC2.rom`, `MICROSOLDISK.ROM` |
-| MSX2 - Sharp HB-8000-2 | `HB2BIOS.rom`, `HB2EXT.rom`, `XBASIC2.rom`, `HB3600.rom` |
+| MSX2 - Sharp Epcom HotBit 2.0 | `HB2BIOS.rom`, `HB2EXT.rom`, `XBASIC2.rom`, `MICROSOLDISK.ROM`※ |
+| MSX2 - Sharp HB-8000-2 | `HB2BIOS.rom`※, `HB2EXT.rom`※, `XBASIC2.rom`※, `HB3600.rom`※ |
 | MSX2 - Sony HB-F1 | `f1bios.rom`, `f1ext.rom`, `f1note1.rom`, `f1note2.rom`, `f1note3.rom` |
 | MSX2 - Sony HB-F1II | `f12bios.rom`, `f12ext.rom`, `f12note1.rom`, `f12note2.rom`, `f12note3.rom` |
 | MSX2 - Sony HB-F1XD | `f1xdbios.rom`, `f1xdext.rom`, `f1xddisk.rom` |
@@ -378,7 +380,7 @@
 | MSX2 - Spectravideo SVI-738-2 LC Grosso | `738-2lcbios.rom`, `738-2lc232c.rom`, `738-2lcext.rom`, `738-2lcturbo.rom`, `738-2lcdisk.rom` |
 | MSX2 - Spectravideo SVI-838-2 | `838-2bios.rom`, `838-2ext.rom`, `838-2disk.rom` |
 | MSX2 - Swedish | `Shared Roms/MOONSOUND.rom`, `Shared Roms/MSX2SE.rom`, `Shared Roms/MSX2PMUS.rom`, `Shared Roms/MSX2EXT.rom`, `Shared Roms/PHILIPSDISK.rom`, `Shared Roms/XBASIC2.rom` |
-| MSX2 - Talent TPC-310 | `TPC310BIOS.rom`, `TPC310EXT.rom`, `TPC310TURBO.rom`, `TPC310ACC.rom`, `DPF550DISK.rom` |
+| MSX2 - Talent TPC-310 | `TPC310BIOS.rom`, `TPC310EXT.rom`, `TPC310TURBO.rom`, `TPC310ACC.rom`, `DPF550DISK.rom`※ |
 | MSX2 - Talent TPP-311 | `TPP311BIOS.ROM`, `TPP311LOGO.ROM`, `TPP311EXT.ROM` |
 | MSX2 - Talent TPS-312 | `TPS312BIOS.ROM`, `TPS312EXT.ROM`, `TPS312WRITE.ROM`, `TPS312PLAN.ROM` |
 | MSX2 - Toshiba FS-TM1 | `tm1bios.rom`, `tm1ext.rom`, `tm1desk1.rom`, `tm1desk2.rom` |
@@ -392,8 +394,8 @@
 | MSX2 - Virtual Haesung Console | `spinkick7.rom`, `spinkick5.rom` |
 | MSX2 - Yamaha CX5MII-2 Uwe Neisius | `CX5MII2BIOS.ROM`, `CX5MII2EXT.ROM`, `YRM502.ROM`, `SFG05.rom` |
 | MSX2 - Yamaha CX7-128 | `cx7-128bios.rom`, `cx7-128ext.rom`, `YRM502.ROM`, `SFG05.rom` |
-| MSX2 - Yamaha CX7M | `cx7mbios.rom`, `cx7mext.rom`, `SFG05.rom` |
-| MSX2 - Yamaha CX7M-128 | `cx7mbios.rom`, `cx7mext.rom`, `YRM502.ROM`, `SFG05.rom` |
+| MSX2 - Yamaha CX7M | `cx7mbios.rom`※, `cx7mext.rom`※, `SFG05.rom`※ |
+| MSX2 - Yamaha CX7M-128 | `cx7mbios.rom`※, `cx7mext.rom`※, `YRM502.ROM`, `SFG05.rom` |
 | MSX2 - Yamaha YIS503IIIR | `YIS503IIIRBIOS.rom`, `YIS503IIIREXT.rom`, `YIS503IIIRCPM.rom`, `YIS503IIIRNET.rom` |
 | MSX2 - Yamaha YIS503IIIR Estonian | `YIS503IIIR2BIOS.rom`, `YIS503IIIREXT.rom`, `YIS503IIIRCPM.rom`, `YIS503IIIRNET.rom` |
 | MSX2 - Yamaha YIS604 | `yis604kfn.rom`, `yis604bios.rom`, `yis604ext.rom`, `YRM502.ROM`, `SFG05.rom` |
@@ -418,11 +420,11 @@
 | MSX2+ - C-BIOS - BR | `cbios_main_msx2+_br.rom`, `cbios_logo_msx2+.rom`, `cbios_sub.rom`, `cbios_music.rom` |
 | MSX2+ - C-BIOS - EU | `cbios_main_msx2+_eu.rom`, `cbios_logo_msx2+.rom`, `cbios_sub.rom`, `cbios_music.rom` |
 | MSX2+ - C-BIOS - JP | `cbios_main_msx2+_jp.rom`, `cbios_logo_msx2+.rom`, `cbios_sub.rom`, `cbios_music.rom` |
-| MSX2+ - Ciel Expert 3 IDE | `Exp30bios.rom`, `Exp30ext.rom`, `Exp30mus.rom`, `CIELDISK.rom`, `IDE240a.rom` |
+| MSX2+ - Ciel Expert 3 IDE | `Exp30bios.rom`, `Exp30ext.rom`, `Exp30mus.rom`, `CIELDISK.rom`, `IDE240a.rom`※ |
 | MSX2+ - Ciel Expert 3 IDE Normal | `Exp30bios.rom`, `Exp30ext.rom`, `Exp30mus.rom`, `CIELDISK.rom`, `IDE250a.rom` |
 | MSX2+ - Ciel Expert 3 IDE Turbo | `Exp30bios.rom`, `Exp30ext.rom`, `Exp30mus.rom`, `CIELDISK.rom`, `IDE250a.rom` |
 | MSX2+ - Ciel Expert 3 Normal | `Exp30bios.rom`, `Exp30ext.rom`, `Exp30mus.rom`, `CIELDISK.rom` |
-| MSX2+ - Ciel Expert 3 Turbo | `Exp30bios.rom`, `Exp30ext.rom`, `Exp30mus.rom`, `Turbo.rom`, `CIELDISK.rom` |
+| MSX2+ - Ciel Expert 3 Turbo | `Exp30bios.rom`, `Exp30ext.rom`, `Exp30mus.rom`, `Turbo.rom`※, `CIELDISK.rom` |
 | MSX2+ - Ciel Expert AC88+ | `expertAC88+bios.rom`, `expertAC88+ext.rom`, `expertAC88+asm.rom`, `ddx30e.rom`, `XBASIC2.rom` |
 | MSX2+ - Daewoo Zemmix Neo | `ocm2pkfn.rom`, `ocm2pbios.rom`, `zemmixneokdr.rom`, `ocm2pmus.rom`, `ocm2pbas.rom`, `zemmixneoext.rom`, `ocm2pdos2.rom` |
 | MSX2+ - Estonian | `KANJI.rom`, `MOONSOUND.rom`, `msx2pr2.rom`, `MSX2PMUS.rom`, `MSX2PEXT.rom`, `MSXKANJI.rom`, `PANASONICDISK.rom`, `XBASIC2.rom` |
@@ -460,7 +462,7 @@
 | MSX2+ - Sony HB-F9S+ | `f9s+bios.rom`, `f9s+ext.rom`, `f9s+firm1.rom`, `f9s+firm2.rom` |
 | MSX2+ - Spectravideo SVI-738-2+ | `738-2pbios.rom`, `738-2p232c.rom`, `738-2pdisk.rom`, `738-2pfm.rom`, `738-2pext.rom`, `738-2pkdr.rom` |
 | MSX2+ - Talent TPC-310+ | `TPC310PBIOS.ROM`, `TPC310PEXT.ROM`, `TPC310PKDR.ROM`, `TPC310PACC.ROM`, `TPC310PTURBO.ROM` |
-| MSX2+ - Toshiba FS-TM1+ | `tm1pbios.rom`, `tm1pext.rom`, `tm1pkdr.rom`, `tm1pdesk1.rom`, `tm1pdesk2.rom` |
+| MSX2+ - Toshiba FS-TM1+ | `tm1pbios.rom`※, `tm1pext.rom`※, `tm1pkdr.rom`※, `tm1pdesk1.rom`※, `tm1pdesk2.rom`※ |
 | MSX2+ - Yamaha YIS805-256-2+ | `yis805256-2pkfn.rom`, `yis805256-2pbios.rom`, `yis805256-2pext.rom`, `yis805256-2pkdr.rom`, `yis805256-2pmus.rom`, `yis805256-2pdiskp.rom`, `YRM502.ROM`, `SFG05.rom` |
 
 ### MSX turbo R (17)

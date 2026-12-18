@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-17
+// made in Kim.T.W. 수정일 : 2026-12-19
 // 만든 파일 — rust/tools/lang/mklang.py 가 tools/lang/strings.txt 와 9.0.23 kernel/lang.h·lang2.h 로 만든다. 고치지 말 것.
 // 칸 차례 = 9.0.23 언어 번호 (0 한국어 · 1 영어 · 2 일본어 · 3 독 · 4 프 · 5 스페인 · 6 스웨덴 · 7 러 · 8 포르투갈(브) · 9 에스토니아), 빈 칸 = 영어로.
 
@@ -591,6 +591,7 @@ pub enum S {
     PrAudioAuto,  // 9.0.23 S_AUDIO_AUTO
     PrSndSpk,  // 9.0.23 S_SND_SPK
     PrSndHdmi,  // 9.0.23 S_SND_HDMI
+    PrSndUsb,
     PrVolume,  // 9.0.23 S_VOLUME
     PrStereoOn,  // 9.0.23 S_STEREO_ON
     PrMono,  // 9.0.23 S_MONO
@@ -999,7 +1000,7 @@ pub enum S {
     HtTrouble,  // 9.0.23 S_HT_TROUBLE
 }
 
-pub const N: usize = 986;
+pub const N: usize = 987;
 
 pub static TAB: [[&str; LANGS]; N] = [
     ["계속", "Resume", "続ける", "", "", "", "", "", "", ""],
@@ -1582,6 +1583,7 @@ pub static TAB: [[&str; LANGS]; N] = [
     ["자동", "Automatic", "自動", "", "", "", "", "", "", ""],
     ["스피커(이어폰)", "Speaker (earphone)", "スピーカー(イヤホン)", "", "", "", "", "", "", ""],
     ["HDMI 출력", "HDMI output", "HDMI出力", "", "", "", "", "", "", ""],
+    ["USB 소리 장치", "USB audio device", "USBオーディオ", "", "", "", "", "", "", ""],
     ["음량", "Volume", "音量", "Lautstärke", "Volume", "Volumen", "Volym", "Громкость", "Volume", "Helitugevus"],
     ["스테레오", "Stereo", "ステレオ", "", "", "", "", "", "", ""],
     ["모노", "Mono", "モノラル", "", "", "", "", "", "", ""],

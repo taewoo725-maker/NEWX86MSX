@@ -1,4 +1,4 @@
-# made in Kim.T.W. 수정일 : 2026-12-11
+# made in Kim.T.W. 수정일 : 2026-12-19
 [package]
 name = "io-boot"
 description = "UEFI bring-up for the reserved-core file service: pick an xHCI that has only a USB disk, take it over, mount fs::Volume, run io-svc on a reserved core, and give everything back on stop. Used by the shell (S1) and probes."
@@ -16,4 +16,6 @@ usb-host = { path = "../usb-host" }
 net = { path = "../net" }
 nic-pci = { path = "../nic-pci" }
 wifi = { path = "../wifi" }
+drvabi = { path = "../drvabi" }
+drvmgr = { path = "../drvmgr" }
 msx-core = { path = "../msx-core", default-features = false }

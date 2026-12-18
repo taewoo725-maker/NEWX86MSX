@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-18
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! UEFI 경계 — 펌웨어 표·콘솔·대기·MP Services. 모든 공개 함수는 [`BspToken`]을 요구한다(메인 코어 전용).
 //!
 //! 구조체는 필요한 칸까지만 UEFI 규격 순서대로 정의한다.
@@ -604,6 +604,16 @@ pub fn watchdog_off(t: &BspToken) {
     f(0, 0, 0, core::ptr::null());
 }
 
+/// 펌웨어 감시 타이머 걸기: `secs` 초 안에 [`watchdog_off`] 로 풀지 않으면 펌웨어가 PC 를 다시 시작한다.
+/// 드라이버 블록을 켜는 동안만 쓴다 (켜다 멈춘 블록 → 저절로 다시 시작 → 다음 부팅은 그 블록을 건너뜀, 마스터님 2026-12-18).
+/// 감시 코드는 펌웨어 몫(0~0xFFFF) 밖의 값.
+pub fn watchdog_arm(t: &BspToken, secs: usize) {
+    // SAFETY: SetWatchdogTimer 함수 모양은 규격대로.
+    let f: extern "efiapi" fn(usize, u64, usize, *const u16) -> Status =
+        unsafe { core::mem::transmute(bs_fn(t, BS_SET_WATCHDOG_TIMER)) };
+    f(secs, 0x1_0000, 0, core::ptr::null());
+}
+
 /// 콘솔 화면 지우기 (ConOut ClearScreen).
 pub fn clear_screen(t: &BspToken) {
     let co = st(t).con_out;
@@ -660,6 +670,123 @@ pub fn alloc_pages(t: &BspToken, bytes: usize, below_4g: bool) -> Option<&'stati
     let s = unsafe { core::slice::from_raw_parts_mut(addr as usize as *mut u8, pages * 4096) };
     s.fill(0);
     Some(&mut s[..bytes])
+}
+
+/// 드라이버 블록(.DRV)을 올릴 메모리 (`AllocatePages`, **EfiLoaderCode** — 펌웨어의 실행 금지(NX) 정책은 보통 Data 에만 건다).
+/// 그래도 페이지 표에 실행 금지 비트가 있으면 [`allow_exec`] 로 지운다. 0 으로 채움, 돌려주지 않음.
+pub fn alloc_code_pages(t: &BspToken, bytes: usize) -> Option<&'static mut [u8]> {
+    let pages = bytes.div_ceil(4096);
+    // SAFETY: AllocatePages 함수 모양은 규격대로. 종류 0 = AnyPages, 메모리 종류 1 = LoaderCode.
+    let f: extern "efiapi" fn(u32, u32, usize, *mut u64) -> Status = unsafe { core::mem::transmute(bs_fn(t, BS_ALLOCATE_PAGES)) };
+    let mut addr: u64 = 0;
+    if f(0, 1, pages, &mut addr) != SUCCESS || addr == 0 {
+        return None;
+    }
+    // SAFETY: 펌웨어가 방금 준 pages×4 KiB 영역, 이 프로그램만 쓴다(돌려주지 않음).
+    let s = unsafe { core::slice::from_raw_parts_mut(addr as usize as *mut u8, pages * 4096) };
+    s.fill(0);
+    allow_exec(base_of(s), (pages * 4096) as u64);
+    Some(&mut s[..bytes])
+}
+
+fn base_of(s: &[u8]) -> u64 {
+    s.as_ptr() as u64
+}
+
+/// 지금 페이지 표에서 이 범위를 가리키는 모든 단계 항목의 실행 금지 비트(63)를 지운다. 지운 항목 수.
+/// (다른 코어도 같은 페이지 표를 쓴다 — 실행 허용만 넓히는 일이라 그쪽 TLB 가 낡아도 해가 없다)
+pub fn allow_exec(base: u64, size: u64) -> u32 {
+    const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
+    const XD: u64 = 1 << 63;
+    let tbl = |e: u64| (e & ADDR) as usize as *mut u64;
+    let (cr0, cr3, cr4): (u64, u64, u64);
+    // SAFETY: ring 0 제어 레지스터 읽기.
+    unsafe {
+        core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+    }
+    let la57 = (cr4 >> 12) & 1 != 0;
+    let mut n = 0u32;
+    let mut clr = |e: *mut u64| {
+        // SAFETY: 아래에서 확인한 현재 페이지 표 항목
+        unsafe {
+            if *e & XD != 0 {
+                *e &= !XD;
+                n += 1;
+            }
+        }
+    };
+    // SAFETY: WP 끄기 (펌웨어 페이지 표가 읽기 전용일 수 있음) — 끝에서 되돌림. 표는 같은 주소 매핑.
+    unsafe {
+        core::arch::asm!("mov cr0, {}", in(reg) cr0 & !(1 << 16), options(nostack, preserves_flags));
+        let mut a = base & !0xFFF;
+        while a < base + size {
+            let mut pml4 = tbl(cr3);
+            if la57 {
+                let e5 = pml4.add(((a >> 48) & 511) as usize);
+                if *e5 & 1 == 0 {
+                    break;
+                }
+                clr(e5);
+                pml4 = tbl(*e5);
+            }
+            let e4 = pml4.add(((a >> 39) & 511) as usize);
+            if *e4 & 1 == 0 {
+                break;
+            }
+            clr(e4);
+            let e3 = tbl(*e4).add(((a >> 30) & 511) as usize);
+            if *e3 & 1 == 0 {
+                break;
+            }
+            clr(e3);
+            if *e3 & 0x80 != 0 {
+                a = (a | ((1 << 30) - 1)) + 1;
+                continue;
+            }
+            let e2 = tbl(*e3).add(((a >> 21) & 511) as usize);
+            if *e2 & 1 == 0 {
+                break;
+            }
+            clr(e2);
+            if *e2 & 0x80 != 0 {
+                a = (a | 0x1F_FFFF) + 1;
+                continue;
+            }
+            let e1 = tbl(*e2).add(((a >> 12) & 511) as usize);
+            if *e1 & 1 != 0 {
+                clr(e1);
+            }
+            a += 0x1000;
+        }
+        core::arch::asm!("mov cr0, {}", in(reg) cr0, options(nostack, preserves_flags));
+        core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags)); // TLB 비우기
+    }
+    n
+}
+
+/// SMBIOS 구조 영역 (3.0 표 먼저, 없으면 2.x). PC 지문(시스템 UUID)에 쓴다. 없으면 `None`.
+pub fn smbios_structs(t: &BspToken) -> Option<&'static [u8]> {
+    const SMBIOS3: [u8; 16] = [0x44, 0x15, 0xfd, 0xf2, 0x94, 0x97, 0x2c, 0x4a, 0x99, 0x2e, 0xe5, 0xbb, 0xcf, 0x20, 0xe3, 0x94];
+    const SMBIOS2: [u8; 16] = [0x31, 0x2d, 0x9d, 0xeb, 0x88, 0x2d, 0xd3, 0x11, 0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d];
+    let s = st(t);
+    // SAFETY: 펌웨어 설정 표와 그것이 가리키는 SMBIOS 진입점(펌웨어 메모리). 앵커 글자·길이를 확인하며 읽기만.
+    unsafe {
+        let find = |g: &[u8; 16]| (0..s.number_of_table_entries).map(|i| &*s.configuration_table.add(i)).find(|e| e.guid == *g).map(|e| e.table as *const u8);
+        let rd32 = |p: *const u8| u32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)]);
+        if let Some(e) = find(&SMBIOS3).filter(|e| !e.is_null() && core::slice::from_raw_parts(*e, 5) == b"_SM3_") {
+            let len = rd32(e.add(12)) as usize;
+            let addr = u64::from(rd32(e.add(16))) | (u64::from(rd32(e.add(20))) << 32);
+            if addr != 0 && (1..0x10_0000).contains(&len) {
+                return Some(core::slice::from_raw_parts(addr as usize as *const u8, len));
+            }
+        }
+        let e = find(&SMBIOS2).filter(|e| !e.is_null() && core::slice::from_raw_parts(*e, 4) == b"_SM_")?;
+        let len = usize::from(u16::from_le_bytes([*e.add(0x16), *e.add(0x17)]));
+        let addr = rd32(e.add(0x18)) as usize;
+        (addr != 0 && len > 0).then(|| core::slice::from_raw_parts(addr as *const u8, len))
+    }
 }
 
 /// [`alloc_pages`] 의 32비트 판 (화면 뒷버퍼 — 화소 `n` 개).
@@ -776,7 +903,7 @@ static CAP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0
 /// 그 CPU 의 가장 높은 배수
 static CAP_TOP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// 상한의 바닥: 소리(음원 합성)가 밀리지 않게 2.0 GHz 아래로는 내리지 않는다
-const CAP_FLOOR: u32 = 20;
+const CAP_FLOOR: u32 = crate::board_hook::CAP_FLOOR;
 
 /// 열 막기 (2026-12-17 LG 그램: 쉬고 있어도 4.5 GHz 로 94℃, 팬 안 돎. 터보 끄기 비트는 안 먹혔음). 메인 코어에서 1 초쯤마다 부른다.
 /// 온도에 따라 클럭 상한을 내리고 올린다: 65℃ 이상 -4, 55℃ 이상 -2, 48℃ 아래 +1. 온도를 읽을 수 있는 Intel 실기에서만.
@@ -794,16 +921,8 @@ pub fn heat_guard() -> u32 {
         CAP_TOP.store(top, Ordering::Relaxed);
     }
     let now = if cap == 0 { top } else { cap };
-    let next = if temp >= 65 {
-        now.saturating_sub(4)
-    } else if temp >= 55 {
-        now.saturating_sub(2)
-    } else if temp < 48 {
-        now + 1
-    } else {
-        now
-    }
-    .clamp(CAP_FLOOR, top);
+    // 기종 블록(BOARD)이 값을 주면 확인해서 쓰고, 아니면 내장 계산 (`board_hook::next_cap`). 1 초마다 메인 코어에서만 — `cap_apply` 는 블록을 부르지 않는다
+    let next = crate::board_hook::next_cap(temp, now, top);
     if next != now || cap != 0 {
         cap = next;
         CAP.store(cap, Ordering::Relaxed);
@@ -1071,34 +1190,75 @@ fn outb(port: u16, v: u8) {
     unsafe { core::arch::asm!("out dx, al", in("dx") port, in("al") v, options(nomem, nostack, preserves_flags)) };
 }
 
-/// 직접 끄는 PC 인가: 호스트 브리지(00:00.0) 또는 소리 장치(00:1F.3)의 하위 회사 번호가 LG 1854 또는 Lenovo 17AA.
-/// 펌웨어의 "끄기"가 다시 켜기가 되는 PC 를 가리는 데만 쓴다 (마스터님 LG 그램 16Z90S 실측 2026-12-17, 회사 Lenovo 2번 노트북 2026-12-18 — 둘 다 인텔 무선랜을 켠 PC. 다른 PC 는 펌웨어 끄기 그대로).
-fn direct_off_machine() -> bool {
-    [0x8000_002Cu32, 0x8000_FB2C].iter().any(|&a| {
+/// 호스트 브리지(00:00.0)·소리 장치(00:1F.3)의 PCI 0x2C (하위 회사 | 하위 장치 << 16). 없으면 0 이나 0xFFFFFFFF. 기종 블록(BOARD)에 줄 사실을 모을 때와 직접 끄기 판정에 쓴다.
+pub fn board_pci_subs() -> [u32; 2] {
+    [0x8000_002Cu32, 0x8000_FB2C].map(|a| {
         outl(0xCF8, a);
         let v: u32;
         // SAFETY: PCI 설정 자료 포트 0xCFC 읽기.
         unsafe { core::arch::asm!("in eax, dx", in("dx") 0xCFCu16, out("eax") v, options(nomem, nostack, preserves_flags)) };
-        matches!(v & 0xFFFF, 0x1854 | 0x17AA)
+        v
     })
 }
 
-/// 직접 끄기에 쓸 ACPI 값
-#[derive(Debug, Clone, Copy)]
-pub struct AcpiOff {
-    smi: u16,
-    enable: u8,
-    evt: [u16; 2],
-    evt_len: u8,
-    cnt: [u16; 2],
-    gpe: [u16; 2],
-    gpe_len: [u8; 2],
-    slp: (u8, u8),
+// ---------------------------------------------------------------- 기종 블록(BOARD)에 허락하는 포트 입출력
+// 블록이 부르는 포트는 여기서 걸러진다: 설정 공간 포트(0xCF8~0xCFF)·인터럽트 컨트롤러(0x20·0x21·0xA0·0xA1)·시간(0x40~0x43)·CMOS(0x70·0x71)·
+// 키보드 컨트롤러(0x60·0x64)는 막는다 (읽으면 0xFF/0, 쓰면 버림). 나머지(ACPI·SMI·EC 0x62/0x66/0x68/0x6C 등)는 블록 몫이다.
+fn board_port_ok(port: u16) -> bool {
+    !matches!(port, 0x20 | 0x21 | 0xA0 | 0xA1 | 0x40..=0x43 | 0x60 | 0x64 | 0x70 | 0x71 | 0xCF8..=0xCFF)
 }
 
-/// FADT 와 DSDT `_S5_` 에서 직접 끄기 값을 모은다. LG·Lenovo 가 아니거나 값이 없으면 `None`.
+/// 기종 블록용 포트 읽기 (막힌 포트는 모두 1)
+pub fn board_inb(port: u16) -> u8 {
+    if !board_port_ok(port) {
+        return 0xFF;
+    }
+    let v: u8;
+    // SAFETY: x86 포트 읽기 — 기종 블록이 부른 것 (위 거름을 지난 포트만)
+    unsafe { core::arch::asm!("in al, dx", in("dx") port, out("al") v, options(nomem, nostack, preserves_flags)) };
+    v
+}
+pub fn board_inw(port: u16) -> u16 {
+    if !board_port_ok(port) {
+        return 0xFFFF;
+    }
+    inw(port)
+}
+pub fn board_inl(port: u16) -> u32 {
+    if !board_port_ok(port) {
+        return 0xFFFF_FFFF;
+    }
+    inl(port)
+}
+pub fn board_outb(port: u16, v: u8) {
+    if board_port_ok(port) {
+        outb(port, v)
+    }
+}
+pub fn board_outw(port: u16, v: u16) {
+    if board_port_ok(port) {
+        outw(port, v)
+    }
+}
+pub fn board_outl(port: u16, v: u32) {
+    if board_port_ok(port) {
+        outl(port, v)
+    }
+}
+
+/// 직접 끄는 PC 인가 (내장 표): 호스트 브리지(00:00.0) 또는 소리 장치(00:1F.3)의 하위 회사 번호가 LG 1854 또는 Lenovo 17AA.
+/// 펌웨어의 "끄기"가 다시 켜기가 되는 PC 를 가리는 데만 쓴다 (마스터님 LG 그램 16Z90S 실측 2026-12-17, 회사 Lenovo 2번 노트북 2026-12-18 — 둘 다 인텔 무선랜을 켠 PC. 다른 PC 는 펌웨어 끄기 그대로).
+/// 기종 블록(BOARD)이 "직접 끄기"를 더해 줄 수 있다 (`board_hook::direct_off_wanted`) — 이 내장 표는 블록이 실기에서 증명될 때까지 같은 판의 대비책으로 남는다.
+fn direct_off_machine() -> bool {
+    board_pci_subs().iter().any(|&v| matches!(v & 0xFFFF, 0x1854 | 0x17AA))
+}
+
+/// 직접 끄기에 쓸 ACPI 값 (순수 값 — `board_hook` 에 있다)
+pub type AcpiOff = crate::board_hook::OffInfo;
+
+/// FADT 와 DSDT `_S5_` 에서 직접 끄기 값을 모은다. 직접 끄는 PC(내장 표 또는 블록 계획)가 아니거나 값이 없으면 `None`.
 pub fn acpi_off_info(t: &BspToken) -> Option<AcpiOff> {
-    if !direct_off_machine() {
+    if !crate::board_hook::direct_off_wanted(direct_off_machine()) {
         return None;
     }
     let (f, flen) = find_acpi_table(t, b"FACP", 116)?;
@@ -1131,41 +1291,37 @@ pub fn acpi_off_info(t: &BspToken) -> Option<AcpiOff> {
     }
 }
 
-/// 펌웨어에 부탁하지 않고 직접 끈다: ACPI 켜기 → 깨우기 신호(PM1·GPE) 끄고 지우기 → SLP_TYP|SLP_EN. 꺼지면 돌아오지 않는다.
+/// `board_hook::off_sequence` 가 쓰는 실제 포트·펌웨어 기다림
+struct RealPorts<'a>(&'a BspToken);
+
+impl crate::board_hook::PortIo for RealPorts<'_> {
+    fn inw(&mut self, port: u16) -> u16 {
+        inw(port)
+    }
+    fn outw(&mut self, port: u16, v: u16) {
+        outw(port, v)
+    }
+    fn outb(&mut self, port: u16, v: u8) {
+        outb(port, v)
+    }
+    fn stall_us(&mut self, us: u32) {
+        stall(self.0, us as usize)
+    }
+}
+
+/// 펌웨어에 부탁하지 않고 직접 끈다 (내장 순서 `board_hook::off_sequence`): ACPI 켜기 → 깨우기 신호(PM1·GPE) 끄고 지우기 → SLP_TYP|SLP_EN. 꺼지면 돌아오지 않는다.
 fn acpi_off(t: &BspToken, a: &AcpiOff) {
-    if inw(a.cnt[0]) & 1 == 0 && a.smi != 0 && a.enable != 0 {
-        outb(a.smi, a.enable);
-        for _ in 0..300 {
-            if inw(a.cnt[0]) & 1 != 0 {
-                break;
-            }
-            stall(t, 10_000);
-        }
-    }
-    // 켜져 있는 깨우기 신호가 있으면 꺼지자마자 다시 켜진다
-    for &e in a.evt.iter().filter(|&&p| p != 0 && a.evt_len >= 4) {
-        outw(e + u16::from(a.evt_len / 2), 0);
-        outw(e, 0xFFFF);
-    }
-    for (&g, &n) in a.gpe.iter().zip(&a.gpe_len).filter(|&(&g, &n)| g != 0 && n >= 2) {
-        for i in 0..u16::from(n / 2) {
-            outb(g + u16::from(n / 2) + i, 0);
-            outb(g + i, 0xFF);
-        }
-    }
-    for (&c, typ) in a.cnt.iter().zip([a.slp.0, a.slp.1]).filter(|&(&c, _)| c != 0) {
-        let v = (inw(c) & !(7 << 10) & !(1 << 13)) | (u16::from(typ) << 10);
-        outw(c, v);
-        outw(c, v | (1 << 13));
-    }
-    stall(t, 2_000_000);
+    crate::board_hook::off_sequence(&mut RealPorts(t), a, crate::board_hook::BUILTIN_WAIT_US);
 }
 
 /// PC 전원을 끈다 (펌웨어 런타임 `ResetSystem` 종류 2 = ResetShutdown, 9.0.23 `P.poweroff`). 돌아오지 않는다 — 돌아오면 실패
 pub fn power_off(t: &BspToken) {
     // LG·Lenovo 노트북은 펌웨어 끄기가 다시 켜기가 됨 — 깨우기 신호를 지우고 직접 끄고, 안 꺼지면 아래 펌웨어 길로
     if let Some(a) = acpi_off_info(t) {
-        acpi_off(t, &a);
+        // 기종 블록(BOARD)에 먼저 묻는다: 블록이 순서를 했으면(안 꺼졌다면 안 꺼진 것) 내장 순서는 되풀이하지 않고 펌웨어 끄기로, 블록이 없거나 못 하면 내장 순서
+        if !crate::board_hook::run_block_off(&a) {
+            acpi_off(t, &a);
+        }
     }
     let rs = st(t).runtime_services as *const RuntimeServices;
     if rs.is_null() {

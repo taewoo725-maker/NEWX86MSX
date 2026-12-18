@@ -1,0 +1,9 @@
+# made in Kim.T.W. 수정일 : 2026-12-19
+[package]
+name = "drvabi"
+description = "Driver block ABI: the plain C function tables between X86MSX (host) and a driver block (.DRV, a relocatable PE). Types only, no code that runs. Never change the v1 layout."
+version = '0.5.8'  # 작은따옴표: check_rules 가 바깥 크레이트로 잘못 보지 않게
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

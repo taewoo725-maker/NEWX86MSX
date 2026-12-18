@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-11-28
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! PCI 유선랜 드라이버 (3차 W3) — Realtek RTL8168/8111 계열과 RTL8125.
 //!
 //! 폴링 방식(인터럽트 안 씀): 송수신 서술자 링을 MMIO 레지스터로 칩에 알리고, 수신은 소유 비트를 살펴서 가져온다. 펌웨어를 부르지 않으므로
@@ -46,6 +46,7 @@ macro_rules! dstage {
     };
 }
 
+pub mod block;
 pub mod chips;
 pub mod desc;
 pub mod e1000;

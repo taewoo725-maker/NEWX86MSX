@@ -1,7 +1,9 @@
-# made in Kim.T.W. 수정일 : 2026-12-18
+# made in Kim.T.W. 수정일 : 2026-12-19
 [workspace]
 resolver = "3"
 members = [
+    "crates/drvabi",
+    "crates/drvmgr",
     "crates/fs",
     "crates/hal",
     "crates/io-boot",
@@ -24,7 +26,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.8"
+version = "0.5.9"
 edition = "2024"
 license = "GPL-3.0-or-later"
 

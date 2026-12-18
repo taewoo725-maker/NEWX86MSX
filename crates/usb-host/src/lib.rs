@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-08
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! IO1 (`docs\IO1_USB저장장치_설계안.md`) — USB 호스트 쪽 **계산 부분**: 하드웨어를 만지지 않는다.
 //!
 //! - [`trb`]: xHCI 의 일 단위(TRB, 16바이트)와 종류·만들기
@@ -20,6 +20,7 @@ pub mod devpath;
 pub mod hid;
 pub mod hidmouse;
 pub mod hidpad;
+pub mod hotplug;
 pub mod hub;
 pub mod isoch;
 pub mod midi;

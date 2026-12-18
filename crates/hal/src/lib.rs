@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-17
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! L1 HAL — 펌웨어(UEFI)와 하드웨어를 만지는 유일한 층 (기획안 §2-2 결정 A).
 //!
 //! 위층(rt-*, msx-core …)은 UEFI를 직접 부르지 않는다. 펌웨어 호출이 필요한 함수는
@@ -427,6 +427,8 @@ pub mod hda_core;
 pub mod hda_amp;
 /// ACPI 직접 끄기 값 풀이
 pub mod acpi_s5;
+/// 기종 특수 처리(BOARD 블록)와 내장 처리 사이의 연결부 (순수 코드)
+pub mod board_hook;
 /// 부팅 때 만든 'static 값을 바꿔 끼우는 칸 (USB 글꼴·아이콘 — 위층은 `unsafe` 금지)
 pub mod sref;
 /// 받은 바이트 영역에 값을 놓아 참조로 바꾸는 안전한 함수 (셸의 큰 장치·버퍼 — 위층은 `unsafe` 금지, 구조조정 P4)
@@ -436,6 +438,11 @@ pub mod virtio_snd;
 /// virtio-snd 의 UEFI 붙임(PCI 1AF4:1059 찾기·BAR·DMA 잡기·끝내기)
 #[cfg(target_os = "uefi")]
 pub mod virtio_snd_pci;
+
+/// I2C 터치패드의 순수한 부분(보고서 설명자·보고 풀기)과 메인 ↔ IO 코어 넘김 칸 — 레지스터 쪽은 `uefi::i2ctp`
+pub mod tpcore;
+/// 터치패드 블록(TOUCH .DRV)을 붙박이 I2C 터치패드 길에 붙이는 순수한 부분 (블록 먼저·안 되면 붙박이, 걸음 고리, 지킴이)
+pub mod tpblock;
 
 #[cfg(target_os = "uefi")]
 pub mod uefi;

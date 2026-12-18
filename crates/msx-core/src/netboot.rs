@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-08
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! 네트워크 카트리지 롬(INIT)의 부팅 중 기다리기 — 9.0.23 `kernel\fe_net.inc` `net_bootwait`·`net_boottext`·`net_bootsetup` 의 차례를 그대로 옮긴 것.
 //!
 //! 롬(`assets\net\unapi.asm` `BW_ASK`)은 부팅 중에 "계속 기다릴까?"(`CMD_BOOT_WAIT`)를 거듭 묻는다. 답의 비트 0 = 더 기다림, 비트 1 = 무선(x86wifi)
@@ -15,6 +15,9 @@ pub const BW_DECIDE_MS: u64 = 8000;
 pub const BW_GRACE_MS: u64 = 3000;
 /// 안내 화면의 줄을 읽을 시간 (9.0.23 `BW_TEXT_MS`)
 pub const BW_TEXT_MS: u64 = 1800;
+/// 무선 안내 화면을 최소한 보여 주는 시간 — 주소를 이보다 빨리 받아도 이만큼은 보이고, 늦게 받으면 받는 즉시 부팅
+/// (마스터님 2026-12-18: "최소한 1초... 무선이 1초 후에 잡히면 바로 넘어가야")
+pub const BW_MIN_SHOW_MS: u64 = 1000;
 
 /// 한 번 물을 때 호스트가 주는 것
 #[derive(Clone, Copy, Debug, Default)]
@@ -127,8 +130,12 @@ impl BootWait {
             self.t0 = now;
             self.grace = 0;
         }
-        // 주소를 받았으면 남은 시간·F2 기다림·인터넷 시간과 상관없이 바로 부팅 (마스터님 2026-12-08)
+        // 주소를 받았으면 남은 시간·F2 기다림·인터넷 시간과 상관없이 바로 부팅 (마스터님 2026-12-08).
+        // 다만 안내 화면은 처음 뜬 뒤 최소 1 초는 보인다 (마스터님 2026-12-18)
         if i.online && (i.wired_on || i.wifi_on) {
+            if self.show && now.saturating_sub(self.t0) < BW_MIN_SHOW_MS {
+                return 1 | fl;
+            }
             self.done = true;
             return 0;
         }

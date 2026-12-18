@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-18
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! 무선 칩 드라이버가 구현하는 [`WifiDev`] 특성과, 그 위에서 접속(스캔 → 인증·결합 → WPA2 4-way → 키 설치)을 이끌고
 //! `net::Nic`(smoltcp 가 쓰는 랜카드)로 보이는 [`WifiLink`].
 //!
@@ -123,6 +123,8 @@ impl LinkState {
 const SCAN_MAX_MS: u32 = 20_000;
 /// 결합 응답을 기다리는 최대 시간(ms)
 const ASSOC_MAX_MS: u32 = 12_000;
+/// 찾지 않고 바로 가는 결합을 기다리는 최대 시간(ms) — RTL 칩은 인증 4 번 × 0.6 초·결합 4 번 × 0.8 초 안에 스스로 실패를 알림
+const QUICK_ASSOC_MAX_MS: u32 = 6_000;
 /// 4-way 악수를 기다리는 최대 시간(ms)
 const HANDSHAKE_MAX_MS: u32 = 10_000;
 const ETH_EAPOL: [u8; 2] = [0x88, 0x8E];
@@ -153,6 +155,8 @@ pub struct WifiLink<D: WifiDev> {
     known: Option<Ap>,
     /// 지금이 그 바로 가기 (실패하면 보통대로 찾는다)
     quick: bool,
+    /// 바로 가기가 안 되면 찾지 않고 실패로 끝낸다 (부팅 자동 접속 [`crate::auto`] 이 직접 찾기로 넘어감)
+    direct_only: bool,
     supp: Option<Supplicant>,
     /// 암호 → PMK 계산을 찾는 동안 조금씩 해 둔다 (한 번에 하면 MSX 가 ~40 ms 멈춤)
     pmk_job: Option<wpa::PmkJob>,
@@ -183,6 +187,7 @@ impl<D: WifiDev> WifiLink<D> {
             target: Ap::EMPTY,
             known: None,
             quick: false,
+            direct_only: false,
             supp: None,
             pmk_job: None,
             pmk: None,
@@ -229,7 +234,31 @@ impl<D: WifiDev> WifiLink<D> {
         self.t0 = self.now;
         self.scan_requested = false;
         self.quick = false;
+        self.direct_only = false;
         self.st = LinkState::Scanning;
+        true
+    }
+
+    /// 기억해 둔 공유기 `ap`(BSSID·채널·RSN)로 **찾지 않고 바로** 인증·결합한다 (다시 켠 뒤 빠른 접속).
+    /// 공유기가 답하지 않으면(옮겨짐·꺼짐) 찾기로 넘어가지 않고 `Failed` 로 끝난다 — 부르는 쪽이 보통 찾기를 한다.
+    pub fn connect_direct(&mut self, ssid: &[u8], pass: &[u8], ap: &Ap) -> bool {
+        self.connect_known(ssid, pass, ap, true)
+    }
+
+    /// 방금 찾기에서 본 공유기 `ap` 로 바로 결합한다 (다시 찾지 않음). 안 되면 보통처럼 처음부터 찾는다.
+    pub fn connect_seen(&mut self, ssid: &[u8], pass: &[u8], ap: &Ap) -> bool {
+        self.connect_known(ssid, pass, ap, false)
+    }
+
+    fn connect_known(&mut self, ssid: &[u8], pass: &[u8], ap: &Ap, direct_only: bool) -> bool {
+        if ap.sec != crate::dot11::SEC_WPA2 || !self.connect(ssid, pass) {
+            return false;
+        }
+        let mut a = *ap;
+        a.ssid = [0; 33];
+        a.ssid[..ssid.len()].copy_from_slice(ssid);
+        a.ssid_len = ssid.len() as u8;
+        (self.known, self.direct_only) = (Some(a), direct_only);
         true
     }
 
@@ -242,6 +271,7 @@ impl<D: WifiDev> WifiLink<D> {
         self.supp = None;
         self.st = LinkState::Idle;
         self.scan_requested = false;
+        self.direct_only = false;
     }
 
     fn nonce(&mut self) -> [u8; 32] {
@@ -288,7 +318,12 @@ impl<D: WifiDev> WifiLink<D> {
             self.st = LinkState::Failed(FAIL_LINK);
         }
         if self.st == LinkState::Connected {
-            (self.quick, self.known) = (false, Some(self.target));
+            (self.quick, self.known, self.direct_only) = (false, Some(self.target), false);
+        } else if self.quick && self.direct_only && matches!(self.st, LinkState::Failed(_)) {
+            // 기억한 공유기로 바로 가기가 안 됨: 찾지 않고 실패로 둔다 (부팅 자동 접속이 찾기로 넘어감)
+            (self.quick, self.known, self.supp, self.direct_only) = (false, None, None, false);
+            self.dev.port_open(false);
+            self.dev.disassoc();
         } else if self.quick && matches!(self.st, LinkState::Failed(_)) {
             // 바로 가기가 안 됨(채널·공유기가 바뀜): 처음부터 찾는다
             (self.quick, self.known, self.supp) = (false, None, None);
@@ -378,7 +413,10 @@ impl<D: WifiDev> WifiLink<D> {
             }
             AssocState::Failed(c) => self.st = LinkState::Failed(FAIL_ASSOC + c),
             AssocState::Idle | AssocState::Working => {
-                if self.now.wrapping_sub(self.t0) > ASSOC_MAX_MS {
+                // 부팅 자동 접속의 바로 가기(`direct_only`)만 짧게 — 칩이 답을 못 받으면 오래 기다리지 않고 찾기로.
+                // 예전부터 있던 "껐다 켜면 쓰던 곳으로 바로" 는 그대로 12 초 (잘되던 인텔·Qualcomm 칩의 동작을 바꾸지 않음)
+                let max = if self.quick && self.direct_only { QUICK_ASSOC_MAX_MS } else { ASSOC_MAX_MS };
+                if self.now.wrapping_sub(self.t0) > max {
                     self.st = LinkState::Failed(FAIL_ASSOC);
                 }
             }

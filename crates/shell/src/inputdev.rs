@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-18
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! 입력 장치 모음 (껍데기 본체용) — 마우스·터치패드·게임패드·키보드 조이스틱을 한 곳에서 받아 MSX 포트 값으로 바꾼다.
 //!
 //! 9.0.23 `uefi/main.c`(`plat_mouse_read`·`ptr_drv`)·`usbmouse.c`·`usbpad.c`·`kernel/fe.c`(`mouse_frame`·`update_joystick`)에 해당한다.
@@ -40,8 +40,10 @@ pub struct InputDevs {
     own_face: [u8; 2],
     ps2: Ps2Mouse,
     ps2_on: bool,
-    /// I2C 터치패드 (AMD 노트북, 못 찾으면 없음)
-    i2c: Option<hal::uefi::i2ctp::I2cTp>,
+    /// I2C 터치패드를 찾았나 (장치는 `hal::uefi::i2ctp` 의 넘김 칸 — IO 코어가 돌면 IO 코어가 읽음)
+    i2c: bool,
+    /// 시험판 기록: 마지막으로 적은 "읽는 쪽" (0 아직, 1 메인, 2 IO 코어)
+    i2c_side: u8,
     hold: bool,
     /// 받은 마우스 보고 수 (진단)
     pub mouse_events: u32,
@@ -88,7 +90,8 @@ impl InputDevs {
             own_face: [0; 2],
             ps2: Ps2Mouse::default(),
             ps2_on: false,
-            i2c: None,
+            i2c: false,
+            i2c_side: 0,
             hold: false,
             mouse_events: 0,
             logged_at: 0,
@@ -189,16 +192,21 @@ impl InputDevs {
     /// I2C 터치패드 찾기 (AMD, 그리고 PS/2 마우스가 없는 인텔 — 9.0.23 `i2c_tp_init` + 리눅스 intel-lpss)
     pub fn init_i2c(&mut self, t: &BspToken) {
         let mut p = hal::uefi::i2ctp::Probe::default();
-        self.i2c = hal::uefi::i2ctp::init(t, &mut p, self.ps2_on);
+        if let Some(tp) = hal::uefi::i2ctp::init(t, &mut p, self.ps2_on) {
+            hal::uefi::i2ctp::install(t, tp);
+            self.i2c = true;
+        }
         crate::bootlog::diag_note(format_args!(
-            "touchpad: ps2 mouse {}, amd {}, acpi i2c controllers {} devices {}, gpio {:#x}",
-            self.ps2_on, p.amd, p.ctls, p.devs, p.gpio_base
+            "touchpad: ps2 mouse {}, amd {}, acpi i2c controllers {} devices {}, gpio {:#x}, block {} (0 none, 1 block reads, negative = why, -100 no matching block)",
+            self.ps2_on, p.amd, p.ctls, p.devs, p.gpio_base, p.blk
         ));
+        crate::drvboot::touch_used(p.blk);
         // PS/2 마우스 켜기 단계: 명령 바이트+1, F6 답, 리셋 답 3 개(EE = 없음), 리셋 뒤 F6, ID+1, F4
         let m = hal::uefi::ps2::mouse_diag();
         crate::bootlog::diag_note(format_args!(
-            "touchpad ps2: cmd byte+1 {:#x}, F6 {}, reset {:#x} {:#x} {:#x}, F6 again {}, id+1 {:#x}, F4 {}",
-            m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7]
+            "touchpad ps2: cmd byte+1 {:#x}, F6 {}, reset {:#x} {:#x} {:#x}, F6 again {}, id+1 {:#x}, F4 {}, took {} ms",
+            m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7],
+            hal::uefi::ps2::mouse_init_ms()
         ));
         if p.skip_ps2 {
             crate::bootlog::diag_note(format_args!("touchpad: intel i2c not tried (ps2 mouse is on)"));
@@ -234,7 +242,7 @@ impl InputDevs {
                 p.rdesc.1,
                 p.rdesc.0,
                 p.mouse,
-                if self.i2c.is_some() {
+                if self.i2c {
                     "used"
                 } else {
                     "not used"
@@ -248,7 +256,7 @@ impl InputDevs {
             }
             crate::bootlog::diag_note(format_args!("touchpad: mouse report id {}", p.rid));
         }
-        if self.i2c.is_some() {
+        if self.i2c {
             self.st.set.add(DevKind::I2c, 0);
         }
     }
@@ -257,6 +265,17 @@ impl InputDevs {
     pub fn set_own_pads(&mut self, mask: u8) {
         for (i, p) in self.own_pad.iter_mut().enumerate() {
             *p = (mask & (1 << i) != 0).then(|| p.unwrap_or(0));
+        }
+    }
+
+    /// 넘겨받은 컨트롤러에 지금 USB 마우스가 붙어 있나 (켠 뒤 꽂거나 뺀 것, 무선 수신기 다시 꽂기 포함 — `Storage::mouse_now`).
+    /// 붙어 있으면 움직이기 전에도 목록에 올리고, 빠지면 내린다 (수가 바뀌면 `MouseOff`·`TouchpadUse` 를 다시 적용).
+    /// 넘겨받은 USB 마우스는 몇 개든 한 칸(`UsbOwn` 0)으로 합쳐 보인다 — 빼고 다시 꽂으면 같은 빈 칸 차례로 돌아가 `MouseOff` 비트가 그대로 맞는다.
+    pub fn set_own_mouse(&mut self, present: bool) {
+        if present {
+            self.st.set.add(DevKind::UsbOwn, 0);
+        } else {
+            self.st.set.remove(DevKind::UsbOwn, 0);
         }
     }
 
@@ -330,8 +349,9 @@ impl InputDevs {
 
     /// 펌웨어 길 보고·PS/2 보조 바이트를 받아 쌓는다 (프레임마다)
     pub fn poll(&mut self, t: &BspToken, now_ms: u32) {
-        if let Some(tp) = self.i2c.as_mut() {
-            let (dx, dy, dz, b) = tp.read(t, now_ms);
+        if self.i2c {
+            // IO 코어가 돌면 쌓인 것을 가져가기만 (기다리지 않음), 없으면 메인이 프레임마다 한 번 읽음
+            let (dx, dy, dz, b) = hal::uefi::i2ctp::main_poll(t, now_ms);
             self.st.set.feed(DevKind::I2c, 0, dx, dy, dz, b);
         }
         let Self {
@@ -404,18 +424,45 @@ impl InputDevs {
         self.log_counts(now_ms);
     }
 
-    /// 시험판 기록: 5 초마다 터치패드 읽기 통계를 적는다 (60 줄 = 5 분까지)
+    /// 시험판 기록: 5 초마다 터치패드 읽기 통계를 적는다 (60 줄 = 5 분까지). 읽는 쪽(메인·IO 코어)이 바뀌면 바로 한 줄
     fn log_counts(&mut self, now_ms: u32) {
+        log_usb_mouse();
+        if !self.i2c {
+            return;
+        }
+        let s = hal::uefi::i2ctp::stat();
+        let side = if s.io { 2 } else { 1 };
+        if side != self.i2c_side {
+            if s.io {
+                if s.reg.is_some() {
+                    crate::bootlog::diag_note(format_args!(
+                        "touchpad: io core poll every {} ms, int pin {} (reads only when set)",
+                        s.period_us / 1000,
+                        s.pin
+                    ));
+                } else {
+                    crate::bootlog::diag_note(format_args!(
+                        "touchpad: io core poll every {} ms (8 ms after 2 s idle), int pin {} (not read)",
+                        s.period_us.max(4000) / 1000,
+                        s.pin
+                    ));
+                }
+            } else if self.i2c_side == 2 {
+                crate::bootlog::diag_note(format_args!(
+                    "touchpad: back on main core (io core stopped) - one read per frame"
+                ));
+            }
+            self.i2c_side = side;
+        }
         if self.logged_n >= 60 || (self.logged_n != 0 && now_ms.wrapping_sub(self.logged_at) < 5000)
         {
             return;
         }
-        let Some(tp) = self.i2c.as_ref() else { return };
-        let (r, x, s) = (tp.reports, tp.xerr, tp.stat());
         (self.logged_at, self.logged_n) = (now_ms, self.logged_n + 1);
         crate::bootlog::diag_note(format_args!(
-            "touchpad: polls {} idle {} reports {r} short {} same {} other {} errors {x} moved {} max read {}k tsc",
-            s.polls, s.idle, s.short, s.same, s.other, s.moved, s.max_kt
+            "touchpad: {} polls {} idle {} reports {} short {} same {} other {} errors {} moved {} max read {}k tsc, max io step {}k tsc",
+            if s.io { "io" } else { "main" },
+            s.polls, s.idle, s.reports, s.short, s.same, s.other, s.errors, s.moved, s.max_kt, s.max_step_kt
         ));
         crate::bootlog::diag_note(format_args!(
             "touchpad: int pin {} pol {} reg {:x?} last {:02x?}",
@@ -621,4 +668,18 @@ impl Slot {
     fn is_empty(&self) -> bool {
         matches!(self, Slot::Empty)
     }
+}
+
+/// 시험판: USB 마우스가 보낸 처음 보고 8 개를 그대로 기록 줄로 (2026-12-18 마스터님 "M590 무선 동글이 안 맞음").
+/// IO 코어가 받은 것을 원자 칸에서 읽기만 한다 (기다리지 않음). 제품판은 `diag_note` 가 빈 함수.
+fn log_usb_mouse() {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static SHOWN: AtomicU32 = AtomicU32::new(0);
+    let (n, raw) = io_boot::usb_mouse_raw();
+    let mut s = SHOWN.load(Ordering::Relaxed);
+    while s < n && (s as usize) < raw.len() {
+        crate::bootlog::diag_note(format_args!("usb mouse: report {} raw {:02X?}", s + 1, raw[s as usize].to_le_bytes()));
+        s += 1;
+    }
+    SHOWN.store(s, Ordering::Relaxed);
 }
