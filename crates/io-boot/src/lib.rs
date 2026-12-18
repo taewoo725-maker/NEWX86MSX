@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-12
+// made in Kim.T.W. 수정일 : 2026-12-18
 //! 예약 코어 파일 서비스 켜기·끄기 (UEFI): 에뮬 껍데기(S1)와 시험 프로그램이 같이 쓰는 "한 번에 켜는" 묶음.
 //!
 //! [`Storage::start`]:
@@ -45,7 +45,7 @@ pub mod iostat;
 mod netsvc;
 mod wifisvc;
 pub use audiosvc::AudioPort;
-pub use wifisvc::{WifiAp, WifiSetup, set_rtw_files, WifiStatus, is_active as wifi_active};
+pub use wifisvc::{IWL_CHIPS, IwlChip, MT_CHIPS, RTW_CHIPS, WifiAp, WifiSetup, set_iwl_files, set_mt_files, set_rtw_files, WifiStatus, is_active as wifi_active};
 pub use net::{LastLease, Manual};
 pub use netsvc::{NetProxy, NetStatus};
 
@@ -379,6 +379,7 @@ impl IoState {
         }
         if let Some(w) = wifi.as_deref_mut() {
             netsvc::publish_wifi(&w.status());
+            netsvc::publish_snap(w, wnet.as_mut(), now_ms as u32);
         }
         for (i, n) in [net.as_mut(), wnet.as_mut()].into_iter().enumerate() {
             let Some(n) = n else { continue };

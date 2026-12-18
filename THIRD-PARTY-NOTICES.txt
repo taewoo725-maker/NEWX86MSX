@@ -570,3 +570,6 @@ GNU GPL v3 or later under which X86MSX R is distributed.
   * Nuked OPLL 1.0.2 (MSX-MUSIC), Copyright (C) 2019-2023 Nuke.YKT
       GPL-2.0-or-later (file header). Rust: src/nuked_opll.rs, nuked_opll/tables.rs
       https://github.com/nukeykt/Nuked-OPLL
+
+  * ALC298 speaker amp register values (rust/crates/hal/src/hda_amp.rs)
+    from the Linux kernel, sound/hda/codecs/realtek/alc269.c   GPL-2.0-or-later

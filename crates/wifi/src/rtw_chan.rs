@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-07
+// made in Kim.T.W. 수정일 : 2026-12-17
 //! RTL8822CE 채널·안테나·송신 전력·공존 설정 (9.0.23 `uefi/rtwchan.inc`(리눅스 rtw88 의 `rtw8822c_set_channel` 계열, 20 MHz 만)·`rtwdet.c` 의 `rtw_trxmode`·`rtw_txpwr2g`·`rtw_coexfix`).
 //! 원본 리눅스 rtw88: Copyright(c) 2018-2019 Realtek Corporation, BSD-3-Clause 로 사용(THIRD-PARTY-NOTICES 참조).
 //! 레지스터 이름·값·순서는 C 와 같다. 모든 함수는 [`RegIo`] 만 쓰므로 호스트에서 가짜 칩으로 시험한다.
@@ -208,7 +208,7 @@ fn set_channel_bb<B: RegIo>(b: &mut B, ch: u8) {
 }
 
 /// `rtw_set_channel_mac` (20 MHz, 보조 채널 없음)
-fn set_channel_mac<B: RegIo>(b: &mut B, ch: u8) {
+pub(crate) fn set_channel_mac<B: RegIo>(b: &mut B, ch: u8) {
     b.w8(REG_DATA_SC, 0);
     let mut v32 = b.r32(REG_WMAC_TRXPTCL_CTL);
     v32 &= !BIT_RFMOD;

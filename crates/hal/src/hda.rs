@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-07
+// made in Kim.T.W. 수정일 : 2026-12-17
 //! Intel High Definition Audio 출력 (베어메탈, 폴링) — 9.0.23 `kernel/hda.c` 의 하드웨어 부분 (S1c).
 //!
 //! - 찾기: PCI(포트 CF8h/CFCh) 전부에서 분류 04:03(HD Audio)·04:01. 1차 = 아날로그 출력이 있는 장치, 2차 = 아무 출력(HDMI 등). 장치마다 4번까지 다시 시도.
@@ -23,6 +23,7 @@
 
 use crate::BspToken;
 use crate::dmar::DmaMaps;
+use crate::hda_amp;
 use crate::hda_core::{self, ConnBuilder, DeadCodecs, QStep, QUIRKS, Watchdog, power_state, rirb_accept};
 use crate::uefi::stall;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -571,6 +572,12 @@ impl Hda {
         v
     }
 
+    /// Realtek COEF 쓰기 (노드 0x20: 5h 번호, 4h 값)
+    fn coef(&mut self, t: &BspToken, cad: u32, index: u16, value: u16) {
+        self.cmd(t, cad, 0x20, 0x5_0000 | u32::from(index));
+        self.cmd(t, cad, 0x20, 0x4_0000 | u32::from(value));
+    }
+
     fn run_steps(&mut self, t: &BspToken, cad: u32, afg: u32, steps: &[QStep]) {
         for s in steps {
             match *s {
@@ -583,6 +590,8 @@ impl Hda {
                 QStep::Verb { nid, payload } => {
                     self.cmd(t, cad, u32::from(nid), payload);
                 }
+                QStep::AmpsOn(n) => hda_amp::on(usize::from(n), &mut |i, v| self.coef(t, cad, i, v)),
+                QStep::AmpsOff(n) => hda_amp::off(usize::from(n), &mut |i, v| self.coef(t, cad, i, v)),
             }
         }
     }
@@ -662,7 +671,7 @@ impl Hda {
                 delay_ms(t, 10);
             }
         }
-        // GPIO 현재 값 읽기(진단 — 시험판만) + 퀴크 표 조회. 표는 지금 비어 있고, SSID 가 표에 있을 때만 시퀀스를 쓴다.
+        // GPIO 현재 값 읽기(진단 — 시험판만) + 퀴크 표 조회. SSID 가 표에 있을 때만 시퀀스를 쓴다.
         let quirk = hda_core::lookup_quirk(QUIRKS, vid, ssid);
         if let Some(q) = quirk {
             self.quirk = Some((cad as u8, afg as u8, q));
@@ -1374,9 +1383,9 @@ impl Hda {
                         continue;
                     }
                     let cls = pci_read(b, d, f, 0x08) >> 16;
-                    // HDA 컨트롤러는 PCI 클래스 0403(오디오 장치)뿐 — 0401(멀티미디어 오디오 컨트롤러)은 virtio-snd 같은 다른 소리 장치라 후보에서 뺀다
-                    // (QEMU 에서 virtio-snd 를 "bad bar [HDA …]" 로 두드려 보던 로그를 없앰, HDA 동작은 그대로)
-                    if cls == 0x0403 {
+                    // 0403(HD Audio) 과 0401(멀티미디어 오디오) 둘 다 — 인텔 노트북은 DSP 모드면 0401 로 보이면서 HDA 레지스터를 그대로 씀
+                    // (LG 그램 Core Ultra 8086:7E28, 9.0.23 `hda.c` 와 같음). virtio-snd(1AF4, 0401)만 뺀다.
+                    if cls == 0x0403 || (cls == 0x0401 && id & 0xFFFF != 0x1AF4) {
                         list[n] = (b, d, f);
                         n += 1;
                     }

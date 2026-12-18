@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-07
+// made in Kim.T.W. 수정일 : 2026-12-17
 //! L1 HAL — 펌웨어(UEFI)와 하드웨어를 만지는 유일한 층 (기획안 §2-2 결정 A).
 //!
 //! 위층(rt-*, msx-core …)은 UEFI를 직접 부르지 않는다. 펌웨어 호출이 필요한 함수는
@@ -87,6 +87,9 @@ pub mod cpu {
     /// 시간을 정해 재우는 명령(AMD MONITORX/MWAITX, Intel WAITPKG 의 TPAUSE — 둘 다 인터럽트 없이 깸)이 있는 CPU 의 UEFI 에서만 잔다. 그 밖은 PAUSE (지금까지와 같음).
     #[inline]
     pub fn nap(ticks: u32) -> bool {
+        // 이 코어의 클럭 상한 맞추기 (열 막기 — 상한이 없으면 바로 돌아옴)
+        #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
+        crate::uefi::cap_apply();
         #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
         match timed_wait() {
             TimedWait::Mwaitx => {
@@ -197,10 +200,33 @@ pub mod cpu {
         WaitKind::Pause
     }
 
+    /// MWAIT 잠 깊이 힌트. 일 없는 일꾼은 깊이 재운다(2026-12-17 LG 그램 열): CPUID.5 EDX 가 C3 단계를 알리면 0x20(요즘 인텔의 C6),
+    /// C2 만 있으면 0x10, 아니면 0(C1). 깨는 데 수백 µs 가 걸려도 일꾼 일(화면 확대·음원 합성)의 마감은 프레임 단위라 괜찮다.
+    #[cfg(target_arch = "x86_64")]
+    fn deep_hint() -> u32 {
+        {
+            static HINT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
+            let mut v = HINT.load(Ordering::Relaxed);
+            if v == u32::MAX {
+                #[allow(unused_unsafe)]
+                // SAFETY: CPUID는 부작용이 없다.
+                let d = unsafe {
+                    if core::arch::x86_64::__cpuid(0).eax >= 5 { core::arch::x86_64::__cpuid(5).edx } else { 0 }
+                };
+                v = if d >> 12 & 0xF != 0 { 0x20 } else if d >> 8 & 0xF != 0 { 0x10 } else { 0 };
+                HINT.store(v, Ordering::Relaxed);
+            }
+            v
+        }
+    }
+
     /// `word`가 `old`와 같은 동안 잠깐 쉰다. 깨어난 뒤에는 호출자가 다시 확인해야 한다
     /// (MWAIT은 인터럽트 등으로 그냥 깨어날 수 있다).
     #[inline]
     pub fn wait_change(kind: WaitKind, word: &AtomicU64, old: u64) {
+        // 이 코어의 클럭 상한 맞추기 (열 막기 — 상한이 없으면 바로 돌아옴)
+        #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
+        crate::uefi::cap_apply();
         match kind {
             WaitKind::Pause => core::hint::spin_loop(),
             #[cfg(target_arch = "x86_64")]
@@ -209,8 +235,8 @@ pub mod cpu {
                 // SAFETY: 링 0에서만 고르는 방식(detect_wait). MONITOR는 주소를 지켜보기만 한다.
                 unsafe { core::arch::asm!("monitor", in("rax") p, in("ecx") 0, in("edx") 0, options(nostack, preserves_flags)) };
                 if word.load(Ordering::Acquire) == old {
-                    // SAFETY: 위와 같음. 힌트 0(C1), 인터럽트 없이도 지켜보는 줄이 바뀌면 깬다.
-                    unsafe { core::arch::asm!("mwait", in("eax") 0, in("ecx") 0, options(nostack, preserves_flags)) };
+                    // SAFETY: 위와 같음. 힌트는 CPU 가 알려 준 깊이(`deep_hint`), 인터럽트 없이도 지켜보는 줄이 바뀌면 깬다.
+                    unsafe { core::arch::asm!("mwait", in("eax") deep_hint(), in("ecx") 0, options(nostack, preserves_flags)) };
                 }
             }
             #[cfg(target_arch = "x86_64")]
@@ -397,6 +423,10 @@ pub mod cpuinfo;
 pub mod pci_core;
 /// HD Audio 순수 계산(연결 목록 range·응답 걸러내기·죽은 코덱 판정·GPIO verb·퀴크 표·진단 모음) — 호스트에서 시험된다.
 pub mod hda_core;
+/// ALC298 뒤의 스피커 앰프 켜는 값 (LG 그램·갤럭시북)
+pub mod hda_amp;
+/// ACPI 직접 끄기 값 풀이
+pub mod acpi_s5;
 /// 부팅 때 만든 'static 값을 바꿔 끼우는 칸 (USB 글꼴·아이콘 — 위층은 `unsafe` 금지)
 pub mod sref;
 /// 받은 바이트 영역에 값을 놓아 참조로 바꾸는 안전한 함수 (셸의 큰 장치·버퍼 — 위층은 `unsafe` 금지, 구조조정 P4)

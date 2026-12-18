@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-07
+// made in Kim.T.W. 수정일 : 2026-12-18
 //! PS/2 키보드(8042) 직접 받기 — 9.0.23 `uefi/main.c` 의 `detach_ps2_driver`·`kbc_init`·`kbd_revive`·`kbc_timer_init`·`kbc_poll` (S1b).
 //!
 //! 펌웨어 PS/2 키보드 드라이버(ACPI PNP0303/030B)를 떼고, 8042 를 세트 1 번역으로 켠 뒤
@@ -51,6 +51,8 @@ static AUX_HEAD: AtomicU16 = AtomicU16::new(0);
 static AUX_TAIL: AtomicU16 = AtomicU16::new(0);
 static MOUSE_OK: AtomicBool = AtomicBool::new(false);
 static MOUSE_SIZE: AtomicU8 = AtomicU8::new(3);
+/// 마우스 켜기 단계별 응답 (시험판 기록): [명령 바이트+1(0 = 못 읽음), F6 답, 리셋 FF 답 3 개, 리셋 뒤 F6 답, ID+1, F4 답]
+static MOUSE_DIAG: [AtomicU8; 8] = [const { AtomicU8::new(0) }; 8];
 
 /// 날 바이트를 고리에 넣는다 (`aux` = 상태 비트 5). 타이머가 없을 때(시작 중)나 TPL_NOTIFY 안에서만.
 fn push_raw(v: u8, aux: bool) {
@@ -258,15 +260,31 @@ fn mouse_init() -> bool {
         wait_write();
         outb(0x60, c);
     }
+    MOUSE_DIAG[0].store(cb.map_or(0, |c| c.wrapping_add(1)), Ordering::Relaxed);
     let mut ok = cb.is_some() && aux_cmd(0xF6);
+    MOUSE_DIAG[1].store(u8::from(ok), Ordering::Relaxed);
+    // 답이 없으면 리눅스 psmouse 처럼 리셋(FF → FA AA 00) 뒤 한 번 더 (2026-12-18 2번 PC Lenovo: 터치패드 안 잡힘)
+    if !ok && cb.is_some() {
+        wait_write();
+        outb(0x64, 0xD4);
+        wait_write();
+        outb(0x60, 0xFF);
+        for k in 0..3 {
+            MOUSE_DIAG[2 + k].store(aux_read().unwrap_or(0xEE), Ordering::Relaxed);
+        }
+        ok = aux_cmd(0xF6);
+        MOUSE_DIAG[5].store(u8::from(ok), Ordering::Relaxed);
+    }
     if ok {
         for v in [200u8, 100, 80] {
             aux_cmd(0xF3);
             aux_cmd(v);
         }
         let id = if aux_cmd(0xF2) { aux_read() } else { None };
+        MOUSE_DIAG[6].store(id.map_or(0, |v| v.wrapping_add(1)), Ordering::Relaxed);
         MOUSE_SIZE.store(if matches!(id, Some(3 | 4)) { 4 } else { 3 }, Ordering::Relaxed);
         ok = aux_cmd(0xF4); // 보내기 시작
+        MOUSE_DIAG[7].store(u8::from(ok), Ordering::Relaxed);
     }
     if !ok {
         wait_write();
@@ -274,6 +292,11 @@ fn mouse_init() -> bool {
     }
     MOUSE_OK.store(ok, Ordering::Relaxed);
     ok
+}
+
+/// 마우스 켜기 단계별 응답 (시험판 기록) — [`MOUSE_DIAG`] 차례
+pub fn mouse_diag() -> [u8; 8] {
+    core::array::from_fn(|i| MOUSE_DIAG[i].load(Ordering::Relaxed))
 }
 
 /// 마우스 묶음 크기 (3 = 기본, 4 = 휠)

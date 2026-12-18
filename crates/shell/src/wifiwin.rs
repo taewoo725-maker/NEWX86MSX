@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-08
+// made in Kim.T.W. 수정일 : 2026-12-18
 //! 무선 네트워크 창 (3차 W1) — 9.0.23 `kernel/fe_net.inc`(대화 창 18)의 무선 부분: 찾은 공유기 목록(세기) → 고르기(WPA2 만) → 암호 입력(`****`) → 연결하는 중 → 연결됨.
 //! 접속하면 그 공유기와 암호를 설정 파일(`NetSSID`·`NetPass`)에 저장해 다음 부팅부터 자동으로 접속한다(9.0.23 `net_sv_ssid` 의 한 칸짜리).
 //! 칩과 IP 스택은 IO 코어에 있고 창은 [`WifiCtl`] 로 요청을 보내 상태를 본다(UEFI 에서는 `io_boot::NetProxy`). 칩이 없거나 꺼져 있으면 그 이유를 창에 적는다.
@@ -81,6 +81,17 @@ pub trait WifiCtl {
         self.status()
     }
     fn ap(&mut self, i: u8) -> Option<WifiRow>;
+    /// 찾은 공유기 앞에서부터 `n` 개(`out` 칸까지)를 한꺼번에 — UEFI 에서는 요청 한 번. 받은 수
+    fn aps(&mut self, n: usize, out: &mut [WifiRow]) -> usize {
+        let mut k = 0;
+        for i in 0..n.min(out.len()) {
+            if let Some(r) = self.ap(i as u8) {
+                out[k] = r;
+                k += 1;
+            }
+        }
+        k
+    }
     fn scan(&mut self) -> bool;
     fn connect(&mut self, ssid: &[u8], pass: &[u8]) -> bool;
     fn disconnect(&mut self) -> bool;
@@ -113,7 +124,11 @@ impl WifiCtl for io_boot::NetProxy {
         if !self.is_wifi() {
             return None;
         }
-        let s = self.wifi_status()?;
+        // IO 코어가 적어 둔 사본 (기다리지 않음). 켜진 직후 아직 없을 때만 요청
+        let s = match self.wifi_status_now() {
+            Some(s) => s,
+            None => self.wifi_status()?,
+        };
         Some(WifiSt {
             ready: s.ready,
             fail: s.fail,
@@ -126,7 +141,15 @@ impl WifiCtl for io_boot::NetProxy {
         })
     }
     fn ap(&mut self, i: u8) -> Option<WifiRow> {
-        let a = self.wifi_ap(i)?;
+        let mut buf = [io_boot::WifiAp::default(); MAX_ROWS];
+        let got = self.wifi_aps_now(&mut buf);
+        let a = if usize::from(i) < got {
+            buf[usize::from(i)]
+        } else if self.wifi_status_now().is_some() {
+            return None; // 사본에 없는 번호 — 요청하지 않음
+        } else {
+            self.wifi_ap(i)?
+        };
         Some(WifiRow {
             ssid: a.ssid,
             ssid_len: a.ssid_len,
@@ -134,6 +157,25 @@ impl WifiCtl for io_boot::NetProxy {
             sec: a.sec,
             chan: a.chan,
         })
+    }
+    fn aps(&mut self, n: usize, out: &mut [WifiRow]) -> usize {
+        let n = n.min(out.len()).min(MAX_ROWS);
+        let mut buf = [io_boot::WifiAp::default(); MAX_ROWS];
+        // IO 코어가 적어 둔 목록 (기다리지 않음). 사본이 아직 없을 때만 요청 한 번
+        let got = match self.wifi_aps_now(&mut buf[..n]) {
+            0 if self.wifi_status_now().is_none() => self.wifi_aps(0, &mut buf[..n]),
+            k => k,
+        };
+        for (o, a) in out.iter_mut().zip(&buf[..got]) {
+            *o = WifiRow {
+                ssid: a.ssid,
+                ssid_len: a.ssid_len,
+                rssi: a.rssi,
+                sec: a.sec,
+                chan: a.chan,
+            };
+        }
+        got
     }
     fn scan(&mut self) -> bool {
         self.wifi_scan()
@@ -145,7 +187,12 @@ impl WifiCtl for io_boot::NetProxy {
         self.wifi_disconnect()
     }
     fn net(&mut self) -> Option<NetSt> {
-        io_boot::NetProxy::status(self).map(|s| NetSt {
+        // 무선 손잡이면 IO 코어가 적어 둔 사본 (기다리지 않음)
+        let s = match self.wifi_net_now() {
+            Some(s) => Some(s),
+            None => io_boot::NetProxy::status(self),
+        };
+        s.map(|s| NetSt {
             state: s.state,
             link: s.link,
             has_ip: s.has_ip,
@@ -405,14 +452,7 @@ impl<'a> WifiWin<'a> {
             c.scan(); // 창을 열면 바로 찾기 시작
         }
         if force || st.scanning || usize::from(st.ap_count) != self.n {
-            let want = usize::from(st.ap_count).min(MAX_ROWS);
-            let mut k = 0;
-            for i in 0..want {
-                if let Some(r) = c.ap(i as u8) {
-                    self.rows[k] = r;
-                    k += 1;
-                }
-            }
+            let k = c.aps(usize::from(st.ap_count), &mut self.rows);
             self.n = k;
             if self.sel >= k {
                 self.sel = k.saturating_sub(1);
@@ -1302,10 +1342,12 @@ impl WifiAuto {
         let Some(full) = ctl.status() else { return false }; // 찾은 수는 여기서만 묻는다
         // 보이는 저장한 곳 중 순서가 가장 앞인 것 (0 = 가장 나중에 저장한 `ssid`)
         let mut best: Option<(usize, usize)> = None;
-        for i in 0..usize::from(full.ap_count).min(MAX_ROWS) {
-            let Some(r) = ctl.ap(i as u8).filter(|r| r.sec == 3) else {
+        let mut rows = [WifiRow::EMPTY; MAX_ROWS];
+        let got = ctl.aps(usize::from(full.ap_count), &mut rows);
+        for r in rows[..got].iter().copied() {
+            if r.sec != 3 {
                 continue;
-            };
+            }
             let rank = if r.ssid() == ssid.as_bytes() {
                 Some((0, 0))
             } else {

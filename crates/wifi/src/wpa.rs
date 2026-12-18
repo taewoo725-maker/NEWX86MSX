@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-11-28
+// made in Kim.T.W. 수정일 : 2026-12-18
 //! WPA2-PSK(CCMP)에 필요한 암호 부품 — 9.0.23 `uefi/wpa.c` 를 그대로 옮긴 것(표준 문서의 알고리즘을 직접 구현, 외부 크레이트 없음).
 //!
 //! SHA-1, HMAC-SHA1, PBKDF2(PMK, 4096 회), PRF(PTK), EAPOL MIC, AES-128, AES 키 풀기(RFC 3394), CCM(RFC 3610), CCMP(IEEE 802.11), TKIP 수신 복호.
@@ -38,9 +38,12 @@ fn sha1_block(h: &mut [u32; 5], p: &[u8]) {
     h[4] = h[4].wrapping_add(e);
 }
 
+/// SHA-1 처음 상태
+const SHA1_H0: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+
 /// SHA-1 (`wpa_sha1`)
 pub fn sha1(d: &[u8]) -> [u8; 20] {
-    let mut h = [0x6745_2301u32, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    let mut h = SHA1_H0;
     let n = d.len();
     let mut i = 0;
     while i + 64 <= n {
@@ -102,6 +105,108 @@ fn pbkdf2_block(pass: &[u8], salt: &[u8], blk: u32) -> [u8; 20] {
         }
     }
     t
+}
+
+/// PMK 를 여러 번에 나눠 만든다 (8192 번 HMAC — 한 번에 하면 실기에서 약 40 ms 메인 코어가 멈춘다, 2026-12-18 그램 로그 `net 37 ms`).
+/// 키(암호)의 ipad·opad 블록은 처음에 한 번만 계산해 두므로 한 번 돌 때 SHA-1 블록 2 개만 쓴다(wpa_supplicant 와 같은 줄이기).
+#[derive(Clone)]
+pub struct PmkJob {
+    ih: [u32; 5],
+    oh: [u32; 5],
+    pass: [u8; 64],
+    pass_len: u8,
+    salt: [u8; 32],
+    salt_len: u8,
+    u: [u8; 20],
+    t: [u8; 20],
+    out: [u8; 32],
+    /// 지금 만드는 블록 (1, 2 — 3 이면 다 됨)
+    blk: u32,
+    /// 이 블록에서 끝낸 횟수 (1..=4096)
+    i: u32,
+}
+
+impl PmkJob {
+    /// 암호는 8~63 바이트, SSID 는 32 바이트까지 (넘는 SSID 는 자른다 — `pmk` 와 같음)
+    pub fn new(pass: &[u8], ssid: &[u8]) -> Self {
+        let pass = &pass[..pass.len().min(64)];
+        let ssid = &ssid[..ssid.len().min(32)];
+        let mut ip = [0x36u8; 64];
+        let mut op = [0x5Cu8; 64];
+        for (k, &b) in pass.iter().enumerate() {
+            ip[k] ^= b;
+            op[k] ^= b;
+        }
+        let mut ih = SHA1_H0;
+        let mut oh = SHA1_H0;
+        sha1_block(&mut ih, &ip);
+        sha1_block(&mut oh, &op);
+        let mut j = Self { ih, oh, pass: [0; 64], pass_len: pass.len() as u8, salt: [0; 32], salt_len: ssid.len() as u8, u: [0; 20], t: [0; 20], out: [0; 32], blk: 0, i: 0 };
+        j.pass[..pass.len()].copy_from_slice(pass);
+        j.salt[..ssid.len()].copy_from_slice(ssid);
+        j.next_block();
+        j
+    }
+
+    fn next_block(&mut self) {
+        self.blk += 1;
+        if self.blk > 2 {
+            return;
+        }
+        let n = usize::from(self.salt_len);
+        let mut s = [0u8; 36];
+        s[..n].copy_from_slice(&self.salt[..n]);
+        s[n..n + 4].copy_from_slice(&self.blk.to_be_bytes());
+        self.u = hmac_sha1(&self.pass[..usize::from(self.pass_len)], &s[..n + 4]);
+        self.t = self.u;
+        self.i = 1;
+    }
+
+    /// 20 바이트 메시지의 HMAC (미리 계산한 ipad·opad 상태에서 블록 하나씩)
+    fn hmac20(&self, m: &[u8; 20]) -> [u8; 20] {
+        let mut blk = [0u8; 64];
+        blk[20] = 0x80;
+        blk[62..64].copy_from_slice(&672u16.to_be_bytes()); // (64 + 20) × 8 비트
+        blk[..20].copy_from_slice(m);
+        let mut h = self.ih;
+        sha1_block(&mut h, &blk);
+        for k in 0..20 {
+            blk[k] = (h[k / 4] >> (24 - 8 * (k % 4))) as u8;
+        }
+        let mut h = self.oh;
+        sha1_block(&mut h, &blk);
+        let mut out = [0u8; 20];
+        for k in 0..20 {
+            out[k] = (h[k / 4] >> (24 - 8 * (k % 4))) as u8;
+        }
+        out
+    }
+
+    /// 최대 `n` 번 더 돈다. 다 됐으면 PMK.
+    pub fn run(&mut self, mut n: u32) -> Option<[u8; 32]> {
+        while self.blk <= 2 && n > 0 {
+            if self.i >= 4096 {
+                if self.blk == 1 {
+                    self.out[..20].copy_from_slice(&self.t);
+                } else {
+                    self.out[20..].copy_from_slice(&self.t[..12]);
+                }
+                self.next_block();
+                continue;
+            }
+            self.u = self.hmac20(&self.u);
+            for k in 0..20 {
+                self.t[k] ^= self.u[k];
+            }
+            self.i += 1;
+            n -= 1;
+        }
+        if self.blk == 2 && self.i >= 4096 {
+            self.out[20..].copy_from_slice(&self.t[..12]);
+            self.blk = 3;
+        }
+        (self.blk > 2).then_some(self.out)
+    }
 }
 
 /// PMK = PBKDF2-HMAC-SHA1(암호, SSID, 4096 회, 32 바이트) (`wpa_pmk`). SSID 는 최대 32 바이트.

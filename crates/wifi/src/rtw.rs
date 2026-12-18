@@ -1,5 +1,6 @@
-// made in Kim.T.W. 수정일 : 2026-12-08
-//! Realtek RTL8822CE(PCI 10EC:C822) 무선랜 드라이버 — 9.0.23 `uefi/rtwdet.c` 이식 (리눅스 rtw88 의 순서·값을 참고한 BSD-3-Clause 계열 코드, THIRD-PARTY-NOTICES 참조).
+// made in Kim.T.W. 수정일 : 2026-12-17
+//! Realtek rtw88 집안 무선랜 드라이버 (RTL8822CE 10EC:C822 · RTL8821CE 10EC:C821 · RTL8822BE 10EC:B822 · RTL8723DE 10EC:D723, 8822BE·8723DE 는 실제 칩 시험 전) — 9.0.23 `uefi/rtwdet.c` 이식 (리눅스 rtw88 의 순서·값을 참고한 BSD-3-Clause 계열 코드, THIRD-PARTY-NOTICES 참조).
+//! RTL8723DE 는 칩 안 CPU 가 8051 이라 펌웨어 올리기·큐 설정이 다르다 — 그 갈래는 `rtw_chan23d.rs`.
 //!
 //! 하드웨어는 [`Bus`] 뒤에 있어(BAR2 레지스터·DMA 영역·시계) 호스트에서 가짜 칩으로 시험하고, UEFI 에서는 `io-boot` 가 실제 MMIO·DMA 로 구현한다.
 //! 칩 켜기부터 접속까지 전부 `poll` 이 조금씩 진행한다(기다릴 일은 시계로 재고 돌아온다 — 한 번의 `poll` 이 몇 ms 이상 막는 곳은 RF 보정 한 곳뿐).
@@ -8,18 +9,27 @@
 //! `trxcfg` → `macinit` → PHY 표(조각조각) → 안테나 → RF 보정 → 채널 6·36·6 → 수신·송신 링 → 공존 → `Ready`.
 //! 그 뒤: 스캔(1~13번 채널을 돌며 probe request + 비콘 듣기), 인증·결합([`crate::dot11`]), 4-way 는 공통 계층([`crate::dev::WifiLink`])이 하고 데이터 프레임의 CCMP 는 이 드라이버가 소프트웨어로 한다.
 //!
-//! 이 판에 없는 것: 8821CE(채널 설정 `rtwchan21.inc` 미이식), 5 GHz 접속, 40/80 MHz, 절전. 실제 칩에서는 아직 한 번도 돌려 보지 못했다.
+//! **칩 표** [`CHIPS`]: 칩마다 다른 값(PCI 번호·이름·파일·전원 표·큐·퓨즈 위치)은 표 한 줄에 있고, 동작이 다른 몇 곳
+//! (MAC 초기화·PHY 앞뒤·RF 쓰기·RF 보정·채널·송신 전력·공존)만 [`Kind`] 로 가른다. 새 rtw88 칩은 표에 한 줄 + 다른 곳 몇 줄.
+//!
+//! 이 판에 없는 것: 5 GHz 접속, 40/80 MHz, 절전.
 
 use crate::dev::{AssocState, DevState, KeyInfo, WifiDev};
 use crate::dnote;
 use crate::dot11::{self, Ap, ApList};
 use crate::rtw_chan;
+use crate::rtw_chan21;
+use crate::rtw_chan2b;
 use crate::rtw_rfk::{self, RfkState};
 pub use crate::rtw_io::Bus;
 use crate::rtw_io::RegIo;
 use crate::wpa::{self, Aes128};
 
-/// 펌웨어·PHY 표 파일 (USB 의 `DRV\rtw8822c_fw.bin`·`DRV\rtw8822c_phy.bin`)
+// RTL8723DE 전용 (lib.rs 를 건드리지 않으려고 여기서 선언)
+#[path = "rtw_chan23d.rs"]
+mod rtw_chan23d;
+
+/// 펌웨어·PHY 표 파일 (USB 의 `DRV\` 아래, 이름은 칩 표의 `fw_file`·`phy_file`)
 #[derive(Clone, Copy, Default)]
 pub struct Files<'a> {
     pub fw: &'a [u8],
@@ -85,8 +95,9 @@ const PWR_ON: [(u16, u8, u8, u8); 23] = [
     (0x1064, 1, 0x02, 0x02),
 ];
 
-/// 송수신 큐 계획 (C `TrxPlan trx_8822c`: 전송 FIFO 2048 쪽 · 수신 FIFO 24576 B)
-struct TrxPlan {
+/// 송수신 큐 계획 (C `TrxPlan`: 전송 FIFO 쪽 수 · 수신 FIFO 바이트 …)
+#[derive(Clone, Copy, Debug)]
+pub struct TrxPlan {
     txff_pg: u32,
     rxff_bytes: u32,
     drv_pg: u32,
@@ -98,6 +109,185 @@ struct TrxPlan {
     gapq: u32,
 }
 const TRX_8822C: TrxPlan = TrxPlan { txff_pg: 2048, rxff_bytes: 24576, drv_pg: 16, csi_pg: 50, hq: 64, lq: 64, nq: 64, exq: 64, gapq: 1 };
+const TRX_8821C: TrxPlan = TrxPlan { txff_pg: 512, rxff_bytes: 16384, drv_pg: 8, csi_pg: 0, hq: 16, lq: 16, nq: 16, exq: 14, gapq: 1 };
+const TRX_8822B: TrxPlan = TrxPlan { txff_pg: 2048, rxff_bytes: 24576, drv_pg: 8, csi_pg: 0, hq: 64, lq: 64, nq: 64, exq: 64, gapq: 1 };
+/// 8723D (8051 칩): 값은 표에 적어 두지만 계산·쓰기는 `rtw_chan23d::trx_calc`·`trxcfg` 가 한다 (예약 = 드라이버 쪽만)
+const TRX_8723D: TrxPlan = TrxPlan {
+    txff_pg: rtw_chan23d::TXFF_PG,
+    rxff_bytes: rtw_chan23d::RXFF,
+    drv_pg: rtw_chan23d::RSVD_PG,
+    csi_pg: 0,
+    hq: rtw_chan23d::PG_HQ,
+    lq: rtw_chan23d::PG_LQ,
+    nq: rtw_chan23d::PG_NQ,
+    exq: rtw_chan23d::PG_EXQ,
+    gapq: rtw_chan23d::PG_GAPQ,
+};
+
+/// 전원 켜기 표 RTL8821CE (C `pwr_on_8821[]`, 리눅스 rtw8821c 의 PCI 순서: 카드 끔 → 준비 → 동작)
+const PWR_ON_8821: [(u16, u8, u8, u8); 18] = [
+    (0x0005, 1, 0x98, 0x00),
+    (0x0300, 1, 0xFF, 0x00),
+    (0x0301, 1, 0xFF, 0x00),
+    (0x0005, 1, 0x1C, 0x00),
+    (0x0075, 1, 0x01, 0x01),
+    (0x0006, 2, 0x02, 0x02),
+    (0x0075, 1, 0x01, 0x00),
+    (0x0006, 1, 0x01, 0x01),
+    (0x0005, 1, 0x80, 0x00),
+    (0x0005, 1, 0x18, 0x00),
+    (0x0005, 1, 0x01, 0x01),
+    (0x0005, 2, 0x01, 0x00),
+    (0x0020, 1, 0x08, 0x08),
+    (0x0074, 1, 0x20, 0x20),
+    (0x0022, 1, 0x02, 0x00),
+    (0x0062, 1, 0xE0, 0xE0),
+    (0x0061, 1, 0xE0, 0x00),
+    (0x007C, 1, 0x02, 0x00),
+];
+
+/// 전원 켜기 표 RTL8822BE (리눅스 rtw8822b `card_enable_flow_8822b` 의 PCI·공통 줄: 카드 끔 → 준비 → 동작)
+const PWR_ON_8822B: [(u16, u8, u8, u8); 22] = [
+    (0x0005, 1, 0x98, 0x00),
+    (0x0300, 1, 0xFF, 0x00),
+    (0x0301, 1, 0xFF, 0x00),
+    (0x0012, 1, 0x02, 0x00),
+    (0x0012, 1, 0x01, 0x01),
+    (0x0005, 1, 0x1C, 0x00),
+    (0x0075, 1, 0x01, 0x01),
+    (0x0006, 2, 0x02, 0x02),
+    (0x0075, 1, 0x01, 0x00),
+    (0x0006, 1, 0x01, 0x01),
+    (0x0005, 1, 0x80, 0x00),
+    (0x0005, 1, 0x18, 0x00),
+    (0x0005, 1, 0x01, 0x01),
+    (0x0005, 2, 0x01, 0x00),
+    (0x0020, 1, 0x08, 0x08),
+    (0x10A8, 1, 0xFF, 0x00),
+    (0x10A9, 1, 0xFF, 0xEF),
+    (0x10AA, 1, 0xFF, 0x0C),
+    (0x0029, 1, 0xFF, 0xF9),
+    (0x0024, 1, 0x04, 0x00),
+    (0x0074, 1, 0x20, 0x20),
+    (0x00AF, 1, 0x20, 0x20),
+];
+
+/// 칩 갈래 — 동작이 다른 곳만 이것으로 가른다
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// RTL8822C (2x2, RF 직접 접근 0x3C00/0x4C00, RF 보정 있음)
+    C8822,
+    /// RTL8821C (1x1, RF 읽기 0x2800 · 쓰기 SIPI 0xC90, RF 보정 없음)
+    C8821,
+    /// RTL8822B (2x2, RF 읽기 0x2800·0x2C00 · 쓰기 SIPI 0xC90·0xE90, PHY 표 조건을 켜기 때 고름, RF 보정 없음)
+    C8822B,
+    /// RTL8723D (1x1 2.4 GHz + 블루투스, 8051 CPU: 펌웨어를 레지스터 창으로 쪽마다 · 옛 큐 레지스터 · RF SIPI 0x840 · 송신 서술자 40 바이트)
+    C8723D,
+}
+
+/// 칩 표 한 줄: 칩마다 다른 값
+#[derive(Debug)]
+pub struct Chip {
+    /// PCI 장치 번호 (제조사는 [`VENDOR`])
+    pub device: u16,
+    pub name: &'static str,
+    /// 장치 목록에 보이는 이름
+    pub label: &'static str,
+    pub kind: Kind,
+    /// USB `DRV\` 아래 파일 이름
+    pub fw_file: &'static str,
+    pub phy_file: &'static str,
+    /// 펌웨어 머리말 첫 바이트 (0x22 = 8822, 0x21 = 8821, 0xD1 = 8723D 의 8051 머리 서명 0x23D1 아래 바이트)
+    pub fw_sig: u8,
+    /// PHY 표 파일의 구역 수 (8822C: MAC BB AGC 보정 RF-B RF-A = 6, 8821C·8723D: MAC BB AGC RF-A = 4, 8822B: MAC BB AGC RF-A RF-B = 5)
+    pub phy_secs: u32,
+    pub trx: TrxPlan,
+    pub pwr: &'static [(u16, u8, u8, u8)],
+    /// efuse 물리 크기 · 보호 영역 바이트 · 논리 지도 크기 · 논리 MAC 주소 위치
+    pub ef_phy_size: usize,
+    pub ef_protect: usize,
+    pub ef_log_size: usize,
+    pub ef_mac: usize,
+}
+
+/// Realtek PCI 제조사 번호
+pub const VENDOR: u16 = 0x10EC;
+
+/// **칩 표** — 새 rtw88 칩은 여기에 한 줄을 더하고, 동작이 다른 곳에 `Kind` 갈래를 더한다
+pub const CHIPS: [Chip; 4] = [
+    Chip {
+        device: 0xC822,
+        name: "Realtek RTL8822CE",
+        label: "Realtek RTL8822CE (Wi-Fi)",
+        kind: Kind::C8822,
+        fw_file: "DRV\\rtw8822c_fw.bin",
+        phy_file: "DRV\\rtw8822c_phy.bin",
+        fw_sig: 0x22,
+        phy_secs: 6,
+        trx: TRX_8822C,
+        pwr: &PWR_ON,
+        ef_phy_size: 512,
+        ef_protect: 124,
+        ef_log_size: 768,
+        ef_mac: 0x120,
+    },
+    Chip {
+        device: 0xC821,
+        name: "Realtek RTL8821CE",
+        label: "Realtek RTL8821CE (Wi-Fi)",
+        kind: Kind::C8821,
+        fw_file: "DRV\\rtw8821c_fw.bin",
+        phy_file: "DRV\\rtw8821c_phy.bin",
+        fw_sig: 0x21,
+        phy_secs: 4,
+        trx: TRX_8821C,
+        pwr: &PWR_ON_8821,
+        ef_phy_size: 512,
+        ef_protect: 96,
+        ef_log_size: 512,
+        ef_mac: 0xD0,
+    },
+    Chip {
+        device: 0xB822,
+        name: "Realtek RTL8822BE",
+        label: "Realtek RTL8822BE (Wi-Fi)",
+        kind: Kind::C8822B,
+        fw_file: "DRV\\rtw8822b_fw.bin",
+        phy_file: "DRV\\rtw8822b_phy.bin",
+        fw_sig: 0x22,
+        phy_secs: 5,
+        trx: TRX_8822B,
+        pwr: &PWR_ON_8822B,
+        ef_phy_size: 1024,
+        ef_protect: 96,
+        ef_log_size: 768,
+        ef_mac: 0xD0,
+    },
+    Chip {
+        device: 0xD723,
+        name: "Realtek RTL8723DE",
+        label: "Realtek RTL8723DE (Wi-Fi)",
+        kind: Kind::C8723D,
+        fw_file: "DRV\\rtw8723d_fw.bin",
+        phy_file: "DRV\\rtw8723d_phy.bin",
+        fw_sig: 0xD1,
+        phy_secs: 4,
+        trx: TRX_8723D,
+        pwr: &rtw_chan23d::PWR_ON,
+        ef_phy_size: 512,
+        ef_protect: 97, // 리눅스 ptct_efuse_size = 96 + 1
+        ef_log_size: 512,
+        ef_mac: 0xD0, // rtw8723xe_efuse.mac_addr
+    },
+];
+
+/// PCI 장치 번호로 칩 표 줄 찾기
+pub fn find_chip(vendor: u16, device: u16) -> Option<&'static Chip> {
+    if vendor != VENDOR {
+        return None;
+    }
+    CHIPS.iter().find(|c| c.device == device)
+}
 
 /// `trxcfg` 가 계산하는 값 (시험이 C 기준값 — 예약 110 · 경계 1938 · 공용 1681 · H2C 1986쪽 — 과 대조)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,10 +349,13 @@ fn le32(p: &[u8]) -> u32 {
     u32::from_le_bytes([p[0], p[1], p[2], p[3]])
 }
 
-/// RTL8822CE 드라이버
+/// rtw88 칩 드라이버 (어느 칩인지는 `chip`)
 pub struct Rtw<'a, B: Bus> {
     bus: B,
     files: Files<'a>,
+    chip: &'static Chip,
+    /// 8821C 채널 설정에 쓰는 CCK 송신 필터 기본값 (PHY 표 뒤 0xA24·0xA28·0xAAC)
+    ch_param: [u32; 3],
     state: DevState,
     stage: Stage,
     /// 이 시각(ms)이 되기 전에는 켜기 단계를 진행하지 않는다
@@ -182,17 +375,26 @@ pub struct Rtw<'a, B: Bus> {
     phy_phase: u8,
     phy_wr: u32,
     phy_rf: u32,
+    /// PHY 표 조건 (종류 4·5 줄): 지금 줄을 쓸지 · 이미 맞은 갈래가 있었는지 · 마지막 조건 머리
+    cond_on: bool,
+    cond_hit: bool,
+    cond_pos: u32,
     chan_i: u8,
     efa: u32,
     cut: u8,
     mm_n: u32,
     mm_first: u32,
-    ef_phy: [u8; 512],
+    ef_phy: [u8; 1024],
     ef_log: [u8; 768],
     xtal: u8,
     rfk: RfkState,
     /// RF 보정 오류를 켜기 실패로 본다(C 와 같음). 호스트 시험의 가짜 칩은 보정 준비 비트를 못 내므로 끈다
     rfk_strict: bool,
+    /// 8723D: 다음에 올릴 펌웨어 쪽 · MCUFWDL_EN 재시도 수 · LCK 앞 RF 0x18 값 · LCK 앞 0xD03
+    w51_page: u32,
+    w51_try: u8,
+    w51_lc: u32,
+    w51_ctx: u8,
     mac: [u8; 6],
     // 수신
     rp: u32,
@@ -241,10 +443,12 @@ pub struct Rtw<'a, B: Bus> {
 }
 
 impl<'a, B: Bus> Rtw<'a, B> {
-    pub fn new(bus: B, files: Files<'a>) -> Self {
+    pub fn new(bus: B, files: Files<'a>, chip: &'static Chip) -> Self {
         Self {
             bus,
             files,
+            chip,
+            ch_param: [0; 3],
             state: DevState::Off,
             stage: Stage::Power,
             wake: 0,
@@ -262,16 +466,23 @@ impl<'a, B: Bus> Rtw<'a, B> {
             phy_phase: 0,
             phy_wr: 0,
             phy_rf: 0,
+            cond_on: true,
+            cond_hit: false,
+            cond_pos: 0,
             chan_i: 0,
             efa: 0,
             cut: 0,
             mm_n: 0,
             mm_first: 0,
-            ef_phy: [0xFF; 512],
+            ef_phy: [0xFF; 1024],
             ef_log: [0xFF; 768],
             xtal: 0,
             rfk: RfkState::default(),
             rfk_strict: true,
+            w51_page: 0,
+            w51_try: 0,
+            w51_lc: 0,
+            w51_ctx: 0,
             mac: [0; 6],
             rp: 0,
             scr: [0; SCR],
@@ -321,6 +532,30 @@ impl<'a, B: Bus> Rtw<'a, B> {
 
     pub fn bus(&mut self) -> &mut B {
         &mut self.bus
+    }
+
+    /// 칩 표 줄
+    pub fn chip(&self) -> &'static Chip {
+        self.chip
+    }
+
+    fn is21(&self) -> bool {
+        self.chip.kind == Kind::C8821
+    }
+
+    /// 8821C·8822B 세대 (efuse LDO 0x37 · RF 쓰기 SIPI · RF 보정 없음 · PHY 상태 쪽 1 도 PWDB 같은 자리)
+    fn sipi_gen(&self) -> bool {
+        matches!(self.chip.kind, Kind::C8821 | Kind::C8822B)
+    }
+
+    /// 8723D (8051 CPU 칩)
+    fn is23d(&self) -> bool {
+        self.chip.kind == Kind::C8723D
+    }
+
+    /// 송신 서술자 크기 (리눅스 `tx_pkt_desc_sz`: 8723D 40, 나머지 48)
+    fn txd(&self) -> usize {
+        if self.is23d() { 40 } else { 48 }
     }
 
     /// RF 보정 오류를 켜기 실패로 볼지(기본 참 — C 와 같다)
@@ -406,10 +641,13 @@ impl<'a, B: Bus> Rtw<'a, B> {
             self.fail(FAIL_REGS, "mmio_all_FF");
             return;
         }
-        self.bus.w8(0x1C, 0); // rtw_mac_pre_system_cfg (PCIe): RSV_CTRL=0, HCI_OPT_CTRL |= BIT8
-        self.bus.set32(0x74, 0x100);
+        if self.is23d() {
+            rtw_chan23d::pre_system_cfg(&mut self.bus); // 8051 갈래: RSV_CTRL·LDO/SPS
+        } else if !self.is21() {
+            self.pre_system_cfg(); // 8822C·8822B: 리눅스처럼 전원 표 앞 (8821C 는 C 처럼 전원 표 뒤)
+        }
         let mut fail = None;
-        for (i, &(off, cmd, mask, val)) in PWR_ON.iter().enumerate() {
+        for (i, &(off, cmd, mask, val)) in self.chip.pwr.iter().enumerate() {
             let off = u32::from(off);
             if cmd == 1 {
                 let v = (self.bus.r8(off) & !mask) | (val & mask);
@@ -438,6 +676,12 @@ impl<'a, B: Bus> Rtw<'a, B> {
         self.stage = Stage::MacSys;
     }
 
+    /// rtw_mac_pre_system_cfg (PCIe): RSV_CTRL=0, HCI_OPT_CTRL |= BIT8
+    fn pre_system_cfg(&mut self) {
+        self.bus.w8(0x1C, 0);
+        self.bus.set32(0x74, 0x100);
+    }
+
     /// 2: MAC 시스템 설정(rtw_mac_init_system_cfg 순서)
     fn st_macsys(&mut self) {
         let (f0, fc, cr0) = (self.bus.r32(0xF0), self.bus.r32(0xFC), self.bus.r32(0x100));
@@ -445,8 +689,12 @@ impl<'a, B: Bus> Rtw<'a, B> {
         self.cut = ((f0 >> 12) & 0xF) as u8;
         // 펌웨어 머리말 검사
         let fw = self.files.fw;
+        if self.is23d() {
+            self.macsys_8051();
+            return;
+        }
         if fw.len() < 64 {
-            self.fail(FAIL_FWFILE, "no_file DRV\\rtw8822c_fw.bin");
+            self.fail(FAIL_FWFILE, self.chip.fw_file);
             return;
         }
         let (dm, im, mut em) = (le32(&fw[0x24..]), le32(&fw[0x30..]), le32(&fw[0x34..]));
@@ -455,14 +703,17 @@ impl<'a, B: Bus> Rtw<'a, B> {
             em = 0;
         }
         let real = 64 + dm as usize + 8 + im as usize + 8 + if em != 0 { em as usize + 8 } else { 0 };
-        let ok = fw[0] == 0x22 && fw[1] == 0x88 && real == fw.len();
+        let ok = fw[0] == self.chip.fw_sig && fw[1] == 0x88 && real == fw.len();
         dnote!(self.bus, "RTW.fw res={} size={:08x} calc={:08x} ver={:04x} sub={:02x} idx={:02x}", if ok { "ok" } else { "fail" }, fw.len(), real, u16::from(fw[4]) | u16::from(fw[5]) << 8, fw[6], fw[7]);
         if !ok {
             self.fail(FAIL_FWFILE, "bad_header_or_size");
             return;
         }
+        if self.is21() {
+            self.pre_system_cfg();
+        }
         self.bus.set32(0x1080, 0x10000 | 0x100); // WL_PLATFORM_RST | DDMA_EN
-        self.bus.set8(0x03, 0xD8); // SYS_FUNC_EN+1 |= sys_func_en(8822C)
+        self.bus.set8(0x03, 0xD8); // SYS_FUNC_EN+1 |= sys_func_en (8822C·8821C 같음)
         let v = (self.bus.r8(0x1103) & 0xF0) | 0x0C; // CR_EXT+3
         self.bus.w8(0x1103, v);
         let v = self.bus.r32(0x80);
@@ -476,15 +727,45 @@ impl<'a, B: Bus> Rtw<'a, B> {
         self.stage = Stage::Efuse;
     }
 
-    /// 3: 물리 efuse 512 바이트를 읽고(한 걸음 64 바이트) 논리 지도로 푼다
+    /// 2 (8723D): 8051 펌웨어 머리말 검사 + `__rtw_mac_init_system_cfg_legacy`
+    fn macsys_8051(&mut self) {
+        let fw = self.files.fw;
+        if fw.is_empty() {
+            self.fail(FAIL_FWFILE, self.chip.fw_file);
+            return;
+        }
+        let (ok, size_ok) = rtw_chan23d::fw_header_ok(fw);
+        let ok = ok && fw[0] == self.chip.fw_sig;
+        let h = |i: usize| fw.get(i).copied().unwrap_or(0);
+        dnote!(self.bus, "RTW.fw res={} chip=8723D size={:08x} body={:08x} sizefield={} ver={:04x} sub={:02x}.{:02x}", if ok { "ok" } else { "fail" }, fw.len(), fw.len().saturating_sub(rtw_chan23d::FW_HDR), if size_ok { "ok" } else { "differs" }, u16::from(h(4)) | u16::from(h(5)) << 8, h(6), h(7));
+        if !ok {
+            self.fail(FAIL_FWFILE, "bad_header_or_size");
+            return;
+        }
+        rtw_chan23d::init_system_cfg(&mut self.bus);
+        self.after_ms(5);
+        self.efa = 0;
+        self.stage = Stage::Efuse;
+    }
+
+    /// 3: 물리 efuse(512 바이트, 8822B 는 1024)를 읽고(한 걸음 64 바이트) 논리 지도로 푼다
     fn st_efuse(&mut self) {
         if self.efa == 0 {
             self.ef_log = [0xFF; 768];
-            self.bus.clr32(0x34, 3 << 8); // 뱅크 0 (WiFi)
-            self.bus.clr8(0x29, 1); // 2.5V LDO 끄기
+            if self.is23d() {
+                rtw_chan23d::efuse_grant(&mut self.bus); // 8723x: 접근 허용 + ELDR·로더 시계
+            } else if self.sipi_gen() {
+                self.bus.w8(0xCF, 0x69); // 8821C·8822B: efuse 접근 허용
+                self.bus.clr32(0x34, 3 << 8); // 뱅크 0 (WiFi)
+                self.bus.clr8(0x37, 0x80); // 2.5V LDO 끄기
+            } else {
+                self.bus.clr32(0x34, 3 << 8); // 뱅크 0 (WiFi)
+                self.bus.clr8(0x29, 1); // 2.5V LDO 끄기
+            }
         }
         let mut ctl = self.bus.r32(0x30);
-        let end = (self.efa + 64).min(512);
+        let psize = self.chip.ef_phy_size as u32;
+        let end = (self.efa + 64).min(psize);
         while self.efa < end {
             let a = self.efa;
             ctl &= !(0xFF | (0x3FF << 8));
@@ -500,6 +781,9 @@ impl<'a, B: Bus> Rtw<'a, B> {
                 }
             }
             if !ok {
+                if self.sipi_gen() || self.is23d() {
+                    self.bus.w8(0xCF, 0);
+                }
                 dnote!(self.bus, "RTW.efuse res=fail why=timeout addr={:04x}", a);
                 self.fail(FAIL_EFUSE, "timeout");
                 return;
@@ -507,18 +791,27 @@ impl<'a, B: Bus> Rtw<'a, B> {
             self.ef_phy[a as usize] = ctl as u8;
             self.efa += 1;
         }
-        if self.efa < 512 {
+        if self.efa < psize {
             return;
         }
-        let (used, err) = efuse_decode(&self.ef_phy, &mut self.ef_log, 512 - 124);
+        if self.sipi_gen() || self.is23d() {
+            self.bus.w8(0xCF, 0); // 접근 허용 끄기
+        }
+        let ps = self.chip.ef_phy_size;
+        let (used, err) = efuse_decode(&self.ef_phy[..ps], &mut self.ef_log, ps - self.chip.ef_protect, self.chip.ef_log_size);
         let ef = &self.ef_log;
         self.xtal = ef[0xB9];
-        self.mac.copy_from_slice(&ef[0x120..0x126]);
+        let ma = self.chip.ef_mac;
+        self.mac.copy_from_slice(&ef[ma..ma + 6]);
         let mac = self.mac;
         dnote!(self.bus, "RTW.efuse res={} phyused={:03x} rtlid={:04x} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} rfe={:02x} board={:02x} xtal={:02x} plan={:02x}", if err { "fail" } else { "ok" }, used, u16::from(self.ef_log[0]) | u16::from(self.ef_log[1]) << 8, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], self.ef_log[0xCA], self.ef_log[0xC1], self.xtal, self.ef_log[0xB8]);
         if err {
             self.fail(FAIL_EFUSE, "decode");
             return;
+        }
+        if self.is23d() {
+            // 8723D 는 블루투스 안테나 설정(0xC3)·보드(0xC1)·AFE(0x04)를 쓴다 (리눅스는 RFE 를 늘 0 으로 본다)
+            dnote!(self.bus, "RTW.efuse23d bt={:02x} board={:02x} afe={:02x}", self.ef_log[0xC3], self.ef_log[0xC1], self.ef_log[0x04]);
         }
         self.stage = Stage::Ring;
     }
@@ -557,6 +850,10 @@ impl<'a, B: Bus> Rtw<'a, B> {
 
     /// 5: 펌웨어 올리기 준비(칩 CPU 멈춤·큐 임시 설정·플랫폼 리셋·MCUFWDL_EN)
     fn st_fw_start(&mut self) {
+        if self.is23d() {
+            self.fw51_start();
+            return;
+        }
         let fw = self.files.fw;
         let (dm, im, mut em) = (le32(&fw[0x24..]) + 8, le32(&fw[0x30..]) + 8, le32(&fw[0x34..]));
         em = if fw[0x18] & 0x10 == 0 { 0 } else { em + 8 };
@@ -645,6 +942,10 @@ impl<'a, B: Bus> Rtw<'a, B> {
 
     /// 6: 펌웨어 한 덩어리(최대 4096 바이트)를 칩 메모리로 (C `dl_seg` 의 반복 한 번)
     fn st_fw_chunk(&mut self) {
+        if self.is23d() {
+            self.fw51_chunk();
+            return;
+        }
         let fw = self.files.fw;
         while self.fseg < 3 && self.fw_segs[self.fseg].1 == 0 {
             self.fseg += 1;
@@ -746,6 +1047,10 @@ impl<'a, B: Bus> Rtw<'a, B> {
 
     /// 7: 펌웨어 준비 확인(최대 1 초)
     fn st_fw_ready(&mut self) {
+        if self.is23d() {
+            self.fw51_ready();
+            return;
+        }
         let v = self.bus.r32(0x80);
         let want = 0x8000 | 0x4000 | 0x08 | 0x20 | 0x50;
         if v & 0xCFFF == want {
@@ -764,13 +1069,89 @@ impl<'a, B: Bus> Rtw<'a, B> {
         self.after_ms(1);
     }
 
+    /// 5 (8723D): `en_download_firmware_legacy(true)` — CPU 껐다 켜고 MCUFWDL_EN 이 읽힐 때까지 (20 ms 씩 최대 10 번, 리눅스처럼 안 돼도 계속)
+    fn fw51_start(&mut self) {
+        let ok = if self.w51_try == 0 {
+            rtw_chan23d::dl_enable(&mut self.bus)
+        } else {
+            self.bus.set8(0x80, 1);
+            self.bus.r8(0x80) & 1 != 0
+        };
+        if !ok && self.w51_try < 10 {
+            self.w51_try += 1;
+            self.after_ms(20);
+            return;
+        }
+        let r80 = self.bus.r32(0x80);
+        dnote!(self.bus, "RTW.dl0 res={} chip=8723D try={} r80={:08x}", if ok { "ok" } else { "warn" }, self.w51_try, r80);
+        rtw_chan23d::dl_begin(&mut self.bus);
+        self.w51_page = 0;
+        self.w51_try = 0;
+        self.stage = Stage::FwChunk;
+    }
+
+    /// 6 (8723D): 한 걸음에 한 쪽(4 KiB = 레지스터 쓰기 1024 번)씩, 다 쓰면 FWDL_CHK_RPT 를 50 ms 까지 기다린다
+    fn fw51_chunk(&mut self) {
+        let body = &self.files.fw[rtw_chan23d::FW_HDR..];
+        let pages = body.len().div_ceil(rtw_chan23d::FW_PAGE) as u32;
+        if self.w51_page < pages {
+            let s = self.w51_page as usize * rtw_chan23d::FW_PAGE;
+            let e = (s + rtw_chan23d::FW_PAGE).min(body.len());
+            rtw_chan23d::write_page(&mut self.bus, self.w51_page, &body[s..e]);
+            self.w51_page += 1;
+            if self.w51_page == pages {
+                self.deadline = self.bus.ms().wrapping_add(50);
+            }
+            return;
+        }
+        if rtw_chan23d::chk_rpt(&mut self.bus) {
+            let r80 = self.bus.r32(0x80);
+            dnote!(self.bus, "RTW.dl res=ok chip=8723D pages={} len={:08x} r80={:08x}", pages, body.len(), r80);
+            rtw_chan23d::dl_finish(&mut self.bus);
+            self.deadline = self.bus.ms().wrapping_add(200);
+            self.stage = Stage::FwReady;
+            return;
+        }
+        if (self.bus.ms().wrapping_sub(self.deadline) as i32) >= 0 {
+            let r80 = self.bus.r32(0x80);
+            dnote!(self.bus, "RTW.dl res=fail chip=8723D why=chk_rpt r80={:08x}", r80);
+            self.bus.clr8(0x80, 1);
+            self.fw_why = "chk_rpt";
+            self.fail(FAIL_FWDL, "chk_rpt");
+            return;
+        }
+        self.after_ms(1);
+    }
+
+    /// 7 (8723D): `download_firmware_validate_legacy` — FW_READY_LEGACY(0xC6) 를 200 ms 까지
+    fn fw51_ready(&mut self) {
+        if rtw_chan23d::fw_ready(&mut self.bus) {
+            let (r80, rfd) = (self.bus.r32(0x80), self.bus.r8(0xFD));
+            dnote!(self.bus, "RTW.fwrdy res=ok chip=8723D r80={:08x} rFD={:02x}", r80, rfd);
+            self.stage = Stage::Mac;
+            return;
+        }
+        if (self.bus.ms().wrapping_sub(self.deadline) as i32) >= 0 {
+            let v = self.bus.r32(0x80);
+            dnote!(self.bus, "RTW.fwrdy res=fail chip=8723D r80={:08x}", v);
+            self.fail(FAIL_FWRDY, "not_ready");
+            return;
+        }
+        self.after_ms(1);
+    }
+
     /// 8: 송수신 큐 설정(trxcfg) + MAC 초기화(macinit)
     fn st_mac(&mut self) {
-        if !self.trxcfg() {
+        let ok = if self.is23d() { rtw_chan23d::trxcfg(&mut self.bus) } else { self.trxcfg() };
+        if !ok {
             self.fail(FAIL_TRX, "trxcfg");
             return;
         }
-        self.macinit();
+        match self.chip.kind {
+            Kind::C8822 => self.macinit(),
+            Kind::C8821 | Kind::C8822B => self.macinit_8821c(),
+            Kind::C8723D => rtw_chan23d::mac_init(&mut self.bus),
+        }
         self.phy_sct = 0;
         self.phy_i = 0;
         self.phy_phase = 0;
@@ -779,10 +1160,10 @@ impl<'a, B: Bus> Rtw<'a, B> {
         self.stage = Stage::Phy;
     }
 
-    /// `rtw_trxcfg` (8822C): 값은 [`trx_calc`] 로 계산
+    /// `rtw_trxcfg`: 값은 칩 표의 큐 계획으로 [`trx_calc`] 가 계산
     pub fn trxcfg(&mut self) -> bool {
-        let pl = &TRX_8822C;
-        let c = trx_calc(pl);
+        let pl = self.chip.trx;
+        let c = trx_calc(&pl);
         self.bus.w16(0x10C, 0xC5A0); // TXDMA_PQ_MAP
         self.bus.w8(0x100, 0);
         self.bus.w8(0x100, 0xFF); // CR: 송수신 엔진 켜기
@@ -940,16 +1321,81 @@ impl<'a, B: Bus> Rtw<'a, B> {
         dnote!(self.bus, "RTW.mac2 res=ok cut={} mismatch={:02x} first={:04x} r608={:08x} r1610={:04x} r1612={:04x} r420={:02x} r550={:02x} r100={:08x}", self.cut, self.mm_n, self.mm_first, r608, r1610, r1612, r420, r550, r100);
     }
 
-    /// 9: PHY 표 올리기(조각조각). 파일 형식: "RTWP" · u32 · 구역 수 `ns`(=6) · 구역별 개수 · 레코드(주소+종류<<28, 값)
+    /// `rtw_macinit_8821c` (rtw8821c_mac_init + rtw_drv_info_cfg). 8822C 와 다른 값: 프로토콜 0x4C8, SIFS 0x514, 수신 필터1 0x6A2, ACK 시간 0x639 등
+    /// 8822B 도 이것 (`rtw8822b_mac_init` 와 다른 곳: PRE_TX_CMD 끔이 있고, PRECNT·INIRTS·ACKTO_CCK·TRXPTCL_CTL_H 가 없음)
+    pub fn macinit_8821c(&mut self) {
+        let b2 = self.chip.kind == Kind::C8822B;
+        self.mm_n = 0;
+        // 프로토콜
+        if b2 {
+            self.bus.clr8(0x04BC, 0x40); // SW_AMPDU_BURST_MODE_CTRL: PRE_TX_CMD 끔
+        }
+        self.w8c(0x0455, 0x70); // AMPDU_MAX_TIME_V1
+        self.bus.set8(0x045E, 0x04); // TX_HANG_CTRL: EN_EOF_V1
+        if !b2 {
+            self.w8c(0x04E5, 0xE4); // PRECNT_CTRL
+            self.w8c(0x04E6, 0x09);
+        }
+        self.w32c(0x04C8, 0x2008_08FF); // PROT_MODE_CTRL
+        self.w16c(0x04CE, 0x0801); // BAR_MODE_CTRL+2
+        self.w8c(0x1448, 0x06); // FAST_EDCA VO/VI/BE/BK
+        self.w8c(0x144A, 0x06);
+        self.w8c(0x144C, 0x06);
+        self.w8c(0x144E, 0x06);
+        if !b2 {
+            self.bus.set8(0x0480, 0x20); // INIRTS_RATE_SEL
+        }
+        // EDCA
+        self.bus.clr8(0x05B4, 0x70); // TIMER0_SRC_SEL
+        self.w16c(0x0522, 0x0000); // TXPAUSE
+        self.w8c(0x051B, 0x09); // SLOT
+        self.w8c(0x0512, 0x19); // PIFS
+        self.w32c(0x0514, 0x1010_0E0A); // SIFS
+        self.w16c(0x0502, 0x0186); // EDCA VO/VI TXOP 한도
+        self.w16c(0x0506, 0x03BC);
+        self.w32c(0x0544, 0x001B_0005); // RD_NAV_NXT
+        self.w16c(0x055E, 0x3030); // RXTSF_OFFSET_CCK
+        self.bus.set8(0x0550, 0x08); // BCN_CTRL: EN_BCN_FUNCTION
+        self.w32c(0x0540, 0x0000_6404); // TBTT_PROHIBIT
+        self.w8c(0x0558, 0x04); // DRVERLYINT
+        self.w8c(0x0559, 0x02); // BCNDMATIM
+        self.bus.clr8(0x0521, 0x10); // SIFS_BK_EN 해제
+        // WMAC
+        self.w16c(0x06A0, 0xFFFF); // RXFLTMAP0/1/2
+        self.w16c(0x06A2, 0x0FFF);
+        self.w16c(0x06A4, 0xFFFF);
+        self.w32c(0x0608, 0xE400_220E); // RCR
+        self.w8c(0x060C, 0x18); // RX_PKT_LIMIT
+        self.w8c(0x0606, 0x30); // TCR+2, TCR+1
+        self.w8c(0x0605, 0x30);
+        if !b2 {
+            self.w8c(0x0639, 0x40); // ACKTO_CCK
+            self.bus.set8(0x066C, 0x02); // WMAC_TRXPTCL_CTL_H
+        }
+        self.bus.set8(0x0718, 0x40); // DIS_CHK_VHTSIGB_CRC
+        self.w32c(0x07D8, 0xB081_0041); // WMAC_OPTION_FUNCTION+8
+        self.w8c(0x07D4, 0x98); // WMAC_OPTION_FUNCTION+4
+        // rtw_drv_info_cfg (칩 공통)
+        self.bus.w8(0x60F, 4);
+        let v = (self.bus.r8(0x115) & 0xF0) | 0xF;
+        self.bus.w8(0x115, v);
+        self.bus.set32(0x608, 0x1000_0000);
+        self.bus.clr32(0x7D4, (1 << 8) | (1 << 9));
+        let (r608, r4c8, r514, r6a2, r550, r100) = (self.bus.r32(0x608), self.bus.r32(0x4C8), self.bus.r32(0x514), self.bus.r16(0x6A2), self.bus.r8(0x550), self.bus.r32(0x100));
+        dnote!(self.bus, "RTW.mac2 res=ok chip={} mismatch={:02x} first={:04x} r608={:08x} r4C8={:08x} r514={:08x} r6A2={:04x} r550={:02x} r100={:08x}", if b2 { "8822B" } else { "8821C" }, self.mm_n, self.mm_first, r608, r4c8, r514, r6a2, r550, r100);
+    }
+
+    /// 9: PHY 표 올리기(조각조각). 파일 형식: "RTWP" · u32 · 구역 수 `ns`(칩 표 `phy_secs`) · 구역별 개수 · 레코드(주소+종류<<28, 값).
+    /// 종류 0 = 32비트 · 1 = 8비트 · 2 = RF · 3 = 기다림 · 4 = 조건 머리 · 5 = 조건 검사 (4·5 는 8822B 표처럼 RFE 마다 다른 줄을 켜기 때 고를 때. 만드는 도구: `rust/tools/wifi_ref/genphy_rtw88.py`)
     fn st_phy(&mut self) {
         let t = self.files.phy;
         if self.phy_phase == 0 {
             if t.len() < 12 || &t[0..4] != b"RTWP" {
-                self.fail(FAIL_PHY, "no_file DRV\\rtw8822c_phy.bin");
+                self.fail(FAIL_PHY, self.chip.phy_file);
                 return;
             }
             let ns = le32(&t[8..]);
-            if ns != 6 || t.len() < 12 + 4 * ns as usize {
+            if ns != self.chip.phy_secs || t.len() < 12 + 4 * ns as usize {
                 self.fail(FAIL_PHY, "bad_header");
                 return;
             }
@@ -959,14 +1405,86 @@ impl<'a, B: Bus> Rtw<'a, B> {
                 return;
             }
             self.phy_off = 12 + 4 * ns as usize;
-            // rtw8822c_phy_set_param 앞부분: BB/RF 전원, 낮은 속도 DPD 끄기, 고주파 준비
-            self.bus.set8(0x02, 3);
-            self.bus.set8(0x1F, 7);
-            self.bus.set32(0xEC, 0x0700_0000);
-            let v = (self.bus.r32(0xA70) & !0x3FF) | 0x3FF;
-            self.bus.w32(0xA70, v);
-            self.hf_init(true);
+            match self.chip.kind {
+                Kind::C8822 => {
+                    // rtw8822c_phy_set_param 앞부분: BB/RF 전원, 낮은 속도 DPD 끄기, 고주파 준비
+                    self.bus.set8(0x02, 3);
+                    self.bus.set8(0x1F, 7);
+                    self.bus.set32(0xEC, 0x0700_0000);
+                    let v = (self.bus.r32(0xA70) & !0x3FF) | 0x3FF;
+                    self.bus.w32(0xA70, v);
+                    self.hf_init(true);
+                }
+                Kind::C8821 => {
+                    // rtw8821c_phy_set_param 앞부분: FEN_PCIEA, BB 리셋 토글, RF 켜기, RX_PSEL_RST 해제
+                    let mut v = self.bus.r8(0x02) | 0x40;
+                    self.bus.w8(0x02, v);
+                    v |= 3;
+                    self.bus.w8(0x02, v);
+                    v &= !3;
+                    self.bus.w8(0x02, v);
+                    v |= 3;
+                    self.bus.w8(0x02, v);
+                    self.bus.w8(0x1F, 7);
+                    self.bus.delay_us(10);
+                    self.bus.w8(0xEF, 7);
+                    self.bus.delay_us(10);
+                    self.bus.clr32(0x808, (1 << 28) | (1 << 29));
+                }
+                Kind::C8822B => rtw_chan2b::phy_pre(&mut self.bus),
+                Kind::C8723D => rtw_chan23d::phy_pre(&mut self.bus),
+            }
             self.phy_phase = 1;
+            return;
+        }
+        if self.phy_phase == 2 && self.is23d() {
+            // rtw8723d_phy_set_param 뒷부분 + LCK 시작 (끝은 시계로 10 ms 마다, 최대 1 초 — 리눅스처럼 못 끝나도 계속)
+            rtw_chan23d::phy_post(&mut self.bus, self.xtal, self.ef_log[0x04]);
+            let (lc, ctx) = rtw_chan23d::lck_start(&mut self.bus);
+            self.w51_lc = lc;
+            self.w51_ctx = ctx;
+            self.deadline = self.bus.ms().wrapping_add(1000);
+            self.phy_phase = 4;
+            return;
+        }
+        if self.phy_phase == 4 {
+            let done = rtw_chan23d::lck_done(&mut self.bus);
+            let late = (self.bus.ms().wrapping_sub(self.deadline) as i32) >= 0;
+            if !done && !late {
+                self.after_ms(10);
+                return;
+            }
+            rtw_chan23d::lck_end(&mut self.bus, self.w51_lc, self.w51_ctx);
+            let (r2c, r800, rc50, r948) = (self.bus.r32(0x2C), self.bus.r32(0x800), self.bus.r32(0xC50), self.bus.r32(0x948));
+            dnote!(self.bus, "RTW.phy res=ok chip=8723D wr={:05x} rf={:05x} xtal={:02x} lck={} lc={:05x} r2c={:08x} r800={:08x} rc50={:08x} r948={:08x}", self.phy_wr, self.phy_rf, self.xtal, if done { "ok" } else { "timeout" }, self.w51_lc, r2c, r800, rc50, r948);
+            self.phy_phase = 3;
+            self.stage = Stage::Rfk;
+            return;
+        }
+        if self.phy_phase == 2 && self.is21() {
+            // rtw8821c_phy_set_param 뒷부분: 수정 발진기 용량, CCK 설정, RX_PSEL 복구
+            let cap = u32::from(self.xtal & 0x3F);
+            let v = (self.bus.r32(0x24) & !0x7E00_0000) | (cap << 25);
+            self.bus.w32(0x24, v);
+            let v = (self.bus.r32(0x28) & !0x7E) | (cap << 1);
+            self.bus.w32(0x28, v);
+            self.bus.clr32(0xA2C, (1 << 18) | (1 << 22));
+            self.bus.set32(0x808, (1 << 28) | (1 << 29));
+            // 채널 설정이 쓰는 CCK 송신 필터 기본값 (리눅스 phy_set_param 끝에서 읽는 값)
+            self.ch_param = [self.bus.r32(0xA24), self.bus.r32(0xA28), self.bus.r32(0xAAC)];
+            let (r808, r24, r28, ra2c) = (self.bus.r32(0x808), self.bus.r32(0x24), self.bus.r32(0x28), self.bus.r32(0xA2C));
+            dnote!(self.bus, "RTW.phy res=ok chip=8821C wr={:05x} rf={:05x} xtal={:02x} r808={:08x} r24={:08x} r28={:08x} ra2c={:08x}", self.phy_wr, self.phy_rf, self.xtal, r808, r24, r28, ra2c);
+            self.phy_phase = 3;
+            self.stage = Stage::Rfk;
+            return;
+        }
+        if self.phy_phase == 2 && self.chip.kind == Kind::C8822B {
+            let p = self.chan2b();
+            rtw_chan2b::phy_post(&mut self.bus, self.xtal, &p);
+            let (r808, r80c, r24, rcb0) = (self.bus.r32(0x808), self.bus.r32(0x80C), self.bus.r32(0x24), self.bus.r32(0xCB0));
+            dnote!(self.bus, "RTW.phy res=ok chip=8822B wr={:05x} rf={:05x} xtal={:02x} cut={:x} rfe={:02x} r808={:08x} r80c={:08x} r24={:08x} rcb0={:08x}", self.phy_wr, self.phy_rf, self.xtal, self.cut, self.ef_log[0xCA], r808, r80c, r24, rcb0);
+            self.phy_phase = 3;
+            self.stage = Stage::Rfk;
             return;
         }
         if self.phy_phase == 2 {
@@ -983,9 +1501,15 @@ impl<'a, B: Bus> Rtw<'a, B> {
         }
         // 재생: 한 걸음에 최대 400 레코드
         let mut budget = 400;
-        while self.phy_sct < 6 {
+        let kind = self.chip.kind;
+        while self.phy_sct < self.chip.phy_secs {
             let cnt = le32(&t[12 + 4 * self.phy_sct as usize..]);
-            if self.phy_i == 0 && self.phy_sct == 3 {
+            if self.phy_i == 0 {
+                // 구역마다 조건 상태 처음부터 (리눅스는 표마다 따로 푼다)
+                self.cond_on = true;
+                self.cond_hit = false;
+            }
+            if self.phy_i == 0 && self.phy_sct == 3 && kind == Kind::C8822 {
                 // rtw_load_rfk_table 앞 준비
                 self.bus.set32(0x1E24, 1 << 17);
                 self.bus.set32(0x1CD0, (1 << 28) | (1 << 29) | (1 << 30));
@@ -1000,7 +1524,33 @@ impl<'a, B: Bus> Rtw<'a, B> {
                 let d = le32(&t[self.phy_off + 4..]);
                 self.phy_off += 8;
                 self.phy_i += 1;
-                match a >> 28 {
+                let k = a >> 28;
+                if k == 4 {
+                    // 조건 머리 (리눅스 rtw_parse_tbl_phy_cond: 3 = ENDIF, 2 = ELSE, 그 밖 = IF·ELIF 조건)
+                    match (d >> 28) & 3 {
+                        3 => {
+                            self.cond_on = true;
+                            self.cond_hit = false;
+                        }
+                        2 => self.cond_on = !self.cond_hit,
+                        _ => self.cond_pos = d,
+                    }
+                    continue;
+                }
+                if k == 5 {
+                    // 조건 검사: 앞에서 맞은 갈래가 없을 때만 이 칩 값과 대조
+                    if self.cond_hit {
+                        self.cond_on = false;
+                    } else {
+                        self.cond_on = self.cond_ok(self.cond_pos);
+                        self.cond_hit = self.cond_on;
+                    }
+                    continue;
+                }
+                if !self.cond_on {
+                    continue;
+                }
+                match k {
                     0 => {
                         self.bus.w32(a & 0xFFFF, d);
                         self.phy_wr += 1;
@@ -1008,6 +1558,20 @@ impl<'a, B: Bus> Rtw<'a, B> {
                     1 => {
                         self.bus.w8(a & 0xFFFF, d as u8);
                         self.phy_wr += 1;
+                    }
+                    2 if kind != Kind::C8822 => {
+                        // 8821C·8822B: 모든 주소를 SIPI 로 (8821C 는 경로 A 만, 8822B 는 구역 3 = A · 4 = B)
+                        let ad = a & 0xFF;
+                        let sipi = if kind == Kind::C8723D {
+                            0x840 // 8723D: rf_sipi_addr 경로 A
+                        } else if self.phy_sct == 4 {
+                            0xE90
+                        } else {
+                            0xC90
+                        };
+                        self.bus.w32(sipi, ((ad << 20) | (d & 0xF_FFFF)) & 0x0FFF_FFFF);
+                        self.bus.delay_us(13);
+                        self.phy_rf += 1;
                     }
                     2 => {
                         let ad = a & 0xFF;
@@ -1039,6 +1603,16 @@ impl<'a, B: Bus> Rtw<'a, B> {
         self.phy_phase = 2;
     }
 
+    /// 조건 줄이 이 칩에 맞는지 (리눅스 check_positive: 컷·패키지·접속 방식은 적혀 있을 때만, RFE 는 늘 같아야)
+    fn cond_ok(&self, c: u32) -> bool {
+        let cut = if self.cut != 0 { u32::from(self.cut) } else { 15 };
+        // 패키지 0 → 15, PCIe = 1. 8723D 는 리눅스 __rtw8723x_read_efuse 가 rfe_option 을 늘 0 으로 둔다
+        let rfe = if self.is23d() { 0 } else { u32::from(self.ef_log[0xCA]) };
+        let (pkg, intf) = (15, 1);
+        let (cc, cp, ci) = ((c >> 24) & 15, (c >> 12) & 15, (c >> 8) & 15);
+        !(cc != 0 && cc != cut || cp != 0 && cp != pkg || ci != 0 && ci != intf) && c & 0xFF == rfe
+    }
+
     /// 8822C 전용: PHY 표 앞뒤의 고주파 준비
     fn hf_init(&mut self, pre: bool) {
         self.bus.set32(0x180C, 3);
@@ -1054,9 +1628,17 @@ impl<'a, B: Bus> Rtw<'a, B> {
 
     /// 10: 안테나 경로 설정 + RF 초기화(DAC 보정 등, 수십~백여 ms 막는다)
     fn st_rfk(&mut self) {
+        if self.sipi_gen() || self.is23d() {
+            // 8723D: IQK(rtw8723d_phy_calibration)는 리눅스도 접속할 때 하는 선택 보정이라 아직 안 함
+            // 8821C: C 와 같이 안테나 설정·RF 보정 없이 채널로 (1x1). 8822B: 안테나는 PHY 뒤에 했고, IQK(펌웨어 명령)는 아직 안 함
+            self.chan_i = 0;
+            self.stage = Stage::Chan;
+            return;
+        }
         let _ = rtw_chan::trx_mode(&mut self.bus);
         let path_num = if (self.bus.r32(0xF0) >> 27) & 1 != 0 { 2 } else { 1 };
-        let ok = rtw_rfk::rf_init(&mut self.bus, &self.ef_phy, path_num, &mut self.rfk);
+        let ef: &[u8; 512] = self.ef_phy.first_chunk().unwrap_or(&[0xFF; 512]);
+        let ok = rtw_rfk::rf_init(&mut self.bus, ef, path_num, &mut self.rfk);
         if !ok && self.rfk_strict {
             self.fail(FAIL_RFK, "rf_init");
             return;
@@ -1068,12 +1650,30 @@ impl<'a, B: Bus> Rtw<'a, B> {
     /// 11: 채널 6 → 36 → 6 설정(RF 0x18 읽기로 확인)
     fn st_chan(&mut self) {
         const CHS: [u8; 3] = [6, 36, 6];
-        let ch = CHS[usize::from(self.chan_i)];
-        rtw_chan::set_channel(&mut self.bus, ch);
-        let (a, b) = (self.bus.rf_read(0, 0x18, 0xfffff), self.bus.rf_read(1, 0x18, 0xfffff));
-        dnote!(self.bus, "RTW.chan res=ok ch={:02x} rf18A={:05x} rf18B={:05x}", ch, a, b);
+        // 8723D 는 2.4 GHz 만이라 6 번 한 번
+        let chs: &[u8] = if self.is23d() { &CHS[..1] } else { &CHS };
+        let ch = chs[usize::from(self.chan_i)];
+        if self.is23d() {
+            rtw_chan23d::set_channel(&mut self.bus, ch);
+            let (a, b, r954, ra24) = (rtw_chan23d::rf_read(&mut self.bus, 0, 0x18, 0xfffff), rtw_chan23d::rf_read(&mut self.bus, 1, 0x18, 0xfffff), self.bus.r32(0x954), self.bus.r32(0xA24));
+            dnote!(self.bus, "RTW.chan res=ok chip=8723D ch={:02x} rf18A={:05x} rf18B={:05x} r954={:08x} ra24={:08x}", ch, a, b, r954, ra24);
+        } else if self.is21() {
+            let p = self.chan21();
+            rtw_chan21::set_channel(&mut self.bus, ch, &p);
+            let (a, r808, rcb8, rc1c) = (rtw_chan21::rf_read(&mut self.bus, 0x18, 0xfffff), self.bus.r32(0x808), self.bus.r32(0xCB8), self.bus.r32(0xC1C));
+            dnote!(self.bus, "RTW.chan res=ok chip=8821C ch={:02x} rf18A={:05x} r808={:08x} rcb8={:08x} rc1c={:08x}", ch, a, r808, rcb8, rc1c);
+        } else if self.chip.kind == Kind::C8822B {
+            let p = self.chan2b();
+            rtw_chan2b::set_channel(&mut self.bus, ch, &p);
+            let (a, b, r82c, rcb0) = (rtw_chan2b::rf_read(&mut self.bus, 0, 0x18, 0xfffff), rtw_chan2b::rf_read(&mut self.bus, 1, 0x18, 0xfffff), self.bus.r32(0x82C), self.bus.r32(0xCB0));
+            dnote!(self.bus, "RTW.chan res=ok chip=8822B ch={:02x} rf18A={:05x} rf18B={:05x} r82c={:08x} rcb0={:08x}", ch, a, b, r82c, rcb0);
+        } else {
+            rtw_chan::set_channel(&mut self.bus, ch);
+            let (a, b) = (self.bus.rf_read(0, 0x18, 0xfffff), self.bus.rf_read(1, 0x18, 0xfffff));
+            dnote!(self.bus, "RTW.chan res=ok ch={:02x} rf18A={:05x} rf18B={:05x}", ch, a, b);
+        }
         self.chan_i += 1;
-        if usize::from(self.chan_i) >= CHS.len() {
+        if usize::from(self.chan_i) >= chs.len() {
             self.cur_ch = 6;
             self.stage = Stage::Rings;
         }
@@ -1109,7 +1709,15 @@ impl<'a, B: Bus> Rtw<'a, B> {
         self.bus.w16(0x614, u16::from(m[4]) | u16::from(m[5]) << 8);
         let (r338, r382, r3b4, r608) = (self.bus.r32(0x338), self.bus.r16(0x382), self.bus.r32(0x3B4), self.bus.r32(0x608));
         dnote!(self.bus, "RTW.rxring res=ok bd={:08x} r338={:08x} r382={:04x} r3b4={:08x} r608={:08x}", bd, r338, r382, r3b4, r608);
-        rtw_chan::coex_fix(&mut self.bus);
+        match self.chip.kind {
+            Kind::C8822 => rtw_chan::coex_fix(&mut self.bus),
+            Kind::C8821 => rtw_chan21::coex(&mut self.bus, self.ef_log[0xCA] & 0x1F),
+            Kind::C8822B => rtw_chan2b::coex(&mut self.bus, self.ef_log[0xCA]),
+            Kind::C8723D => {
+                rtw_chan23d::coex(&mut self.bus, self.ef_log[0xC3]);
+                let _ = rtw_chan23d::txpwr(&mut self.bus, &self.ef_log, self.cur_ch);
+            }
+        }
         self.stage = Stage::Done;
         self.state = DevState::Ready;
         dnote!(self.bus, "RTW.chip res=ok mode=live note=chip_stays_on");
@@ -1171,7 +1779,15 @@ impl<'a, B: Bus> Rtw<'a, B> {
             }
             // CCK 프레임은 PHY 상태의 PWDB(바이트 1)에서 dBm = PWDB - 110
             let mut rssi = -70;
-            if drv >= 8 && rate <= 3 {
+            if self.is23d() {
+                // 8723D: 쪽 0(CCK) 은 PWDB - 97, 쪽 1(OFDM) 은 PWDB_A - 110
+                if drv >= 8
+                    && let Some(r) = rtw_chan23d::rssi(self.scr[24], self.scr[25])
+                {
+                    rssi = r;
+                }
+            // 8821C·8822B 는 OFDM(PHY 상태 쪽 1)도 같은 자리 (query_phy_status_page0/1 의 PWDB_A)
+            } else if drv >= 8 && (rate <= 3 || (self.sipi_gen() && self.scr[24] & 0xF == 1)) {
                 let pwd = i32::from(self.scr[25]);
                 if pwd > 0 && pwd < 100 {
                     rssi = pwd - 110;
@@ -1290,6 +1906,7 @@ impl<'a, B: Bus> Rtw<'a, B> {
     /// 큐 `q`(0 = MGMT, 1 = BE 데이터)에 프레임 한 개를 올린다. 줄이 가득이면 `false`. (C `tx_q` — 칩이 가져가길 기다리지 않는다)
     fn tx_q(&mut self, q: usize, fr: &[u8], rate: u32) -> bool {
         let len = fr.len();
+        let dsz = self.txd(); // 송신 서술자 크기 (8723D 40, 나머지 48 — 낱말 0~9 만 쓰므로 내용은 같다)
         if !(24..=TXSLOT - 48).contains(&len) {
             return false;
         }
@@ -1300,7 +1917,7 @@ impl<'a, B: Bus> Rtw<'a, B> {
         }
         let bmc = u32::from(fr[4] & 1);
         let mut d = [0u32; 12];
-        d[0] = len as u32 | (48 << 16) | (bmc << 24) | (1 << 26) | if q == 0 { 1 << 31 } else { 0 }; // 크기, 오프셋, bmc, ls, (MGMT) dis_qselseq
+        d[0] = len as u32 | ((dsz as u32) << 16) | (bmc << 24) | (1 << 26) | if q == 0 { 1 << 31 } else { 0 }; // 크기, 오프셋, bmc, ls, (MGMT) dis_qselseq
         d[1] = (if q == 0 { 18u32 } else { 0 }) << 8 | (8 << 16); // macid 0, qsel(MGMT=18 / TID0), rate_id
         d[3] = (1 << 8) | (1 << 10); // use_rate, dis_rate_fallback
         d[4] = rate & 0x7F;
@@ -1310,21 +1927,21 @@ impl<'a, B: Bus> Rtw<'a, B> {
             d[9] = ((u32::from(fr[22]) | u32::from(fr[23]) << 8) >> 4 & 0xFFF) << 12;
         }
         let buf = &mut self.tx_buf;
-        for (i, x) in d.iter().enumerate() {
+        for (i, x) in d.iter().take(dsz / 4).enumerate() {
             buf[4 * i..4 * i + 4].copy_from_slice(&x.to_le_bytes());
         }
-        buf[48..48 + len].copy_from_slice(fr);
+        buf[dsz..dsz + len].copy_from_slice(fr);
         let (pk, bdo) = if q == 0 { (DMA_TXPK0, DMA_TXBD0) } else { (DMA_TXPK1, DMA_TXBD1) };
         let slot = pk + wp as usize * TXSLOT;
-        self.bus.dma_write(slot, &self.tx_buf[..48 + len]);
+        self.bus.dma_write(slot, &self.tx_buf[..dsz + len]);
         let pa = self.bus.dma_addr(slot);
-        let tot = 48 + len as u32;
+        let tot = (dsz + len) as u32;
         let mut e = [0u8; 16];
-        e[0..2].copy_from_slice(&48u16.to_le_bytes());
+        e[0..2].copy_from_slice(&(dsz as u16).to_le_bytes());
         e[2..4].copy_from_slice(&(((tot - 1) / 128 + 1) as u16).to_le_bytes());
         e[4..8].copy_from_slice(&pa.to_le_bytes());
         e[8..10].copy_from_slice(&(len as u16).to_le_bytes());
-        e[12..16].copy_from_slice(&(pa + 48).to_le_bytes());
+        e[12..16].copy_from_slice(&(pa + dsz as u32).to_le_bytes());
         self.bus.dma_write(bdo + wp as usize * 16, &e);
         self.bus.fence();
         let nwp = (wp + 1) % TXN;
@@ -1406,9 +2023,39 @@ impl<'a, B: Bus> Rtw<'a, B> {
     }
 
     fn set_chan(&mut self, ch: u8) {
-        rtw_chan::set_channel(&mut self.bus, ch);
-        let _ = rtw_chan::txpwr_2g(&mut self.bus, &self.ef_log, ch);
+        match self.chip.kind {
+            Kind::C8822 => {
+                rtw_chan::set_channel(&mut self.bus, ch);
+                let _ = rtw_chan::txpwr_2g(&mut self.bus, &self.ef_log, ch);
+            }
+            Kind::C8821 => {
+                let p = self.chan21();
+                rtw_chan21::set_channel(&mut self.bus, ch, &p);
+                let _ = rtw_chan21::txpwr(&mut self.bus, &self.ef_log, ch);
+            }
+            Kind::C8822B => {
+                let p = self.chan2b();
+                rtw_chan2b::set_channel(&mut self.bus, ch, &p);
+                let _ = rtw_chan2b::txpwr(&mut self.bus, &self.ef_log, ch, &p);
+            }
+            Kind::C8723D => {
+                rtw_chan23d::set_channel(&mut self.bus, ch);
+                let _ = rtw_chan23d::txpwr(&mut self.bus, &self.ef_log, ch);
+            }
+        }
         self.cur_ch = ch;
+    }
+
+    /// 8821C 채널 설정에 필요한 칩 값 (efuse·PHY 표 뒤 읽은 값)
+    fn chan21(&self) -> rtw_chan21::Params {
+        let rfe = self.ef_log[0xCA] & 0x1F;
+        rtw_chan21::Params { rfe_btg: matches!(rfe, 2 | 4 | 7 | 0xA | 0xC | 0xF), swing_2g: self.ef_log[0xC6], swing_5g: self.ef_log[0xC7], ch_param: self.ch_param }
+    }
+
+    /// 8822B 채널 설정에 필요한 칩 값 (efuse RFE · 0xF0 의 2T2R·컷)
+    fn chan2b(&mut self) -> rtw_chan2b::Params {
+        let f0 = self.bus.r32(0xF0);
+        rtw_chan2b::Params { rfe: self.ef_log[0xCA], two_path: (f0 >> 27) & 1 != 0, cut: self.cut }
     }
 
     fn probe(&mut self) {
@@ -1501,7 +2148,7 @@ impl<'a, B: Bus> Rtw<'a, B> {
 }
 
 /// 물리 efuse → 논리 efuse (C `efuse_decode`). 돌려줌: (쓴 물리 바이트 수, 오류)
-fn efuse_decode(phy: &[u8; 512], log: &mut [u8; 768], psz: usize) -> (usize, bool) {
+fn efuse_decode(phy: &[u8], log: &mut [u8; 768], psz: usize, logsz: usize) -> (usize, bool) {
     let mut pi = 0usize;
     let mut err = false;
     while pi < psz {
@@ -1524,7 +2171,7 @@ fn efuse_decode(phy: &[u8; 512], log: &mut [u8; 768], psz: usize) -> (usize, boo
                 continue;
             }
             let li = (blk << 3) + (i << 1);
-            if pi + 1 > psz || pi + 1 >= 512 || li + 1 >= 768 {
+            if pi + 1 > psz || pi + 1 >= phy.len() || li + 1 >= logsz.min(768) {
                 err = true;
                 break;
             }
@@ -1541,7 +2188,7 @@ fn efuse_decode(phy: &[u8; 512], log: &mut [u8; 768], psz: usize) -> (usize, boo
 
 impl<B: Bus> WifiDev for Rtw<'_, B> {
     fn name(&self) -> &'static str {
-        "Realtek RTL8822CE"
+        self.chip.name
     }
 
     fn mac(&self) -> [u8; 6] {

@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-08
+// made in Kim.T.W. 수정일 : 2026-12-18
 //! 부팅 안내 화면에서 F2 로 들어가는 **MSX 글자 화면 설정** (마스터님 2026-12-08: F10 의 무선 창과 따로).
 //! 화면은 SCREEN 0 (설정은 40 칸, 부팅 안내는 MSX2 부터 80 칸) 이고 글자는 MSX 글꼴에 있는 영어만. 롬은 받은 글자를 찍고 키만 보내며(`netcard::SetupTerm`),
 //! 내용·동작은 모두 여기서 한다. 화면은 바뀐 줄만 다시 보낸다(VT52 `ESC Y`·`ESC K`).
@@ -296,28 +296,14 @@ impl NetSetup {
         }
         if self.page == Page::Boot {
             // 신호 세기를 보이려고 지금 있는 목록만 읽음 (찾기는 안 시킴)
-            let mut k = 0;
-            for i in 0..usize::from(st.ap_count).min(MAX_ROWS) {
-                if let Some(r) = c.ap(i as u8) {
-                    self.rows[k] = r;
-                    k += 1;
-                }
-            }
-            self.n = k;
+            self.n = c.aps(usize::from(st.ap_count), &mut self.rows);
         }
         if self.page == Page::List {
             if !self.scanned && !st.scanning && st.ap_count == 0 {
                 self.scanned = true;
                 c.scan();
             }
-            let want = usize::from(st.ap_count).min(MAX_ROWS);
-            let mut k = 0;
-            for i in 0..want {
-                if let Some(r) = c.ap(i as u8) {
-                    self.rows[k] = r;
-                    k += 1;
-                }
-            }
+            let k = c.aps(usize::from(st.ap_count), &mut self.rows);
             self.n = k;
             self.ap = self.ap.min(k.saturating_sub(1));
         }

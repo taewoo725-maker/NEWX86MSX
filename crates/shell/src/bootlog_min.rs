@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-17
+// made in Kim.T.W. 수정일 : 2026-12-18
 //! 제품판 부팅 도우미 — 시험판 [`bootlog`](bootlog.rs)(feature `diag`)과 같은 이름의 함수를 가진, 진단이 빠진 판.
 //!
 //! 기억속에규칙 4장: 부팅 단계 기록·진행 화면·패닉 큰 글씨 화면·멈춤 감시 화면·지난 부팅 기록(UEFI 변수)·안전 모드·시험용 후크는
@@ -83,6 +83,11 @@ pub fn hold_warnings(_t: &BspToken, _secs: u32) {}
 /// 실행 중 멈춤 감시는 시험판 전용
 #[inline(always)]
 pub fn run_beat(_at: u32) {}
+
+/// 제품판에는 멈춤 띠가 없다
+pub fn take_band_clear() -> bool {
+    false
+}
 pub fn alive_msx(_cycles: u64, _paused: bool) {}
 pub fn alive_ps2() {}
 /// 시험판의 "USB 를 기다리는 중" 표시 (제품판은 아무것도 안 함)

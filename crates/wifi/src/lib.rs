@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-11-28
+// made in Kim.T.W. 수정일 : 2026-12-18
 //! 무선랜 공통 계층 + QCA9377(ath10k) 드라이버 (3차 W1).
 //!
 //! 구성
@@ -9,6 +9,8 @@
 //!   RTL8822CE/8821CE(`rtwdet`) 등 다음 칩 드라이버도 이 특성만 구현하면 같은 창·같은 IP 스택에 붙는다.
 //! - [`ath10k`]: Qualcomm Atheros QCA6174/QCA9377 (PCIe) 구동 — 9.0.23 `uefi/ath10k.c` 이식. 하드웨어는 [`ath10k::Bus`] 특성 뒤에 있어(레지스터·PCI 설정·DMA·시계)
 //!   호스트에서 가짜 칩으로 시험하고, UEFI 에서는 `io-boot` 가 실제 MMIO·DMA 로 구현한다.
+//! - [`iwl`]: 인텔 AX200 (8086:2723)·AX201 (CNVi xxF0)·AX210 (2725)·AX211 (51F0·7AF0·7E40 등) 구동 — 리눅스 iwlwifi 이식(22000·AX210 집안, MLD 명령). 명령·레지스터는 [`iwl_cmd`], 펌웨어 TLV 는 [`iwl_fw`].
+//! - [`mt7921`]: MediaTek MT7922 (PCIe 14C3:0616·7922)·MT7921 (7961·0608)·MT7902 (7902) 구동 — 리눅스 mt76 이식, 칩 표 + `Kind` 갈래. 계산 부품은 [`mt7921_mcu`].
 //!
 //! `no_std`·할당 없음·`unsafe` 없음.
 #![no_std]
@@ -17,8 +19,17 @@
 pub mod ath10k;
 pub mod dev;
 pub mod dot11;
+pub mod iwl;
+pub mod iwl_cmd;
+pub mod iwl_fw;
+pub mod iwl7;
+pub mod iwl7_cmd;
+pub mod mt7921;
+pub mod mt7921_mcu;
 pub mod rtw;
 mod rtw_chan;
+mod rtw_chan21;
+mod rtw_chan2b;
 pub mod rtw_io;
 pub mod rtw_rfk;
 pub mod supp;

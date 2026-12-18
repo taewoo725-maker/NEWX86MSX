@@ -1,5 +1,5 @@
-// made in Kim.T.W. 수정일 : 2026-12-08
-//! 무선랜(QCA9377/QCA6174 = `wifi` 크레이트의 ath10k 드라이버, RTL8822CE = rtw 드라이버)을 UEFI 에 붙인다 (3차 W1).
+// made in Kim.T.W. 수정일 : 2026-12-18
+//! 무선랜(QCA9377/QCA6174 = `wifi` 크레이트의 ath10k 드라이버, RTL8822CE·RTL8821CE·RTL8822BE·RTL8723DE = rtw 드라이버, MediaTek MT7922·MT7921·MT7902 = mt7921 드라이버, 인텔 AX200·AX201·AX210·AX211 = iwl 드라이버, 인텔 AC 3165·7265D = iwl7 드라이버)을 UEFI 에 붙인다 (3차 W1).
 //!
 //! 순서: 메인 코어가 `start_mode` 에서 PCI 장치를 찾아 넘겨받고(펌웨어 드라이버 떼기) → BAR0 를 UC 로 → DMA 영역(2 MiB) → 칩을 켠다(리셋·펌웨어·HTC·WMI, 몇 초 — 9.0.23 도 같은 시점에 메인 코어에서
 //! 멈춰서 했다) → 성공하면 IO 코어가 `WifiRt::step` 으로 스캔·접속·데이터를 기다리지 않고 진행한다. 실패하면 칩을 끄고(깨우기 해제) 잡은 것을 풀고 펌웨어에 돌려준다 — 에뮬은 계속한다.
@@ -14,6 +14,9 @@ use hal::uefi::bus::{DmaBuf, PciDev};
 use wifi::ath10k::{Ath10k, Bus, Files};
 use wifi::dev::{AssocState, DevState, KeyInfo, LinkState, LogSink, WifiDev, WifiLink};
 use wifi::dot11::{Ap, ApList};
+use wifi::iwl::{self, Iwl};
+use wifi::iwl7::{self, Iwl7};
+use wifi::mt7921::{self, Mt7921};
 use wifi::rtw::{self, Rtw};
 
 /// 무선을 켤 때 쓰는 파일 (USB 의 `DRV\ATH10K\firmware-6.bin`·`board-2.bin`을 부팅 전에 읽어 둔 것)
@@ -25,26 +28,27 @@ pub struct WifiSetup {
 
 /// DMA 영역 쪽 수 (9.0.23 `512u * 4096u`)
 const DMA_PAGES: usize = 512;
+/// 인텔 칩만 4 MiB (펌웨어 77 조각 합 1.45 MB 를 DMA 에 그대로 둔다 — `wifi::iwl::DMA_NEED`)
+const DMA_PAGES_IWL: usize = iwl::DMA_NEED / 4096;
 /// ath10k 가 알아보는 장치 번호 (QCA9377·QCA6174 …)
-/// RTL8822CE (rtw88)
-const RTW_VENDOR: u16 = 0x10EC;
-const RTW_DEVICE: u16 = 0xC822;
 const DEVICES: [u16; 5] = [0x0042, 0x003E, 0x0040, 0x0041, 0x0046];
 
-/// RTL8822CE 펌웨어·PHY 표 (USB 의 `DRV\\rtw8822c_fw.bin`·`rtw8822c_phy.bin` 을 부팅 전에 읽어 둔 것). 셸이 `set_rtw_files` 로 건넨다 — 비어 있으면 RTL 칩은 안 켠다.
-static RTW_FW: (AtomicUsize, AtomicUsize) = (AtomicUsize::new(0), AtomicUsize::new(0));
-static RTW_PHY: (AtomicUsize, AtomicUsize) = (AtomicUsize::new(0), AtomicUsize::new(0));
+/// Realtek 칩 표 (`wifi::rtw::CHIPS`) — 셸이 이 표의 파일 이름으로 USB 에서 읽어 건넨다
+pub use wifi::rtw::CHIPS as RTW_CHIPS;
+/// 칩 표 줄마다 [펌웨어 주소, 길이, PHY 표 주소, 길이] — 부팅 전에 읽어 둔 것. 비어 있으면 그 칩은 안 켠다.
+static RTW_FILES: [[AtomicUsize; 4]; RTW_CHIPS.len()] = [const { [const { AtomicUsize::new(0) }; 4] }; RTW_CHIPS.len()];
 
-/// RTL8822CE 용 파일을 건넨다 (`start` 보다 먼저, 메인 코어에서). 둘 다 `'static`(프로그램 끝까지 안 풀리는 메모리)이어야 한다.
-pub fn set_rtw_files(fw: &'static [u8], phy: &'static [u8]) {
-    RTW_FW.0.store(fw.as_ptr() as usize, Ordering::Relaxed);
-    RTW_FW.1.store(fw.len(), Ordering::Relaxed);
-    RTW_PHY.0.store(phy.as_ptr() as usize, Ordering::Relaxed);
-    RTW_PHY.1.store(phy.len(), Ordering::Relaxed);
+/// 칩 표 `idx` 줄의 파일을 건넨다 (`start` 보다 먼저, 메인 코어에서). 둘 다 `'static`(프로그램 끝까지 안 풀리는 메모리)이어야 한다.
+pub fn set_rtw_files(idx: usize, fw: &'static [u8], phy: &'static [u8]) {
+    let Some(f) = RTW_FILES.get(idx) else { return };
+    f[0].store(fw.as_ptr() as usize, Ordering::Relaxed);
+    f[1].store(fw.len(), Ordering::Relaxed);
+    f[2].store(phy.as_ptr() as usize, Ordering::Relaxed);
+    f[3].store(phy.len(), Ordering::Relaxed);
 }
 
-fn rtw_slice(a: &(AtomicUsize, AtomicUsize)) -> &'static [u8] {
-    let (p, n) = (a.0.load(Ordering::Relaxed), a.1.load(Ordering::Relaxed));
+fn rtw_slice(ptr: &AtomicUsize, len: &AtomicUsize) -> &'static [u8] {
+    let (p, n) = (ptr.load(Ordering::Relaxed), len.load(Ordering::Relaxed));
     if p == 0 || n == 0 {
         return &[];
     }
@@ -52,11 +56,41 @@ fn rtw_slice(a: &(AtomicUsize, AtomicUsize)) -> &'static [u8] {
     unsafe { core::slice::from_raw_parts(p as *const u8, n) }
 }
 
+/// MediaTek 칩 표 (`wifi::mt7921::CHIPS`) — 셸이 이 표의 파일 이름으로 USB 에서 읽어 건넨다
+pub use wifi::mt7921::CHIPS as MT_CHIPS;
+/// 칩 표 줄마다 [패치 주소, 길이, RAM 주소, 길이] — 부팅 전에 읽어 둔 것. 비어 있으면 그 칩은 안 켠다.
+static MT_FILES: [[AtomicUsize; 4]; MT_CHIPS.len()] = [const { [const { AtomicUsize::new(0) }; 4] }; MT_CHIPS.len()];
+
+/// MediaTek 칩 표 `idx` 줄의 파일을 건넨다 (`start` 보다 먼저, 메인 코어에서). 둘 다 `'static` 이어야 한다.
+pub fn set_mt_files(idx: usize, patch: &'static [u8], ram: &'static [u8]) {
+    let Some(f) = MT_FILES.get(idx) else { return };
+    f[0].store(patch.as_ptr() as usize, Ordering::Relaxed);
+    f[1].store(patch.len(), Ordering::Relaxed);
+    f[2].store(ram.as_ptr() as usize, Ordering::Relaxed);
+    f[3].store(ram.len(), Ordering::Relaxed);
+}
+
+/// 인텔 칩 표 (`wifi::iwl::CHIPS`) — 셸이 줄마다 `fw_files`·`pnvm_files` 의 파일들을 USB 에서 읽어 건넨다
+pub use wifi::iwl::CHIPS as IWL_CHIPS;
+/// 인텔 칩 표 한 줄 (셸이 파일 이름을 읽는 데)
+pub use wifi::iwl::Chip as IwlChip;
+/// 칩 표 줄마다 파일 6 개(펌웨어 3 + PNVM 3)의 [주소, 길이] — 없는 파일은 0. 칩이 HW_REV·RF 번호로 그중 한 칸을 고른다.
+static IWL_FILES: [[AtomicUsize; 12]; IWL_CHIPS.len()] = [const { [const { AtomicUsize::new(0) }; 12] }; IWL_CHIPS.len()];
+
+/// 인텔 칩 표 `idx` 줄의 `file` 번째 파일을 건넨다 (0~2 = `fw_files`, 3~5 = `pnvm_files` 순서; `start` 보다 먼저, 메인 코어에서). `'static` 이어야 한다.
+pub fn set_iwl_files(idx: usize, file: usize, data: &'static [u8]) {
+    let Some(f) = IWL_FILES.get(idx) else { return };
+    if file >= 6 {
+        return;
+    }
+    f[file * 2].store(data.as_ptr() as usize, Ordering::Relaxed);
+    f[file * 2 + 1].store(data.len(), Ordering::Relaxed);
+}
+
 /// 무선이 켜져 있나(칩이 `Ready`) — 셸이 어느 창을 쓸지 가리는 데
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// 칩 이름은 정해져 있다
 pub(crate) const CHIP_NAME: &str = "Qualcomm QCA9377 (Wi-Fi)";
-pub(crate) const CHIP_NAME_RTW: &str = "Realtek RTL8822CE (Wi-Fi)";
 
 /// 무선이 켜져 IP 스택이 무선 위에서 도는가
 pub fn is_active() -> bool {
@@ -152,7 +186,7 @@ impl Bus for PciBus {
     }
 }
 
-/// RTL8822CE 가 보는 버스: 레지스터는 BAR2(MMIO)에서 8·16·32 비트로, DMA·시계는 ath10k 와 같은 것을 쓴다. PCI 설정 공간·포트는 안 쓴다.
+/// Realtek rtw88 칩이 보는 버스: 레지스터는 BAR2(MMIO)에서 8·16·32 비트로, DMA·시계는 ath10k 와 같은 것을 쓴다. PCI 설정 공간·포트는 안 쓴다.
 impl wifi::rtw_io::Bus for PciBus {
     fn r8(&mut self, off: u32) -> u8 {
         self.m.read8(off as usize)
@@ -195,11 +229,14 @@ impl wifi::rtw_io::Bus for PciBus {
     }
 }
 
-/// 켜진 칩 드라이버: QCA(ath10k) 또는 Realtek(rtw). `WifiLink` 가 이 하나를 다룬다.
+/// 켜진 칩 드라이버: QCA(ath10k)·Realtek(rtw)·MediaTek(mt7921)·인텔(iwl). `WifiLink` 가 이 하나를 다룬다.
 #[allow(clippy::large_enum_variant)] // 할당자가 없고 켠 무선은 통째로 한 번 잡은 페이지에 들어간다 — 상자로 감쌀 곳이 없다
 pub(crate) enum Chip {
     Ath(Ath10k<'static, PciBus>),
     Rtw(Rtw<'static, PciBus>),
+    Mt(Mt7921<'static, PciBus>),
+    Iwl(Iwl<'static, PciBus>),
+    Iwl7(Iwl7<'static, PciBus>),
 }
 
 impl Chip {
@@ -208,6 +245,9 @@ impl Chip {
         match self {
             Chip::Ath(c) => c.start(),
             Chip::Rtw(c) => c.start(),
+            Chip::Mt(c) => c.start(),
+            Chip::Iwl(c) => c.start(),
+            Chip::Iwl7(c) => c.start(),
         }
     }
     fn bus_detach(&mut self) {
@@ -219,12 +259,18 @@ impl Chip {
         match self {
             Chip::Ath(c) => c.power_off(),
             Chip::Rtw(c) => c.power_off(),
+            Chip::Mt(c) => c.power_off(),
+            Chip::Iwl(c) => c.power_off(),
+            Chip::Iwl7(c) => c.power_off(),
         }
     }
     fn into_bus(self) -> PciBus {
         match self {
             Chip::Ath(c) => c.into_bus(),
             Chip::Rtw(c) => c.into_bus(),
+            Chip::Mt(c) => c.into_bus(),
+            Chip::Iwl(c) => c.into_bus(),
+            Chip::Iwl7(c) => c.into_bus(),
         }
     }
 }
@@ -234,90 +280,135 @@ impl WifiDev for Chip {
         match self {
             Chip::Ath(c) => c.name(),
             Chip::Rtw(c) => c.name(),
+            Chip::Mt(c) => c.name(),
+            Chip::Iwl(c) => c.name(),
+            Chip::Iwl7(c) => c.name(),
         }
     }
     fn mac(&self) -> [u8; 6] {
         match self {
             Chip::Ath(c) => c.mac(),
             Chip::Rtw(c) => c.mac(),
+            Chip::Mt(c) => c.mac(),
+            Chip::Iwl(c) => c.mac(),
+            Chip::Iwl7(c) => c.mac(),
         }
     }
     fn poll(&mut self, now: u32) {
         match self {
             Chip::Ath(c) => c.poll(now),
             Chip::Rtw(c) => c.poll(now),
+            Chip::Mt(c) => c.poll(now),
+            Chip::Iwl(c) => c.poll(now),
+            Chip::Iwl7(c) => c.poll(now),
         }
     }
     fn state(&self) -> DevState {
         match self {
             Chip::Ath(c) => c.state(),
             Chip::Rtw(c) => c.state(),
+            Chip::Mt(c) => c.state(),
+            Chip::Iwl(c) => c.state(),
+            Chip::Iwl7(c) => c.state(),
         }
     }
     fn scan_start(&mut self) -> bool {
         match self {
             Chip::Ath(c) => c.scan_start(),
             Chip::Rtw(c) => c.scan_start(),
+            Chip::Mt(c) => c.scan_start(),
+            Chip::Iwl(c) => c.scan_start(),
+            Chip::Iwl7(c) => c.scan_start(),
         }
     }
     fn scanning(&self) -> bool {
         match self {
             Chip::Ath(c) => c.scanning(),
             Chip::Rtw(c) => c.scanning(),
+            Chip::Mt(c) => c.scanning(),
+            Chip::Iwl(c) => c.scanning(),
+            Chip::Iwl7(c) => c.scanning(),
         }
     }
     fn aps(&self) -> &ApList {
         match self {
             Chip::Ath(c) => c.aps(),
             Chip::Rtw(c) => c.aps(),
+            Chip::Mt(c) => c.aps(),
+            Chip::Iwl(c) => c.aps(),
+            Chip::Iwl7(c) => c.aps(),
         }
     }
     fn assoc_start(&mut self, ap: &Ap, ssid: &[u8]) -> bool {
         match self {
             Chip::Ath(c) => c.assoc_start(ap, ssid),
             Chip::Rtw(c) => c.assoc_start(ap, ssid),
+            Chip::Mt(c) => c.assoc_start(ap, ssid),
+            Chip::Iwl(c) => c.assoc_start(ap, ssid),
+            Chip::Iwl7(c) => c.assoc_start(ap, ssid),
         }
     }
     fn assoc_state(&self) -> AssocState {
         match self {
             Chip::Ath(c) => c.assoc_state(),
             Chip::Rtw(c) => c.assoc_state(),
+            Chip::Mt(c) => c.assoc_state(),
+            Chip::Iwl(c) => c.assoc_state(),
+            Chip::Iwl7(c) => c.assoc_state(),
         }
     }
     fn install_key(&mut self, k: &KeyInfo) -> bool {
         match self {
             Chip::Ath(c) => c.install_key(k),
             Chip::Rtw(c) => c.install_key(k),
+            Chip::Mt(c) => c.install_key(k),
+            Chip::Iwl(c) => c.install_key(k),
+            Chip::Iwl7(c) => c.install_key(k),
         }
     }
     fn port_open(&mut self, open: bool) {
         match self {
             Chip::Ath(c) => c.port_open(open),
             Chip::Rtw(c) => c.port_open(open),
+            Chip::Mt(c) => c.port_open(open),
+            Chip::Iwl(c) => c.port_open(open),
+            Chip::Iwl7(c) => c.port_open(open),
         }
     }
     fn disassoc(&mut self) {
         match self {
             Chip::Ath(c) => c.disassoc(),
             Chip::Rtw(c) => c.disassoc(),
+            Chip::Mt(c) => c.disassoc(),
+            Chip::Iwl(c) => c.disassoc(),
+            Chip::Iwl7(c) => c.disassoc(),
         }
     }
     fn tx_eth(&mut self, eth: &[u8]) -> bool {
         match self {
             Chip::Ath(c) => c.tx_eth(eth),
             Chip::Rtw(c) => c.tx_eth(eth),
+            Chip::Mt(c) => c.tx_eth(eth),
+            Chip::Iwl(c) => c.tx_eth(eth),
+            Chip::Iwl7(c) => c.tx_eth(eth),
         }
     }
     fn rx_eth(&mut self, buf: &mut [u8]) -> usize {
         match self {
             Chip::Ath(c) => c.rx_eth(buf),
             Chip::Rtw(c) => c.rx_eth(buf),
+            Chip::Mt(c) => c.rx_eth(buf),
+            Chip::Iwl(c) => c.rx_eth(buf),
+            Chip::Iwl7(c) => c.rx_eth(buf),
         }
     }
     fn link_note(&mut self, st: LinkState, ap: &wifi::dot11::Ap) {
         match self {
             Chip::Ath(c) => c.link_note(st, ap),
             Chip::Rtw(c) => c.link_note(st, ap),
+            Chip::Mt(c) => c.link_note(st, ap),
+            Chip::Iwl(c) => c.link_note(st, ap),
+            Chip::Iwl7(c) => c.link_note(st, ap),
         }
     }
 
@@ -325,6 +416,9 @@ impl WifiDev for Chip {
         match self {
             Chip::Ath(c) => c.link_lost(),
             Chip::Rtw(c) => c.link_lost(),
+            Chip::Mt(c) => c.link_lost(),
+            Chip::Iwl(c) => c.link_lost(),
+            Chip::Iwl7(c) => c.link_lost(),
         }
     }
 }
@@ -387,7 +481,10 @@ impl WifiRt {
     pub(crate) fn chip_name(&self) -> &'static str {
         match self.link.dev {
             Chip::Ath(_) => CHIP_NAME,
-            Chip::Rtw(_) => CHIP_NAME_RTW,
+            Chip::Rtw(ref c) => c.chip().label,
+            Chip::Mt(ref c) => c.chip().label,
+            Chip::Iwl(ref c) => c.chip().label,
+            Chip::Iwl7(ref c) => c.chip().label,
         }
     }
 
@@ -496,27 +593,98 @@ pub(crate) fn start(t: &BspToken, pcis: &[Option<PciDev>], ws: WifiSetup, ticks_
     let note = |a: core::fmt::Arguments<'_>| {
         let _ = a;
     };
-    // Realtek RTL8822CE(10EC:C822) 를 먼저 본다 — 파일이 건네졌고 장치가 있을 때만. 없으면 QCA.
-    let (rtw_fw, rtw_phy) = (rtw_slice(&RTW_FW), rtw_slice(&RTW_PHY));
-    let rtl = pcis.iter().flatten().find(|p| p.vendor == RTW_VENDOR && p.device == RTW_DEVICE).copied();
+    // Realtek 칩 표에 있는 장치를 먼저 본다 — 파일이 건네졌고 장치가 있을 때만. 없으면 QCA.
+    let rtl = pcis.iter().flatten().find_map(|p| {
+        let i = RTW_CHIPS.iter().position(|c| wifi::rtw::find_chip(p.vendor, p.device).is_some_and(|f| core::ptr::eq(f, c)))?;
+        Some((*p, i))
+    });
+    let (rtw_fw, rtw_phy, rtw_chip) = match rtl {
+        Some((_, i)) => (rtw_slice(&RTW_FILES[i][0], &RTW_FILES[i][1]), rtw_slice(&RTW_FILES[i][2], &RTW_FILES[i][3]), Some(&RTW_CHIPS[i])),
+        None => (&[][..], &[][..], None),
+    };
     let is_rtw = rtl.is_some() && !rtw_fw.is_empty() && !rtw_phy.is_empty();
-    if rtl.is_some() && !is_rtw {
-        note(format_args!("wifi: RTL8822CE found but DRV\\rtw8822c_fw.bin / rtw8822c_phy.bin missing - Wi-Fi stays off"));
-        if !pcis.iter().flatten().any(|p| p.vendor == 0x168C && DEVICES.contains(&p.device)) {
+    let rtl = rtl.map(|(p, _)| p);
+    // MediaTek 칩 표도 같은 방식 (파일이 건네졌고 장치가 있을 때만)
+    let mtk = pcis.iter().flatten().find_map(|p| {
+        let i = MT_CHIPS.iter().position(|c| mt7921::find_chip(p.vendor, p.device).is_some_and(|f| core::ptr::eq(f, c)))?;
+        Some((*p, i))
+    });
+    let (mt_patch, mt_ram, mt_chip) = match mtk {
+        Some((_, i)) => (rtw_slice(&MT_FILES[i][0], &MT_FILES[i][1]), rtw_slice(&MT_FILES[i][2], &MT_FILES[i][3]), Some(&MT_CHIPS[i])),
+        None => (&[][..], &[][..], None),
+    };
+    let use_mt = !is_rtw && mtk.is_some() && !mt_patch.is_empty() && !mt_ram.is_empty();
+    let mtk = mtk.map(|(p, _)| p);
+    // 인텔은 맨 뒤 — 칩 표 줄의 파일 3 개 중 하나라도 건네졌을 때만 (어느 것을 쓸지는 칩이 HW_REV 로 고르고, 없으면 `IWL.fw res=fail why=missing` 로 남긴다)
+    let intel = pcis.iter().flatten().find_map(|p| {
+        let i = IWL_CHIPS.iter().position(|c| iwl::find_chip(p.vendor, p.device).is_some_and(|f| core::ptr::eq(f, c)))?;
+        Some((*p, i))
+    });
+    let (iwl_files, iwl_chip) = match intel {
+        Some((_, i)) => {
+            let f = &IWL_FILES[i];
+            (
+                iwl::Files {
+                    fw: [rtw_slice(&f[0], &f[1]), rtw_slice(&f[2], &f[3]), rtw_slice(&f[4], &f[5])],
+                    pnvm: [rtw_slice(&f[6], &f[7]), rtw_slice(&f[8], &f[9]), rtw_slice(&f[10], &f[11])],
+                },
+                Some(&IWL_CHIPS[i]),
+            )
+        }
+        None => (iwl::Files::default(), None),
+    };
+    let use_iwl = !is_rtw && !use_mt && intel.is_some() && iwl_files.fw.iter().any(|f| !f.is_empty());
+    let intel = intel.map(|(p, _)| p);
+    let has_qca = pcis.iter().flatten().any(|p| p.vendor == 0x168C && DEVICES.contains(&p.device));
+    if let (Some(c), false) = (rtw_chip, is_rtw) {
+        note(format_args!("wifi: {} found but {} / {} missing - Wi-Fi stays off", c.name, c.fw_file, c.phy_file));
+        if !has_qca && !use_mt {
             return None;
         }
     }
-    let found = if is_rtw { rtl } else { pcis.iter().flatten().find(|p| p.vendor == 0x168C && DEVICES.contains(&p.device)).copied() };
+    if let (Some(c), false) = (mt_chip, use_mt || is_rtw) {
+        note(format_args!("wifi: {} found but {} / {} missing - Wi-Fi stays off", c.name, c.patch_file, c.ram_file));
+        if !has_qca && !use_iwl {
+            return None;
+        }
+    }
+    if let (Some(c), false) = (iwl_chip, use_iwl || use_mt || is_rtw) {
+        note(format_args!("wifi: {} found but no {} - Wi-Fi stays off", c.name, c.fw_files[0]));
+        if !has_qca {
+            return None;
+        }
+    }
+    let found = if is_rtw {
+        rtl
+    } else if use_mt {
+        mtk
+    } else if use_iwl {
+        intel
+    } else {
+        pcis.iter().flatten().find(|p| p.vendor == 0x168C && DEVICES.contains(&p.device)).copied()
+    };
     let Some(dev) = found else {
-        note(format_args!("wifi: no QCA6174/QCA9377 (168C:0042 ...) or RTL8822CE (10EC:C822) PCI device - Wi-Fi stays off"));
+        note(format_args!("wifi: no QCA6174/QCA9377 (168C:0042 ...), Realtek RTL8822CE/RTL8821CE/RTL8822BE/RTL8723DE (10EC:C822/C821/B822/D723), MediaTek MT7922/MT7921/MT7902 (14C3:0616/7922/7961/0608/7902) or Intel AX200/AX201/AX210/AX211 (8086:2723/xxF0/2725/51F0/7AF0/7E40) / AC 3165/7265 (8086:3165/3166/095A/095B) PCI device - Wi-Fi stays off"));
+        // 모르는 무선랜(PCI 분류 02:80)이 있으면 번호를 남긴다 — 새 칩을 더할 때 쓴다
+        for p in pcis.iter().flatten().filter(|p| p.class.0 == 0x02 && p.class.1 == 0x80) {
+            note(format_args!("wifi: unsupported wireless {:04x}:{:04x} at {}:{}.{}", p.vendor, p.device, p.bus, p.dev, p.func));
+        }
         return None;
     };
-    note(format_args!("wifi: {} {:04x}:{:04x} at {}:{}.{}", if is_rtw { "RTL" } else { "QCA" }, dev.vendor, dev.device, dev.bus, dev.dev, dev.func));
-    if !is_rtw && ws.fw.is_empty() {
+    note(format_args!("wifi: {} {:04x}:{:04x} at {}:{}.{}", if is_rtw {
+            "RTL"
+        } else if use_mt {
+            "MTK"
+        } else if use_iwl {
+            "IWL"
+        } else {
+            "QCA"
+        }, dev.vendor, dev.device, dev.bus, dev.dev, dev.func));
+    if !is_rtw && !use_mt && !use_iwl && ws.fw.is_empty() {
         note(format_args!("wifi: DRV\\ATH10K\\firmware-6.bin not found - Wi-Fi stays off"));
         return None;
     }
-    // 레지스터 BAR: QCA 는 BAR0, RTL8822CE 는 BAR2(BAR0 는 I/O 창)
+    // 레지스터 BAR: QCA·MediaTek·인텔은 BAR0, Realtek rtw88 은 BAR2(BAR0 는 I/O 창)
     let bar_no = if is_rtw { 2 } else { 0 };
     let Some(bar) = dev.bar(t, bar_no).filter(|b| !b.io) else {
         note(format_args!("wifi: BAR{bar_no} not usable"));
@@ -529,9 +697,12 @@ pub(crate) fn start(t: &BspToken, pcis: &[Option<PciDev>], ws: WifiSetup, ticks_
     }
     let _ = dev.enable_bus_master(t);
     // BAR0(2 MiB)를 UC 로 강제 — 캐시되면 FW_IND 읽기가 낡은 0 이고 리셋 쓰기도 늦게 간다 (9.0.23 8.7.53)
-    let _ = hal::uefi::set_mem_type(t, bar.addr, if is_rtw { 0x1_0000 } else { 0x20_0000 }, 0x18);
-    let Some(dma) = dev.dma_alloc(t, DMA_PAGES) else {
-        note(format_args!("wifi: DMA buffer ({} pages) failed", DMA_PAGES));
+    // 인텔 7000 집안(1세대)은 BAR0 가 8 KiB
+    let gen1 = use_iwl && iwl_chip.is_some_and(|c| c.kind.gen1());
+    let _ = hal::uefi::set_mem_type(t, bar.addr, if gen1 { 0x2000 } else if use_iwl { 0x4000 } else if is_rtw { 0x1_0000 } else if use_mt { 0x10_0000 } else { 0x20_0000 }, 0x18);
+    let pages = if gen1 { iwl7::DMA_NEED / 4096 } else if use_iwl { DMA_PAGES_IWL } else { DMA_PAGES };
+    let Some(dma) = dev.dma_alloc(t, pages) else {
+        note(format_args!("wifi: DMA buffer ({} pages) failed", pages));
         let _ = dev.give_back(t);
         return None;
     };
@@ -550,8 +721,15 @@ pub(crate) fn start(t: &BspToken, pcis: &[Option<PciDev>], ws: WifiSetup, ticks_
     // SAFETY: BAR0 는 방금 설정 공간에서 읽은 이 장치의 메모리 BAR 물리 주소(UEFI 는 그대로 매핑).
     let m = unsafe { Mmio::new(bar.addr) };
     let bus = PciBus { dev, t: t as *const BspToken, m, dma, ticks_per_us: tpu };
-    let chip: Chip = if is_rtw {
-        Chip::Rtw(Rtw::new(bus, rtw::Files { fw: rtw_fw, phy: rtw_phy }))
+    let chip: Chip = if let (true, Some(c)) = (is_rtw, rtw_chip) {
+        Chip::Rtw(Rtw::new(bus, rtw::Files { fw: rtw_fw, phy: rtw_phy }, c))
+    } else if let (true, Some(c)) = (use_mt, mt_chip) {
+        Chip::Mt(Mt7921::new(bus, mt7921::Files { patch: mt_patch, ram: mt_ram }, c))
+    } else if let (true, Some(c)) = (gen1, iwl_chip) {
+        // 1세대는 파일 하나 (`iwlwifi-7265D-29.ucode` — 켜기용·본 펌웨어가 같이 들어 있다)
+        Chip::Iwl7(Iwl7::new(bus, iwl_files.fw[0], c))
+    } else if let (true, Some(c)) = (use_iwl, iwl_chip) {
+        Chip::Iwl(Iwl::new(bus, iwl_files, c))
     } else {
         Chip::Ath(Ath10k::new(bus, Files { fw: ws.fw, board2: ws.board2 }))
     };

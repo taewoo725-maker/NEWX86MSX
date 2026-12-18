@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-17
+// made in Kim.T.W. 수정일 : 2026-12-18
 //! UEFI 경계 — 펌웨어 표·콘솔·대기·MP Services. 모든 공개 함수는 [`BspToken`]을 요구한다(메인 코어 전용).
 //!
 //! 구조체는 필요한 칸까지만 UEFI 규격 순서대로 정의한다.
@@ -771,6 +771,83 @@ pub fn read_core_temp_c() -> Option<i32> {
     crate::cpuinfo::intel_core_temp_c(rdmsr(0x19C), crate::cpuinfo::tj_max_for(fm.1, || rdmsr(0x1A2)))
 }
 
+/// 지금 정한 클럭 상한 (배수, ×100 MHz). 0 = 막지 않음 (온도를 못 읽는 CPU·AMD·가상 머신은 늘 0).
+static CAP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// 그 CPU 의 가장 높은 배수
+static CAP_TOP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// 상한의 바닥: 소리(음원 합성)가 밀리지 않게 2.0 GHz 아래로는 내리지 않는다
+const CAP_FLOOR: u32 = 20;
+
+/// 열 막기 (2026-12-17 LG 그램: 쉬고 있어도 4.5 GHz 로 94℃, 팬 안 돎. 터보 끄기 비트는 안 먹혔음). 메인 코어에서 1 초쯤마다 부른다.
+/// 온도에 따라 클럭 상한을 내리고 올린다: 65℃ 이상 -4, 55℃ 이상 -2, 48℃ 아래 +1. 온도를 읽을 수 있는 Intel 실기에서만.
+/// 상한은 코어마다 따로라서 각 코어가 쉴 때 [`cap_apply`] 로 자기 것을 맞춘다. 돌려주는 값 = 지금 상한 (0 = 없음).
+pub fn heat_guard() -> u32 {
+    let mut cap = CAP.load(Ordering::Relaxed);
+    let Some(temp) = read_core_temp_c() else { return cap };
+    let mut top = CAP_TOP.load(Ordering::Relaxed);
+    if top == 0 {
+        // 터보 최고 배수 (1 코어). 말이 안 되는 값이면 막지 않는다
+        top = (rdmsr(0x1AD) & 0xFF) as u32;
+        if !(CAP_FLOOR..=80).contains(&top) {
+            return cap;
+        }
+        CAP_TOP.store(top, Ordering::Relaxed);
+    }
+    let now = if cap == 0 { top } else { cap };
+    let next = if temp >= 65 {
+        now.saturating_sub(4)
+    } else if temp >= 55 {
+        now.saturating_sub(2)
+    } else if temp < 48 {
+        now + 1
+    } else {
+        now
+    }
+    .clamp(CAP_FLOOR, top);
+    if next != now || cap != 0 {
+        cap = next;
+        CAP.store(cap, Ordering::Relaxed);
+    }
+    cap_apply();
+    cap
+}
+
+/// 지금 코어에 클럭 상한을 맞춘다 (바뀐 때만 MSR 을 씀). 상한이 정해진 적 없으면 아무것도 안 함.
+/// HWP 가 있으면 (꺼져 있으면 켜고) `IA32_HWP_REQUEST` 의 최고 성능을, 없으면 `IA32_PERF_CTL` 의 배수를 정한다.
+pub fn cap_apply() {
+    static DONE: [core::sync::atomic::AtomicU8; 256] = [const { core::sync::atomic::AtomicU8::new(0) }; 256];
+    let cap = CAP.load(Ordering::Relaxed);
+    let top = CAP_TOP.load(Ordering::Relaxed);
+    if cap == 0 || top == 0 {
+        return;
+    }
+    let slot = &DONE[(crate::cpu::apic_id() & 0xFF) as usize];
+    if u32::from(slot.load(Ordering::Relaxed)) == cap {
+        return;
+    }
+    slot.store(cap as u8, Ordering::Relaxed);
+    if core::arch::x86_64::__cpuid(6).eax & (1 << 7) != 0 {
+        // 펌웨어가 HWP 를 안 켜 두면 `IA32_PERF_CTL` 은 무시된다 (LG 그램 실측 2026-12-17: 2.0 GHz 를 써도 4.5 GHz). 리눅스처럼 직접 켠다 — 다시 부팅할 때까지 유지
+        if rdmsr(0x770) & 1 == 0 {
+            wrmsr(0x770, 1);
+        }
+        // 성능 단계는 코어 종류마다 눈금이 달라서 그 코어의 최고값(0x771)에 견줘 정한다
+        let high = rdmsr(0x771) & 0xFF;
+        let max = (high * u64::from(cap) / u64::from(top)).clamp(1, 255);
+        let req = rdmsr(0x774);
+        let min = (req & 0xFF).min(max);
+        // 원하는 값(23:16) 0 = CPU 가 알아서, 42 = 패키지 값 따르기 끔
+        wrmsr(0x774, (req & !0x0000_0400_00FF_FFFF) | min | (max << 8));
+    } else if core::arch::x86_64::__cpuid(1).ecx & (1 << 7) != 0 {
+        wrmsr(0x199, u64::from(cap) << 8);
+    }
+}
+
+/// HWP(하드웨어가 클럭 고르기)가 켜져 있는가
+pub fn hwp_on() -> bool {
+    core::arch::x86_64::__cpuid(6).eax & (1 << 7) != 0 && rdmsr(0x770) & 1 != 0
+}
+
 fn outl(port: u16, v: u32) {
     // SAFETY: x86 포트 출력 — PCI 설정 주소 포트 0xCF8 에만(아래 SMN 읽기).
     unsafe { core::arch::asm!("out dx, eax", in("dx") port, in("eax") v, options(nomem, nostack, preserves_flags)) };
@@ -977,8 +1054,119 @@ pub fn reset_cold(t: &BspToken) {
     f(0, 0, 0, core::ptr::null());
 }
 
+fn inw(port: u16) -> u16 {
+    let v: u16;
+    // SAFETY: x86 포트 읽기 — FADT 가 알려 준 ACPI 레지스터에만(아래 `acpi_off`).
+    unsafe { core::arch::asm!("in ax, dx", in("dx") port, out("ax") v, options(nomem, nostack, preserves_flags)) };
+    v
+}
+
+fn outw(port: u16, v: u16) {
+    // SAFETY: x86 포트 쓰기 — FADT 가 알려 준 ACPI 레지스터에만(아래 `acpi_off`).
+    unsafe { core::arch::asm!("out dx, ax", in("dx") port, in("ax") v, options(nomem, nostack, preserves_flags)) };
+}
+
+fn outb(port: u16, v: u8) {
+    // SAFETY: x86 포트 쓰기 — FADT 가 알려 준 ACPI 레지스터·SMI_CMD 에만(아래 `acpi_off`).
+    unsafe { core::arch::asm!("out dx, al", in("dx") port, in("al") v, options(nomem, nostack, preserves_flags)) };
+}
+
+/// 직접 끄는 PC 인가: 호스트 브리지(00:00.0) 또는 소리 장치(00:1F.3)의 하위 회사 번호가 LG 1854 또는 Lenovo 17AA.
+/// 펌웨어의 "끄기"가 다시 켜기가 되는 PC 를 가리는 데만 쓴다 (마스터님 LG 그램 16Z90S 실측 2026-12-17, 회사 Lenovo 2번 노트북 2026-12-18 — 둘 다 인텔 무선랜을 켠 PC. 다른 PC 는 펌웨어 끄기 그대로).
+fn direct_off_machine() -> bool {
+    [0x8000_002Cu32, 0x8000_FB2C].iter().any(|&a| {
+        outl(0xCF8, a);
+        let v: u32;
+        // SAFETY: PCI 설정 자료 포트 0xCFC 읽기.
+        unsafe { core::arch::asm!("in eax, dx", in("dx") 0xCFCu16, out("eax") v, options(nomem, nostack, preserves_flags)) };
+        matches!(v & 0xFFFF, 0x1854 | 0x17AA)
+    })
+}
+
+/// 직접 끄기에 쓸 ACPI 값
+#[derive(Debug, Clone, Copy)]
+pub struct AcpiOff {
+    smi: u16,
+    enable: u8,
+    evt: [u16; 2],
+    evt_len: u8,
+    cnt: [u16; 2],
+    gpe: [u16; 2],
+    gpe_len: [u8; 2],
+    slp: (u8, u8),
+}
+
+/// FADT 와 DSDT `_S5_` 에서 직접 끄기 값을 모은다. LG·Lenovo 가 아니거나 값이 없으면 `None`.
+pub fn acpi_off_info(t: &BspToken) -> Option<AcpiOff> {
+    if !direct_off_machine() {
+        return None;
+    }
+    let (f, flen) = find_acpi_table(t, b"FACP", 116)?;
+    // SAFETY: find_acpi_table 이 길이(116 이상)를 확인. DSDT 는 FADT 가 가리키는 펌웨어 메모리, 서명·길이를 확인하고 읽기만.
+    unsafe {
+        let rd8 = |o: usize| *f.add(o);
+        let rd32 = |p: *const u8| u32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)]);
+        let port = |o: usize| u16::try_from(rd32(f.add(o))).unwrap_or(0);
+        let x = if flen >= 148 { u64::from(rd32(f.add(140))) | (u64::from(rd32(f.add(144))) << 32) } else { 0 };
+        let dsdt = if x != 0 { x } else { u64::from(rd32(f.add(40))) } as usize as *const u8;
+        if dsdt.is_null() || core::slice::from_raw_parts(dsdt, 4) != b"DSDT" {
+            return None;
+        }
+        let len = rd32(dsdt.add(4)) as usize;
+        if !(36..0x40_0000).contains(&len) {
+            return None;
+        }
+        let slp = crate::acpi_s5::parse_s5(core::slice::from_raw_parts(dsdt.add(36), len - 36))?;
+        let info = AcpiOff {
+            smi: port(48),
+            enable: rd8(52),
+            evt: [port(56), port(60)],
+            evt_len: rd8(88),
+            cnt: [port(64), port(68)],
+            gpe: [port(80), port(84)],
+            gpe_len: [rd8(92), rd8(93)],
+            slp,
+        };
+        (info.cnt[0] != 0).then_some(info)
+    }
+}
+
+/// 펌웨어에 부탁하지 않고 직접 끈다: ACPI 켜기 → 깨우기 신호(PM1·GPE) 끄고 지우기 → SLP_TYP|SLP_EN. 꺼지면 돌아오지 않는다.
+fn acpi_off(t: &BspToken, a: &AcpiOff) {
+    if inw(a.cnt[0]) & 1 == 0 && a.smi != 0 && a.enable != 0 {
+        outb(a.smi, a.enable);
+        for _ in 0..300 {
+            if inw(a.cnt[0]) & 1 != 0 {
+                break;
+            }
+            stall(t, 10_000);
+        }
+    }
+    // 켜져 있는 깨우기 신호가 있으면 꺼지자마자 다시 켜진다
+    for &e in a.evt.iter().filter(|&&p| p != 0 && a.evt_len >= 4) {
+        outw(e + u16::from(a.evt_len / 2), 0);
+        outw(e, 0xFFFF);
+    }
+    for (&g, &n) in a.gpe.iter().zip(&a.gpe_len).filter(|&(&g, &n)| g != 0 && n >= 2) {
+        for i in 0..u16::from(n / 2) {
+            outb(g + u16::from(n / 2) + i, 0);
+            outb(g + i, 0xFF);
+        }
+    }
+    for (&c, typ) in a.cnt.iter().zip([a.slp.0, a.slp.1]).filter(|&(&c, _)| c != 0) {
+        let v = (inw(c) & !(7 << 10) & !(1 << 13)) | (u16::from(typ) << 10);
+        outw(c, v);
+        outw(c, v | (1 << 13));
+    }
+    stall(t, 2_000_000);
+}
+
 /// PC 전원을 끈다 (펌웨어 런타임 `ResetSystem` 종류 2 = ResetShutdown, 9.0.23 `P.poweroff`). 돌아오지 않는다 — 돌아오면 실패
 pub fn power_off(t: &BspToken) {
+    // LG·Lenovo 노트북은 펌웨어 끄기가 다시 켜기가 됨 — 깨우기 신호를 지우고 직접 끄고, 안 꺼지면 아래 펌웨어 길로
+    if let Some(a) = acpi_off_info(t) {
+        acpi_off(t, &a);
+    }
     let rs = st(t).runtime_services as *const RuntimeServices;
     if rs.is_null() {
         return;

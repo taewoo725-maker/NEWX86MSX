@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-11-28
+// made in Kim.T.W. 수정일 : 2026-12-17
 //! HD Audio 의 순수 계산 부분 — 레지스터·펌웨어를 만지지 않아 호스트에서 시험된다 (`hda.rs` 가 쓴다).
 //!
 //! 근거: Intel HDA 사양 1.0a (연결 목록 range 7.1.2, RIRB 4.4.2, GPIO 7.3.3.22~24, 전원 7.3.3.10) —
@@ -173,6 +173,9 @@ pub enum QStep {
     DelayMs(u16),
     /// 코덱 노드에 verb 를 그대로 (노드, 20비트 내용) — Realtek COEF 쓰기(노드 0x20, 5h 인덱스·4h 값) 등
     Verb { nid: u8, payload: u32 },
+    /// ALC298 뒤의 스피커 앰프 켜기/끄기 ([`crate::hda_amp`], 값 = 앰프 수)
+    AmpsOn(u8),
+    AmpsOff(u8),
 }
 
 /// 코덱 퀴크: 코덱 ID(벤더 16 + 장치 16)와 서브시스템 ID(F20h, 코덱 구현 ID)가 **둘 다** 맞을 때만 쓴다.
@@ -187,11 +190,28 @@ pub struct Quirk {
     pub on_close: &'static [QStep],
 }
 
-/// 퀴크 표. **지금은 비어 있다**: 실측(레지스터 덤프) 없이 증폭기 COEF 를 쓰면 스피커를 상하게 할 수 있어,
-/// 기종별 시퀀스는 X86LINUXDUMP·진단 줄(`quirk none ssid=…`)로 SSID 를 확인한 뒤에 넣는다.
-/// 후보(문서 §9-2): LG gram ALC298 (10EC:0298) — SSID 1854:0488·0489·048A(Samsung amp V2 4개), 0554(2개), 0490(Style 14).
-/// 16Z90S 는 표에 없음 → SSID 부터 실측.
-pub const QUIRKS: &[Quirk] = &[];
+/// 퀴크 표. 앰프 값은 리눅스가 같은 번호에 쓰는 것. `051E`(16Z90S)만은 리눅스 표에 없어 같은 계열(4개) 값을 넣음 — 2026-12-17 실기(시험 PC 0번)에서 스피커 소리 남 확인.
+pub const QUIRKS: &[Quirk] = &[
+    amps(0x1854_0488, 4, "LG gram 16Z90R"),
+    amps(0x1854_0489, 4, "LG gram 16Z90R-A"),
+    amps(0x1854_048A, 4, "LG gram 17ZD90R"),
+    amps(0x1854_0554, 2, "LG gram 16Z90TR"),
+    amps(0x1854_0490, 4, "LG gram Style 14"),
+    amps(0x1854_051E, 4, "LG gram 16Z90S"),
+    amps(0x144D_C1AC, 2, "Galaxy Book2 Pro 360"),
+    amps(0x144D_C870, 2, "Galaxy Book2 Pro"),
+    amps(0x144D_C872, 2, "Galaxy Book2 Pro"),
+    amps(0x144D_C886, 4, "Galaxy Book3 Pro"),
+    amps(0x144D_C1CA, 4, "Galaxy Book3 Pro 360"),
+    amps(0x144D_C1CB, 4, "Galaxy Book3 Pro 360"),
+    amps(0x144D_C1CC, 4, "Galaxy Book3 Ultra"),
+];
+
+const fn amps(ssid: u32, n: u8, name: &'static str) -> Quirk {
+    let (on_open, on_close): (&[QStep], &[QStep]) =
+        if n == 2 { (&[QStep::AmpsOn(2)], &[QStep::AmpsOff(2)]) } else { (&[QStep::AmpsOn(4)], &[QStep::AmpsOff(4)]) };
+    Quirk { vid: 0x10EC_0298, ssid, name, on_open, on_close }
+}
 
 /// (코덱 ID, SSID) 로 퀴크 찾기
 pub fn lookup_quirk(table: &[Quirk], vid: u32, ssid: u32) -> Option<&Quirk> {

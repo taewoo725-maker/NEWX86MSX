@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-17
+// made in Kim.T.W. 수정일 : 2026-12-18
 //! X86MSX R 새 껍데기 — UEFI 앱 `x86msx-r` (S1a: 화면).
 //!
 //! 9.0.23 `uefi/main.c` `efi_main` 과 같은 순서: 감시 타이머 끔 → TSC 보정 → 기종 롬 읽기(부팅 볼륨
@@ -4822,6 +4822,10 @@ impl App<'_> {
         // 가끔 생기는 늦음은 1 분에 1 초 재는 것으로는 안 잡혀, 늦은 프레임은 따로 남긴다
         self.pace.busy += (f1 - f0).saturating_sub(vs_wait);
         // 9.0.23 `fe_speed_pct`: 플로피 모터가 돌며 접근 중이거나 하드를 읽고 쓰는 중(`DiskAccel`, 마지막 접근 뒤 200 ms), 인쇄하는 동안은 제한 없이
+        // 열 막기: 1 초쯤마다 (뜨거우면 클럭 상한을 내림)
+        if self.pace.frames % 60 == 30 {
+            let _ = hal::uefi::heat_guard();
+        }
         let hd_n = self.m.dev.media.ide.accesses();
         if hd_n != self.hd_act.0 {
             self.hd_act = (hd_n, f1);
@@ -11468,13 +11472,60 @@ fn boot_net(t: &BspToken, vol: &Option<BootVol>, ini: &Settings) -> BootNet {
         .map(|b| shell::wifiwin::parse_ath10k_ini(b));
     let mut net_plan = ini.net_plan();
     let wifi_wanted = net_plan.wifi_wanted() || net_plan.may_migrate();
-    // Realtek RTL8822CE: `DRV\rtw8822c_fw.bin`·`DRV\rtw8822c_phy.bin` 가 둘 다 있으면 드라이버에 넘긴다 (칩이 있는 PC 에서만 쓰임). 없으면 Qualcomm 만.
+    // Realtek·MediaTek 칩 표(`io_boot::RTW_CHIPS`·`MT_CHIPS`)의 칩마다 파일이 둘 다 있으면 드라이버에 넘긴다 (칩이 있는 PC 에서만 쓰임). 하나도 없으면 Qualcomm 만.
     let rtw_files = if wifi_wanted {
         vol.as_ref().and_then(|v| {
-            let fw = read_drv(t, v, "DRV\\rtw8822c_fw.bin", 300_000)?;
-            let phy = read_drv(t, v, "DRV\\rtw8822c_phy.bin", 100_000)?;
-            io_boot::set_rtw_files(&*fw, &*phy);
-            Some(())
+            let mut any = false;
+            for (i, c) in io_boot::RTW_CHIPS.iter().enumerate() {
+                let Some(fw) = read_drv(t, v, c.fw_file, 300_000) else { continue };
+                let Some(phy) = read_drv(t, v, c.phy_file, 256_000) else { continue }; // 8822B 표는 조건째 담아 170 KB
+                io_boot::set_rtw_files(i, &*fw, &*phy);
+                any = true;
+            }
+            // MediaTek 칩 표(`io_boot::MT_CHIPS`)도 같은 방식: 패치·RAM 펌웨어가 둘 다 있으면 넘긴다 (MT7922 RAM 은 1.2 MB)
+            for (i, c) in io_boot::MT_CHIPS.iter().enumerate() {
+                let Some(patch) = read_drv(t, v, c.patch_file, 300_000) else { continue };
+                let Some(ram) = read_drv(t, v, c.ram_file, 1_500_000) else { continue };
+                io_boot::set_mt_files(i, &*patch, &*ram);
+                any = true;
+            }
+            // 인텔 칩 표(`io_boot::IWL_CHIPS`): 줄마다 펌웨어 후보 셋(cc-a0 / QuZ·Qu-b0·Qu-c0 / so·ty·ma 의 gf·hr·gf4) + 같은 칸 PNVM —
+            // 있는 것만 넘기고 칩이 HW_REV·RF 번호로 고른다. 같은 이름은 한 번만 읽고, 없는 파일에 잡은 메모리는 다음 이름에 다시 쓴다
+            // (펌웨어 한 개 1.4~1.8 MB, PNVM 은 수십 KB).
+            let mut spare: Option<&'static mut [u8]> = None;
+            let mut spare_small: Option<&'static mut [u8]> = None;
+            let slots = |c: &io_boot::IwlChip| -> [(usize, &'static str); 6] {
+                [(0, c.fw_files[0]), (1, c.fw_files[1]), (2, c.fw_files[2]), (3, c.pnvm_files[0]), (4, c.pnvm_files[1]), (5, c.pnvm_files[2])]
+            };
+            for (ci, c) in io_boot::IWL_CHIPS.iter().enumerate() {
+                for (slot, name) in slots(c) {
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let seen = io_boot::IWL_CHIPS[..ci].iter().any(|p| slots(p).iter().any(|x| x.1 == name));
+                    if seen {
+                        continue;
+                    }
+                    let big = slot < 3;
+                    let pool = if big { &mut spare } else { &mut spare_small };
+                    let Some(buf) = pool.take().or_else(|| hal::uefi::alloc_pages(t, if big { 2_000_000 } else { 300_000 }, false)) else { continue };
+                    match v.read(t, name, buf) {
+                        Ok(n) if n > 0 => {
+                            let data: &'static [u8] = &buf[..n];
+                            for (cj, cc) in io_boot::IWL_CHIPS.iter().enumerate() {
+                                for (fj, nn) in slots(cc) {
+                                    if nn == name {
+                                        io_boot::set_iwl_files(cj, fj, data);
+                                    }
+                                }
+                            }
+                            any |= big;
+                        }
+                        _ => *pool = Some(buf),
+                    }
+                }
+            }
+            any.then_some(())
         })
     } else {
         None
@@ -11488,7 +11539,7 @@ fn boot_net(t: &BspToken, vol: &Option<BootVol>, ini: &Settings) -> BootNet {
                     fw: &*fw,
                     board2: b2.map_or(&[][..], |b| &*b),
                 }),
-                // Qualcomm 파일이 없어도 Realtek 파일이 있으면 무선 서비스는 켠다 (Qualcomm 칩이 없으면 그 쪽은 알아서 꺼짐)
+                // Qualcomm 파일이 없어도 Realtek·MediaTek 파일이 있으면 무선 서비스는 켠다 (Qualcomm 칩이 없으면 그 쪽은 알아서 꺼짐)
                 (None, _) if rtw_files.is_some() => Some(io_boot::WifiSetup {
                     fw: &[],
                     board2: &[],
@@ -15871,6 +15922,8 @@ fn boot_pool(t: &BspToken, usb_reserved: bool) -> BootPool<'_> {
             }
         ),
     );
+    // 열 조사 (2026-12-17 LG 그램 95℃): 일꾼이 몇이고 무엇으로 기다리는지
+    // 끄기가 다시 켜지는 LG 노트북에서 직접 끄기에 쓸 값 (다른 PC 는 None)
     CORES.store(
         pool_info.cpus_enabled as u32,
         core::sync::atomic::Ordering::Relaxed,
@@ -18368,8 +18421,13 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
         app.prof.ui_end(); // 앞 바퀴의 창/메뉴 구간이 `continue` 로 끝났으면 여기서 닫음
         hal::hda::hda_heartbeat(); // 소리 멈춤 감시: 메인 고리가 살아 있다는 표시 (펌웨어 타이머가 ≈167 ms 넘게 못 보면 링을 0 으로)
         bootlog::run_beat(1); // 시험판 멈춤 감시: 구간 번호
+        if bootlog::take_band_clear() {
+            app.disp.scr.invalidate(); // 멈춤 띠가 남아 있음 → 다음 그리기에서 여백까지 전부 다시
+        }
         app.midi_pump(t, tsc_hz, &mut usbio, &mut set_scratch); // MIDI 롬·SoundFont 읽기·롬 부팅을 프레임마다 조금씩 (읽는 중이 아니면 아무 일 없음)
+        bootlog::run_beat(11); // 11 = 롬 조금씩 읽기 (run.1 을 잘게: 2026-12-18 USB 뺄 때 run.1 에서 4 초)
         app.rom_pump(t, tsc_hz, &mut usbio, name); // 소리 탭에서 켠 MoonSound·Makoto 롬도 조금씩
+        bootlog::run_beat(12); // 12 = 시계·망
         // PC 시계 (1 초마다): 새로 쓰는 파일에 찍을 날짜·시각(상태 목록의 날짜), 그리고 RTC 가 있는 기종이면 PC 시계 → MSX RTC (9.0.23 `rtc_sync`):
         // 처음 한 번은 무조건, 그 뒤 1 초 넘게 어긋났을 때만(멈춤·속도 조절 뒤). (MSX 가 고친 시계를 PC 에 되돌려 쓰는 `rtc_push_pc` 는 PC 설정을 바꾸는 일이라 안 함)
         if rtc_last == 0 || f0 - rtc_last >= tsc_hz {
@@ -18437,6 +18495,8 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
         }
         // 무선: 저장한 공유기가 있으면 칩이 켜진 뒤 자동으로 접속한다 (켜는 것·접속은 IO 코어가 기다리지 않고 진행)
         let pz = app.prof.now();
+        // 네트워크 구간 조각별 시간 (2026-12-18 2번 PC: `hitch net 26·29 ms` — 무선 칩 쪽은 빠름)
+        let mut nt = [hal::time::tsc(); 5];
         if let Some(mut side) = net_side.as_ref().and_then(|p| p.wifi_side()) {
             let p = &mut side;
             if app.cur.net_wifi_on == Some(true) {
@@ -18460,7 +18520,9 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                 app.disp.toast.f(note, format_args!(""));
             }
         }
+        nt[1] = hal::time::tsc();
         // 시험판: 무선 켜기·스캔·접속 단계 기록(IO 코어가 쌓은 줄)을 껍데기 기록으로
+        nt[2] = hal::time::tsc();
         // 인터넷 시간 (9.0.23 `net_tick` → `ntp_step`·`ntp_apply`): 주소를 받으면 한 번 SNTP 로 PC 시계와 MSX RTC 를 맞춘다. PC 시계를 못 바꾸면 MSX 시계도 그대로
         // 상태를 쓰는 중에는 IO 코어가 네트워크 부름에 답하지 못해 주 코어가 기다리게 되므로 인터넷 시간은 뒤로 미룬다
         if !shell::doneroute::bg_busy()
@@ -18489,6 +18551,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                 bootlog::diag_note(format_args!("ntp: {}", ntp.text()));
             }
         }
+        nt[3] = hal::time::tsc();
         if app.net_rom_setup(
             &mut rom_setup,
             &mut net_side,
@@ -18501,7 +18564,22 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
             ntp.store(&mut app.cur);
             app.net_settings_save(t, tsc_hz, &mut usbio, &mut pers);
         }
+        nt[4] = hal::time::tsc();
+        let us = |a: u64, b: u64| b.wrapping_sub(a) * 1_000_000 / tsc_hz.max(1);
+        if us(nt[0], nt[4]) >= 8_000 {
+            let rs = rom_setup.as_ref().map_or(0, |s| u8::from(s.is_boot()) + 1);
+            bootlog::diag_note(format_args!(
+                "net slow: total {} us = wifi auto/notice {} + wifi log {} + ntp {} + rom setup {} (rom_setup {})",
+                us(nt[0], nt[4]),
+                us(nt[0], nt[1]),
+                us(nt[1], nt[2]),
+                us(nt[2], nt[3]),
+                us(nt[3], nt[4]),
+                rs
+            ));
+        }
         app.prof.since(Zone::Net, pz);
+        bootlog::run_beat(13); // 13 = 키·USB 장치 받기
         // 키: 받은 바이트·보고 → 앞단 → 입력 계층 → MSX 키 행렬 (9.0.23: kbc_poll·input_poll → fe_frame 의 process_keys → msx_run_frame)
         // USB 메모리를 빼거나 다시 꽂으면 알림 (MSX 는 계속 돎)
         if let Some(st) = usbio.as_ref() {
@@ -18544,7 +18622,9 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                 }
             }
         }
+        bootlog::run_beat(14); // 14 = 마우스·터치패드 읽기
         app.hid.inp.poll(t, ms(f0));
+        bootlog::run_beat(15); // 15 = 입력을 MSX 로
         let kx = shell::mousein::MsxMouse::kx(
             app.disp.scr.out_w,
             app.disp.scr.out_h,

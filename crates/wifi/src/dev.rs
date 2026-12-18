@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-08
+// made in Kim.T.W. 수정일 : 2026-12-18
 //! 무선 칩 드라이버가 구현하는 [`WifiDev`] 특성과, 그 위에서 접속(스캔 → 인증·결합 → WPA2 4-way → 키 설치)을 이끌고
 //! `net::Nic`(smoltcp 가 쓰는 랜카드)로 보이는 [`WifiLink`].
 //!
@@ -138,19 +138,27 @@ pub const FAIL_DEV: i32 = 400;
 pub const FAIL_LINK: i32 = 500;
 
 /// 접속을 이끄는 공통 계층. 칩 `D` 를 소유하고 `net::Nic` 로 보인다.
+/// 한 걸음에 PBKDF2 몇 번 (한 번 ≈ SHA-1 블록 2 개, 실기 약 1 ms/512 번 — 8192 번이 16 걸음에 나뉨)
+const PMK_STEP: u32 = 512;
+/// PMK 조각 사이 (ms). 16 조각 × 8 ms ≈ 0.13 초 — 공유기 찾기(수 초) 안에 끝난다
+const PMK_GAP_MS: u32 = 8;
+
 pub struct WifiLink<D: WifiDev> {
     pub dev: D,
     st: LinkState,
     ssid: [u8; 32],
     ssid_len: usize,
-    pass: [u8; 64],
-    pass_len: usize,
     target: Ap,
     /// 마지막으로 접속에 성공한 공유기: 다시 접속할 때 주변을 찾지 않고 바로 간다
     known: Option<Ap>,
     /// 지금이 그 바로 가기 (실패하면 보통대로 찾는다)
     quick: bool,
     supp: Option<Supplicant>,
+    /// 암호 → PMK 계산을 찾는 동안 조금씩 해 둔다 (한 번에 하면 MSX 가 ~40 ms 멈춤)
+    pmk_job: Option<wpa::PmkJob>,
+    pmk: Option<[u8; 32]>,
+    /// PMK 조각을 마지막으로 한 때 (ms) — 걸음은 IO 반복마다 여러 번 불리므로 시간으로 띄운다
+    pmk_at: u32,
     t0: u32,
     now: u32,
     seed: u64,
@@ -172,12 +180,13 @@ impl<D: WifiDev> WifiLink<D> {
             st: LinkState::Idle,
             ssid: [0; 32],
             ssid_len: 0,
-            pass: [0; 64],
-            pass_len: 0,
             target: Ap::EMPTY,
             known: None,
             quick: false,
             supp: None,
+            pmk_job: None,
+            pmk: None,
+            pmk_at: 0,
             t0: 0,
             now: 0,
             seed,
@@ -208,7 +217,7 @@ impl<D: WifiDev> WifiLink<D> {
         &self.ssid[..self.ssid_len]
     }
 
-    /// 접속을 시작한다: 암호로 PMK 를 만들고(PBKDF2 4096 회) 공유기를 찾아 결합한다. 암호가 비었으면 `false`(열린 공유기는 이 판에서 지원하지 않음 — WPA2 만).
+    /// 접속을 시작한다: 암호로 PMK 를 만들기 시작하고(PBKDF2 4096 회 × 2, 걸음마다 조금씩 — 암호 자체는 남기지 않음) 공유기를 찾아 결합한다. 암호가 비었으면 `false`(열린 공유기는 이 판에서 지원하지 않음 — WPA2 만).
     pub fn connect(&mut self, ssid: &[u8], pass: &[u8]) -> bool {
         if ssid.is_empty() || ssid.len() > 32 || pass.len() < 8 || pass.len() > 63 {
             return false;
@@ -216,8 +225,7 @@ impl<D: WifiDev> WifiLink<D> {
         self.disconnect();
         self.ssid[..ssid.len()].copy_from_slice(ssid);
         self.ssid_len = ssid.len();
-        self.pass[..pass.len()].copy_from_slice(pass);
-        self.pass_len = pass.len();
+        (self.pmk_job, self.pmk) = (Some(wpa::PmkJob::new(pass, ssid)), None);
         self.t0 = self.now;
         self.scan_requested = false;
         self.quick = false;
@@ -257,6 +265,15 @@ impl<D: WifiDev> WifiLink<D> {
     pub fn step(&mut self, now: u32) {
         self.now = now;
         self.dev.poll(now);
+        // 한 조각(~1 ms)은 PMK_GAP_MS 마다 한 번만 (2026-12-18 1217w 그램: 걸음마다 했더니 한 프레임에 다 몰려 `net 16.8 ms`)
+        if let Some(j) = self.pmk_job.as_mut()
+            && now.wrapping_sub(self.pmk_at) >= PMK_GAP_MS
+        {
+            self.pmk_at = now;
+            if let Some(k) = j.run(PMK_STEP) {
+                (self.pmk, self.pmk_job) = (Some(k), None);
+            }
+        }
         let before = self.st;
         match self.st {
             LinkState::Idle | LinkState::NotFound | LinkState::Failed(_) | LinkState::Connected => {}
@@ -349,9 +366,10 @@ impl<D: WifiDev> WifiLink<D> {
     fn step_assoc(&mut self) {
         match self.dev.assoc_state() {
             AssocState::Done => {
-                let pass = self.pass;
-                let pl = self.pass_len;
-                let pmk = wpa::pmk(&pass[..pl], &self.ssid[..self.ssid_len]);
+                // PMK 가 아직이면(바로 가기로 찾기 없이 왔을 때) 다음 걸음까지 기다린다 — 몇 걸음이면 끝남
+                let Some(pmk) = self.pmk else {
+                    return;
+                };
                 let own = crate::dot11::own_rsn_ie(crate::dot11::group_cipher(&self.target.rsn[..usize::from(self.target.rsn_len)]));
                 let sn = self.nonce();
                 self.supp = Some(Supplicant::new(pmk, self.target.bssid, self.dev.mac(), own, sn));

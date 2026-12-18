@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-05
+// made in Kim.T.W. 수정일 : 2026-12-18
 //! I2C 터치패드 (HID over I2C, AMD DesignWare I2C) — 9.0.23 `uefi/i2cdiag.c` 의 3.8.8~4.0.15 부분 (`i2c_tp_init`·`hid_probe`·`parse_rdesc`·`tp_read_one`·`i2c_tp_read`).
 //!
 //! 노트북 터치패드가 USB·PS/2·펌웨어 포인터 어디에도 안 잡힐 때의 마지막 길:
@@ -7,7 +7,10 @@
 //! 2. 그 컨트롤러(DesignWare I2C 마스터 레지스터를 직접)로 HID 설명자(레지스터 0x0001, 안 되면 0x0020)를 읽고, 보고서 설명자·전원 켜기·리셋을 한다.
 //! 3. 보고서 설명자에서 상대 마우스(단추·X·Y·휠) 자리를 찾고, 새 보고가 있을 때(INT 선이 낮을 때, GPIO 를 못 찾으면 같은 보고가 연달아 오면 버림)만 읽어 이동량을 쌓는다.
 //!
-//! 9.0.23 과 같게 **AMD CPU 에서만** 시도한다(인텔은 8.0.220 부터 건드리지 않음 — 터치패드가 PS/2 로 동작). 진단 화면용 정보·`I2C_TP.TXT` 덤프는 옮기지 않았다 (어디까지 갔는지만 [`Probe`] 로 알려 줌 — 시험판 기록용).
+//! 2026-12-18: **인텔도 시도한다** — PS/2 마우스가 없을 때만 (2번 시험 PC Lenovo 처럼 터치패드가 I2C 에만 있는 노트북).
+//! 인텔 LPSS I2C 는 같은 DesignWare 이고, 리눅스 `intel-lpss`·`i2c-designware` 순서대로 PCI(0:15.x·0:19.x)에서 찾아 D0·메모리 켜기·리셋 풀기(개인 레지스터 0x204 = 7)를 한 뒤,
+//! 클럭이 120 MHz 로 정해져 있어 ACPI 가 400 kHz 이상이라 하면 빠른 속도로 읽는다(메인 코어 읽기 시간을 짧게). 인텔 INT 선(GPIO)은 아직 안 읽는다.
+//! AMD 는 9.0.23 그대로. 진단 화면용 정보·`I2C_TP.TXT` 덤프는 옮기지 않았다 (어디까지 갔는지만 [`Probe`] 로 알려 줌 — 시험판 기록용).
 //! 실제 AMD 노트북 없이는 확인할 수 없다 — 코드는 9.0.23 을 그대로 따랐다.
 
 use crate::BspToken;
@@ -25,9 +28,34 @@ struct DwCtl {
 #[derive(Clone, Copy)]
 struct I2cDev {
     addr: u16,
+    /// ACPI 가 말한 속도 (Hz), 터치패드 ID(_HID·_CID) 장치 안에 있었나
+    speed: u32,
+    touch: bool,
     src: [u8; 5],
     gpin: i32,
     gpol: i32,
+}
+
+/// PCI 설정 읽기 (버스 0, 포트 0xCF8·0xCFC — 읽기만)
+fn pci_rd(dev: u8, func: u8, off: u8) -> u32 {
+    let a = 0x8000_0000u32 | u32::from(dev) << 11 | u32::from(func) << 8 | u32::from(off & 0xFC);
+    let v: u32;
+    // SAFETY: PCI 설정 주소·자료 포트(0xCF8·0xCFC) — 주소 쓰고 자료 읽기만.
+    unsafe {
+        core::arch::asm!("out dx, eax", in("dx") 0xCF8u16, in("eax") a, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("in eax, dx", in("dx") 0xCFCu16, out("eax") v, options(nomem, nostack, preserves_flags));
+    }
+    v
+}
+
+/// PCI 설정 쓰기 (버스 0) — 인텔 LPSS 깨우기에만
+fn pci_wr(dev: u8, func: u8, off: u8, v: u32) {
+    let a = 0x8000_0000u32 | u32::from(dev) << 11 | u32::from(func) << 8 | u32::from(off & 0xFC);
+    // SAFETY: PCI 설정 주소·자료 포트. LPSS 의 명령·전원 레지스터에만 쓴다.
+    unsafe {
+        core::arch::asm!("out dx, eax", in("dx") 0xCF8u16, in("eax") a, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("out dx, eax", in("dx") 0xCFCu16, in("eax") v, options(nomem, nostack, preserves_flags));
+    }
 }
 
 fn rd32(p: &[u8], i: usize) -> u32 {
@@ -90,8 +118,17 @@ fn scan_aml(t: &[u8], f: &mut Found) {
             last_hid = i;
             last_hid_touch = hid_value_is_touch(t, i + 4);
         }
+        // 인텔 노트북은 _HID 를 메서드로 바꾸고 _CID "PNP0C50" 만 고정인 일이 많다 (Lenovo)
+        if t[i] == b'_' && t[i + 1] == b'C' && t[i + 2] == b'I' && t[i + 3] == b'D' && i + 12 < len && hid_value_is_touch(t, i + 4) {
+            last_hid_touch = true;
+        }
         // 장치: Name(_HID, "AMDI001x")
-        if is_hid && t[i + 4] == 0x0D && &t[i + 5..i + 12] == b"AMDI001" && f.nctls < CTL_MAX {
+        // 인텔 LPSS I2C 가 ACPI 모드일 때(PCI 에서 숨김): INT33C2·INT33C3·INT3432·INT3433·INT3442~INT3447
+        let intel_acpi = is_hid
+            && t[i + 4] == 0x0D
+            && t[i + 12] == 0
+            && matches!(&t[i + 5..i + 12], b"INT33C2" | b"INT33C3" | b"INT3432" | b"INT3433" | b"INT3442" | b"INT3443" | b"INT3444" | b"INT3445" | b"INT3446" | b"INT3447");
+        if is_hid && t[i + 4] == 0x0D && (&t[i + 5..i + 12] == b"AMDI001" || intel_acpi) && f.nctls < CTL_MAX {
             let mut c = DwCtl { name: [b'?', 0, 0, 0, 0], base: 0 };
             if t[i - 1] == 0x08 && i > 6 && nm_ok(t, i - 5) {
                 c.name = [t[i - 5], t[i - 4], t[i - 3], t[i - 2], 0];
@@ -146,8 +183,8 @@ fn scan_aml(t: &[u8], f: &mut Found) {
                 i += 1;
                 continue;
             }
-            let mut d = I2cDev { addr, src: [b'?', 0, 0, 0, 0], gpin: -1, gpol: 1 };
-            let _ = (last_hid, last_hid_touch); // 터치패드 표시(`touch`)는 인텔에서만 쓰였다
+            let mut d = I2cDev { addr, speed: sp, touch: last_hid_touch, src: [b'?', 0, 0, 0, 0], gpin: -1, gpol: 1 };
+            let _ = last_hid;
             // 같은 _CRS 근처의 GpioInt(0x8C): 8C len(2) rev type=0 gflags(2) iflags(2) cfg(1) drive(2) debounce(2) pintable-off(2) ...
             'g: for dir in 0..2 {
                 for k in 1..200i64 {
@@ -265,6 +302,8 @@ fn scan_acpi(t: &BspToken, f: &mut Found) {
 /// DesignWare I2C 마스터 (레지스터를 직접)
 struct Dw {
     base: usize,
+    /// 400 kHz (인텔 120 MHz 클럭일 때만)
+    fast: bool,
 }
 
 impl Dw {
@@ -290,11 +329,19 @@ impl Dw {
         if !self.wait_en(t, 0) {
             return false;
         }
-        self.wg(0x00, 0x63); // 마스터, 표준 속도, 재시작 허용, 슬레이브 끔
+        self.wg(0x00, if self.fast { 0x65 } else { 0x63 }); // 마스터, 표준(1)·빠른(2) 속도, 재시작 허용, 슬레이브 끔
         self.wg(0x30, 0); // 인터럽트 마스크
         self.wg(0x04, u32::from(addr) & 0x3FF);
         self.wg(0x14, 0x3A0);
         self.wg(0x18, 0x400); // 표준 속도 SCL 높음·낮음 (입력 클럭 100~150MHz 에서 50~80kHz)
+        if self.fast {
+            // 120 MHz 에서 400 kHz — 리눅스 i2c_dw_scl_hcnt/lcnt 그대로: (0.6+0.3 us)×120 - 3 = 105, (1.3+0.3 us)×120 - 1 = 191
+            self.wg(0x1C, 105);
+            self.wg(0x20, 191);
+            if self.rg(0x7C) & 0xFFFF <= 1 {
+                self.wg(0x7C, 28); // SDA 붙잡기 230 ns (리눅스 spt_i2c_info)
+            }
+        }
         self.wg(0x38, 0);
         self.wg(0x3C, 0); // RX/TX 문턱
         let _ = self.rg(0x40);
@@ -499,6 +546,8 @@ pub struct Stat {
     /// 쌓은 이동량의 크기 합, 마지막으로 읽은 앞 8 바이트(버린 것 포함)
     pub moved: u32,
     pub last: [u8; 8],
+    /// 한 번 읽기에 걸린 가장 긴 시간 (TSC 천 단위 — 메인 코어가 기다린 시간)
+    pub max_kt: u32,
     /// INT 선: 핀 번호, 극성, 핀 레지스터 값 (GPIO 를 안 쓰면 `None`)
     pub pin: i32,
     pub pol: i32,
@@ -541,7 +590,11 @@ impl I2cTp {
         if self.maxin > 32 {
             self.maxin = 32;
         }
-        if !self.dw.xfer(t, &[], &mut b[..self.maxin]) {
+        let t0 = crate::time::tsc();
+        let ok = self.dw.xfer(t, &[], &mut b[..self.maxin]);
+        let kt = (crate::time::tsc().wrapping_sub(t0) / 1000) as u32;
+        self.stat.max_kt = self.stat.max_kt.max(kt);
+        if !ok {
             self.xerr += 1;
             self.dw.setup(t, self.addr);
             return false;
@@ -619,6 +672,23 @@ impl I2cTp {
 #[derive(Clone, Copy, Default)]
 pub struct Probe {
     pub amd: bool,
+    /// 인텔 LPSS 컨트롤러 (PCI 0:15.x·0:19.x): (장치·기능, 장치 ID, 메모리 주소, DesignWare ID) (시험판 기록)
+    pub lpss: [(u8, u16, u32, u32); 6],
+    pub nlpss: usize,
+    /// 인텔: 이미 PS/2 마우스가 있어 안 찾음
+    pub skip_ps2: bool,
+    /// 쓴 장치: 터치 표시, ACPI 속도, 빠른 속도로 읽음
+    pub touch: bool,
+    pub speed: u32,
+    pub fast: bool,
+    /// HID 설명자의 제조사·제품 번호, 리셋 답을 기다린 횟수
+    pub vid: u16,
+    pub pid: u16,
+    pub reset_wait: u32,
+    /// HID 설명자 30 바이트, 보고서 설명자 앞 128 바이트, 마우스 보고 번호
+    pub hid_raw: [u8; 30],
+    pub rdesc_raw: [[u8; 32]; 4],
+    pub rid: u8,
     /// ACPI 에서 찾은 I2C 컨트롤러·I2C 장치 수
     pub ctls: usize,
     pub devs: usize,
@@ -641,21 +711,137 @@ pub struct Probe {
     pub mouse: bool,
 }
 
-/// I2C 터치패드 찾기·켜기 (9.0.23 `i2c_tp_init` + `hid_probe`). AMD CPU 가 아니거나 못 찾으면 `None`. 없으면 바로 돌아온다.
-pub fn init(t: &BspToken, p: &mut Probe) -> Option<I2cTp> {
-    // 9.0.23: AMD 에서 시험됨, 인텔은 건드리지 않음 (8.0.220), 그 밖의 CPU 도 건드리지 않음
+/// 인텔 LPSS 컨트롤러 이름 (리눅스·DSDT 차례: 0:15.0~3 = I2C0~3, 0:19.2 = I2C4, 0:19.1 = I2C5)
+fn lpss_name(dev: u8, func: u8) -> [u8; 5] {
+    let n = match (dev, func) {
+        (0x15, f) => b'0' + f,
+        (0x19, 2) => b'4',
+        (0x19, 1) => b'5',
+        _ => b'?',
+    };
+    [b'I', b'2', b'C', n, 0]
+}
+
+/// 인텔 LPSS 컨트롤러 깨우기 (리눅스 `intel-lpss`): D0, 메모리 켜기, 개인 레지스터(0x200) 리셋 풀기. 메모리 주소(없으면 0)
+fn lpss_wake(t: &BspToken, dev: u8, func: u8) -> u32 {
+    let lo = pci_rd(dev, func, 0x10);
+    if lo & 1 != 0 {
+        return 0; // 입출력 주소 — LPSS 가 아님
+    }
+    let hi = if lo & 6 == 4 { pci_rd(dev, func, 0x14) } else { 0 };
+    if hi != 0 || lo & !0xFFF == 0 {
+        return 0; // 4 GiB 위는 안 씀 (펌웨어 쪽 1:1 지도가 4 GiB 아래만 확실)
+    }
+    // 전원 관리 능력 찾기 → D0
+    if pci_rd(dev, func, 4) & (1 << 20) != 0 {
+        let mut c = (pci_rd(dev, func, 0x34) & 0xFC) as u8;
+        for _ in 0..16 {
+            if c < 0x40 {
+                break;
+            }
+            let v = pci_rd(dev, func, c);
+            if v & 0xFF == 1 {
+                let pm = pci_rd(dev, func, c + 4);
+                if pm & 3 != 0 {
+                    pci_wr(dev, func, c + 4, pm & !3);
+                    super::stall(t, 10_000);
+                }
+                break;
+            }
+            c = ((v >> 8) & 0xFC) as u8;
+        }
+    }
+    let cmd = pci_rd(dev, func, 4);
+    if cmd & 2 == 0 {
+        pci_wr(dev, func, 4, (cmd & 0xFFFF) | 2);
+    }
+    let base = (lo & !0xFFF) as usize;
+    // SAFETY: 방금 켠 LPSS 메모리 영역의 개인 레지스터 — 리눅스 intel_lpss_init_dev 와 같게: RESETS(0x204) 0 → 7, REMAP_ADDR(0x240) = 자기 주소.
+    unsafe {
+        let r = (base + 0x204) as *mut u32;
+        write_volatile(r, 0);
+        write_volatile(r, 7);
+        write_volatile((base + 0x240) as *mut u32, lo & !0xFFF);
+        write_volatile((base + 0x244) as *mut u32, 0);
+    }
+    super::stall(t, 1000);
+    lo & !0xFFF
+}
+
+/// I2C 터치패드 찾기·켜기 (9.0.23 `i2c_tp_init` + `hid_probe`). 못 찾으면 `None`. 없으면 바로 돌아온다.
+/// `have_ps2_mouse`: 인텔에서는 PS/2 마우스(터치패드)가 이미 켜졌으면 손대지 않는다.
+pub fn init(t: &BspToken, p: &mut Probe, have_ps2_mouse: bool) -> Option<I2cTp> {
     // SAFETY: CPUID 는 x86_64 에서 항상 쓸 수 있다.
     let c = core::arch::x86_64::__cpuid(0);
     let amd = c.ebx == 0x6874_7541 && c.edx == 0x6974_6E65 && c.ecx == 0x444D_4163;
+    let intel = c.ebx == 0x756E_6547 && c.edx == 0x4965_6E69 && c.ecx == 0x6C65_746E;
     p.amd = amd;
-    if !amd {
+    if !amd && !intel {
         return None;
     }
-    let mut f = Found { ctls: [DwCtl { name: [0; 5], base: 0 }; CTL_MAX], nctls: 0, devs: [I2cDev { addr: 0, src: [0; 5], gpin: -1, gpol: 1 }; DEV_MAX], ndevs: 0, gpio_base: 0 };
+    if intel && have_ps2_mouse {
+        p.skip_ps2 = true;
+        return None;
+    }
+    let mut f = Found {
+        ctls: [DwCtl { name: [0; 5], base: 0 }; CTL_MAX],
+        nctls: 0,
+        devs: [I2cDev { addr: 0, speed: 0, touch: false, src: [0; 5], gpin: -1, gpol: 1 }; DEV_MAX],
+        ndevs: 0,
+        gpio_base: 0,
+    };
     scan_acpi(t, &mut f);
     (p.ctls, p.devs, p.gpio_base) = (f.nctls, f.ndevs, f.gpio_base);
     for (o, d) in p.dev.iter_mut().zip(&f.devs[..f.ndevs]) {
         *o = (d.addr, d.src);
+    }
+    if intel {
+        f.gpio_base = 0; // 인텔 GPIO 는 AMD 와 달라 INT 선을 안 읽는다
+        // PCI 에 보이는 컨트롤러가 먼저: DSDT 에는 쓰지 않는 ACPI 모드 예비 장치(INT344x)도 들어 있어 칸을 다 채울 수 있다 (2026-12-18 2번 PC: 6 칸이 차서 0:15.0 을 못 넣었음)
+        let acpi_ctls = (f.ctls, f.nctls);
+        f.nctls = 0;
+        for (dev, func) in [(0x15u8, 0u8), (0x15, 1), (0x15, 2), (0x15, 3), (0x19, 1), (0x19, 2)] {
+            let id = pci_rd(dev, func, 0);
+            if id & 0xFFFF != 0x8086 {
+                continue;
+            }
+            let class = pci_rd(dev, func, 8) >> 16;
+            if class != 0x0C80 && class != 0x1180 {
+                continue; // 직렬 버스(0C80)·신호 처리(1180, 스카이레이크~카비레이크)만
+            }
+            let base = lpss_wake(t, dev, func);
+            // SAFETY: 위에서 켠 LPSS I2C 메모리 영역의 ID 레지스터(읽기만).
+            let comp = if base != 0 { unsafe { read_volatile((base as usize + 0xFC) as *const u32) } } else { 0 };
+            if p.nlpss < p.lpss.len() {
+                p.lpss[p.nlpss] = (dev << 3 | func, (id >> 16) as u16, base, comp);
+                p.nlpss += 1;
+            }
+            if base != 0 && comp == 0x4457_0140 && f.nctls < CTL_MAX {
+                f.ctls[f.nctls] = DwCtl { name: lpss_name(dev, func), base };
+                f.nctls += 1;
+            }
+        }
+        if f.nctls == 0 {
+            (f.ctls, f.nctls) = acpi_ctls; // PCI 에서 숨긴 노트북 (ACPI 모드)
+        }
+        // 터치 표시가 있는 장치만 (없으면 모두 — HID 설명자 모양으로 거름)
+        if f.devs[..f.ndevs].iter().any(|d| d.touch) {
+            let mut k = 0;
+            for i in 0..f.ndevs {
+                if f.devs[i].touch {
+                    f.devs[k] = f.devs[i];
+                    k += 1;
+                }
+            }
+            f.ndevs = k;
+        }
+        // 이름이 맞는 컨트롤러가 없는 장치는 이름 없음으로 → 모든 컨트롤러에서 시도
+        for i in 0..f.ndevs {
+            let src = f.devs[i].src;
+            if !f.ctls[..f.nctls].iter().any(|c| c.name == src) {
+                f.devs[i].src = [b'?', 0, 0, 0, 0];
+            }
+        }
     }
     if f.nctls == 0 || f.ndevs == 0 {
         return None;
@@ -666,14 +852,14 @@ pub fn init(t: &BspToken, p: &mut Probe) -> Option<I2cTp> {
         if ctl.base == 0 {
             continue;
         }
-        if first_named {
+        if first_named && !intel {
             // 이름이 맞는 컨트롤러만
             let m = f.devs[..f.ndevs].iter().any(|d| d.src == ctl.name);
             if !m && f.ndevs > 0 {
                 continue;
             }
         }
-        let dw = Dw { base: ctl.base as usize };
+        let mut dw = Dw { base: ctl.base as usize, fast: false };
         let comp = dw.rg(0xFC);
         if comp != 0x4457_0140 {
             p.dw_bad_id = comp;
@@ -682,9 +868,10 @@ pub fn init(t: &BspToken, p: &mut Probe) -> Option<I2cTp> {
         p.dw_ok += 1;
         for d in 0..f.ndevs {
             let dev = f.devs[d];
-            if dev.src != ctl.name && first_named {
+            if if intel { dev.src[0] != b'?' && dev.src != ctl.name } else { dev.src != ctl.name && first_named } {
                 continue;
             }
+            dw.fast = intel && dev.speed >= 400_000;
             if !dw.setup(t, dev.addr) {
                 p.setup_fail += 1;
                 continue;
@@ -711,6 +898,11 @@ pub fn init(t: &BspToken, p: &mut Probe) -> Option<I2cTp> {
             let h_rdreg = u16::from(hid[6]) | (u16::from(hid[7]) << 8);
             let h_maxin = usize::from(hid[10]) | (usize::from(hid[11]) << 8);
             let h_cmdreg = u16::from(hid[16]) | (u16::from(hid[17]) << 8);
+            let h_vid = u16::from(hid[20]) | (u16::from(hid[21]) << 8);
+            let h_pid = u16::from(hid[22]) | (u16::from(hid[23]) << 8);
+            (p.vid, p.pid) = (h_vid, h_pid);
+            // 리눅스 i2c-hid 퀴크: ELAN(04F3) 은 리셋 뒤 다시 켜기를 보내면 망가진다 (I2C_HID_QUIRK_NO_WAKEUP_AFTER_RESET)
+            let no_wake_after_reset = h_vid == 0x04F3;
             // 보고서 설명자
             let mut rdesc = [0u8; 1024];
             let mut rdesc_len = 0;
@@ -720,6 +912,9 @@ pub fn init(t: &BspToken, p: &mut Probe) -> Option<I2cTp> {
             // 전원 켜기 (SET_POWER ON): 명령 레지스터, 명령 0x0800
             let pw = [h_cmdreg as u8, (h_cmdreg >> 8) as u8, 0x00, 0x08];
             dw.xfer(t, &pw, &mut []);
+            if intel {
+                super::stall(t, 60_000); // 리눅스 i2c_hid_set_power: 켠 뒤 60 ms
+            }
             // 4.0.1: 리셋 (RESET 0x0100) 뒤 장치가 보내는 2바이트 0을 읽음. 찬 부팅에서 터치패드가 리셋 전엔 조용한 경우가 있어
             super::stall(t, 5000);
             let rs = [h_cmdreg as u8, (h_cmdreg >> 8) as u8, 0x00, 0x01];
@@ -732,16 +927,30 @@ pub fn init(t: &BspToken, p: &mut Probe) -> Option<I2cTp> {
                         dw.setup(t, dev.addr);
                         continue;
                     }
+                    p.reset_wait += 1;
                     if sb == [0, 0] {
                         break;
                     }
                 }
             }
-            dw.xfer(t, &pw, &mut []); // 리셋 뒤 다시 전원 켜기
-            super::stall(t, 5000);
+            if !no_wake_after_reset {
+                dw.xfer(t, &pw, &mut []); // 리셋 뒤 다시 전원 켜기
+            }
+            super::stall(t, if intel { 60_000 } else { 5000 });
             let map = parse_rdesc(&rdesc[..rdesc_len]);
             (p.addr, p.gpin, p.maxin, p.rdesc, p.mouse) = (dev.addr, dev.gpin, h_maxin, (h_rdlen, rdesc_len), map.ok);
+            // 시험판 기록: 설명자 그대로. (GET_REPORT 로 직접 묻기는 뺐다 — 2026-12-18 1218p: ELAN 이 그 뒤로 보고를 안 보냄)
+            p.hid_raw = hid;
+            for (k, row) in p.rdesc_raw.iter_mut().enumerate() {
+                let (a, b) = ((k * 32).min(rdesc_len), (k * 32 + 32).min(rdesc_len));
+                row[..b - a].copy_from_slice(&rdesc[a..b]);
+            }
+            p.rid = map.rid;
+            (p.touch, p.speed, p.fast) = (dev.touch, dev.speed, dw.fast);
             if !map.ok {
+                if intel {
+                    continue; // 터치스크린 등 — 다음 장치
+                }
                 return None; // 상대 마우스가 아님 (9.0.23: present = state==1 && hm.ok)
             }
             return Some(I2cTp {

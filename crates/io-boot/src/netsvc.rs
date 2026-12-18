@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-08
+// made in Kim.T.W. 수정일 : 2026-12-18
 //! 네트워크 서비스 (N3): 랜카드·IP 스택(`net::Net`)은 **IO 코어**가 돌리고(USB 컨트롤러를 IO 코어가 넘겨받았으므로), MSX 쪽(메인 코어)의 `NetHost` 는
 //! 요청을 IO 코어에 보내고 답을 기다리는 대리자([`NetProxy`])다 — 파일 서비스와 같은 생각이지만 호출이 작고 짧아 **칸이 하나인 동기 요청·답**으로 한다.
 //!
@@ -7,6 +7,7 @@
 //! 자주 읽는 망 상태(`NET_*`)와 "알릴 일" 깃발은 칸을 거치지 않고 원자 변수로 공개한다(상태 포트를 읽을 때마다 요청하지 않게).
 
 use core::cell::UnsafeCell;
+use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use io_usb::xhci::{Nic as UsbNic, Xhci};
@@ -20,6 +21,10 @@ use crate::wifisvc::{WifiAp, WifiRt, WifiStatus};
 pub const CALL_TIMEOUT_MS: u64 = 500;
 /// 한 번에 오가는 자료 최대(= 네트워크 카드 자료 창 `DATA_MAX`)
 pub const DATA: usize = 2048;
+/// [`Op::WifiAps`] 의 공유기 하나 크기 (SSID 33 · 길이 · 세기 · 보안 · 채널)
+const AP_REC: usize = 37;
+/// 한 번에 넘기는 공유기 수 (자료 창 2 KiB 안)
+pub const AP_BATCH: usize = DATA / AP_REC;
 
 const FREE: u8 = 0;
 const REQ: u8 = 1;
@@ -74,6 +79,80 @@ pub(crate) fn publish_wifi(s: &WifiStatus) {
         | u32::from(s.fail_code as u16);
     WIFI_NOW.store(v, Ordering::Relaxed);
 }
+/// 무선 상태 한 벌 (상태 · 무선 쪽 주소 정보 · 찾은 공유기) — IO 코어가 적고 메인은 **읽기만**(기다리지 않음).
+/// 2026-12-18 2번 PC: 창·자동 접속이 2 초마다 요청을 보내 IO 코어 답을 기다리느라 MSX 가 20~30 ms 멈췄음 (CLAUDE.md 1번)
+#[derive(Clone, Copy)]
+struct WifiSnap {
+    st: WifiStatus,
+    net: Option<NetStatus>,
+    n: u8,
+    aps: [WifiAp; SNAP_APS],
+}
+/// 사본에 담는 공유기 수 (창 목록 `MAX_ROWS` 48 과 같음)
+pub const SNAP_APS: usize = 48;
+/// 두 칸을 번갈아 적는다: IO 코어는 메인이 보지 않는 칸에 다 적은 뒤 [`SNAP_IDX`] 를 바꾼다.
+/// 메인이 한 칸을 베끼는 데 수 µs, 같은 칸을 다시 적는 것은 적어도 두 번 바꾼 뒤(수십 ms)라 겹치지 않는다.
+struct SnapBufs(UnsafeCell<MaybeUninit<[WifiSnap; 2]>>);
+// SAFETY: 쓰는 쪽은 IO 코어 하나, 읽는 쪽은 메인 하나 — 위의 두 칸 약속으로 같은 칸을 동시에 쓰고 읽지 않는다.
+unsafe impl Sync for SnapBufs {}
+static SNAP: SnapBufs = SnapBufs(UnsafeCell::new(MaybeUninit::uninit()));
+/// 다 적힌 칸 번호 (0·1), 아직 없으면 `SNAP_NONE`
+static SNAP_IDX: AtomicU8 = AtomicU8::new(SNAP_NONE);
+const SNAP_NONE: u8 = 0xFF;
+/// 마지막으로 적은 때(ms)와 그때의 상태 — IO 코어만 씀
+static SNAP_AT: AtomicU32 = AtomicU32::new(0);
+static SNAP_KEY: AtomicU32 = AtomicU32::new(u32::MAX);
+/// 바뀐 것이 없으면 이 간격(ms)마다 한 번 (공유기 세기·주고받은 수 갱신)
+const SNAP_MS: u32 = 50;
+
+/// 무선 상태 한 벌을 적는다 (IO 코어, 고리마다 부름). 단계·찾는 중·공유기 수·주소가 바뀌었거나 [`SNAP_MS`] 가 지났을 때만.
+pub(crate) fn publish_snap(w: &WifiRt, wnet: Option<&mut Net<'static>>, now_ms: u32) {
+    let st = w.status();
+    let net = wnet.map(net_status);
+    let key = u32::from(st.ready)
+        | u32::from(st.scanning) << 1
+        | u32::from(net.is_some_and(|n| n.has_ip)) << 2
+        | u32::from(net.is_some_and(|n| n.link)) << 3
+        | u32::from(st.step) << 8
+        | u32::from(st.ap_count) << 16
+        | u32::from(st.state) << 24;
+    if key == SNAP_KEY.load(Ordering::Relaxed) && now_ms.wrapping_sub(SNAP_AT.load(Ordering::Relaxed)) < SNAP_MS {
+        return;
+    }
+    SNAP_KEY.store(key, Ordering::Relaxed);
+    SNAP_AT.store(now_ms, Ordering::Relaxed);
+    let mut s = WifiSnap { st, net, n: 0, aps: [WifiAp::default(); SNAP_APS] };
+    for (i, a) in s.aps.iter_mut().enumerate() {
+        let Some(x) = w.ap(i) else { break };
+        *a = x;
+        s.n += 1;
+    }
+    let cur = SNAP_IDX.load(Ordering::Relaxed);
+    let next = if cur == 0 { 1 } else { 0 };
+    // SAFETY: 메인은 `cur` 칸만 읽는다(위 약속). `next` 칸은 지금 IO 코어(여기)만 만진다.
+    unsafe {
+        let p = (*SNAP.0.get()).as_mut_ptr() as *mut WifiSnap;
+        core::ptr::write_volatile(p.add(usize::from(next)), s);
+    }
+    SNAP_IDX.store(next, Ordering::Release);
+}
+
+/// 다 적힌 무선 상태 한 벌을 베낀다 (메인 — 기다리지 않음). 아직 없으면 `None`
+fn snap() -> Option<WifiSnap> {
+    let i = SNAP_IDX.load(Ordering::Acquire);
+    if i == SNAP_NONE {
+        return None;
+    }
+    // SAFETY: `i` 칸은 IO 코어가 다 적은 뒤 알린 칸이고, 다시 적으려면 두 번 바꿔야 한다(수십 ms).
+    Some(unsafe { core::ptr::read_volatile(((*SNAP.0.get()).as_ptr() as *const WifiSnap).add(usize::from(i))) })
+}
+
+/// 망 상태 한 벌 (`Op::Status` 와 사본이 같이 씀)
+fn net_status(n: &mut Net<'static>) -> NetStatus {
+    let (link, has_ip, rx, tx) = n.diag();
+    NetStatus { state: n.net_state(), link, has_ip, rx_frames: rx, tx_frames: tx, info: if has_ip { n.ipinfo() } else { [0; 20] }, manual: n.config().is_some() }
+}
+
 /// IO 코어가 올리는 "알릴 일이 있음" 깃발 — 메인이 [`crate::Storage::net_event`] 로 가져가며 지운다.
 pub(crate) static NET_EVENT: AtomicBool = AtomicBool::new(false);
 /// 부팅 중 롬에서 F2 — 셸이 무선 네트워크 설정 창을 열어야 함(연 창을 닫으면 셸이 지움, 9.0.23 `net_bootsetup` → `open_net(1)`)
@@ -132,6 +211,8 @@ enum Op {
     /// 무선: 상태·공유기 목록 한 줄·찾기·접속·끊기
     WifiStatus,
     WifiAp,
+    /// 찾은 공유기 여럿을 한 번에 (`h` 번째부터, 자료 창에 [`AP_REC`] 바이트씩, `len` = 개수)
+    WifiAps,
     WifiScan,
     WifiConnect,
     WifiDisconnect,
@@ -239,7 +320,7 @@ pub(crate) fn serve(wired: Option<&mut Net<'static>>, wnet: Option<&mut Net<'sta
     };
     let net = if to_wifi { wnet } else { wired };
     match c.op {
-        Op::WifiStatus | Op::WifiAp | Op::WifiScan | Op::WifiConnect | Op::WifiDisconnect => exec_wifi(wifi, c),
+        Op::WifiStatus | Op::WifiAp | Op::WifiAps | Op::WifiScan | Op::WifiConnect | Op::WifiDisconnect => exec_wifi(wifi, c),
         _ => match net {
             Some(n) => exec(n, c),
             None => c.rc = i32::from(E_HOST),
@@ -251,7 +332,7 @@ pub(crate) fn serve(wired: Option<&mut Net<'static>>, wnet: Option<&mut Net<'sta
 fn exec(n: &mut Net<'static>, c: &mut Call) {
     let l = usize::from(c.len).min(DATA);
     c.rc = match c.op {
-        Op::None | Op::WifiStatus | Op::WifiAp | Op::WifiScan | Op::WifiConnect | Op::WifiDisconnect => 0,
+        Op::None | Op::WifiStatus | Op::WifiAp | Op::WifiAps | Op::WifiScan | Op::WifiConnect | Op::WifiDisconnect => 0,
         Op::GetIpinfo => n.get_ipinfo(&mut c.ipinfo),
         Op::DnsStart => n.dns_start(&c.data[..l]),
         Op::DnsResult => n.dns_result(&mut c.dns_status, &mut c.out_ip, &mut c.dns_err),
@@ -294,8 +375,7 @@ fn exec(n: &mut Net<'static>, c: &mut Call) {
             0
         }
         Op::Status => {
-            let (link, has_ip, rx, tx) = n.diag();
-            c.status = NetStatus { state: n.net_state(), link, has_ip, rx_frames: rx, tx_frames: tx, info: if has_ip { n.ipinfo() } else { [0; 20] }, manual: n.config().is_some() };
+            c.status = net_status(n);
             0
         }
     };
@@ -315,6 +395,22 @@ fn exec_wifi(w: Option<&mut WifiRt>, c: &mut Call) {
                 0
             }
             None => -2,
+        }),
+        Op::WifiAps => w.map_or(-1, |w| {
+            let from = usize::from(c.h);
+            let mut n = 0;
+            while n < AP_BATCH {
+                let Some(a) = w.ap(from + n) else { break };
+                let r = &mut c.data[n * AP_REC..(n + 1) * AP_REC];
+                r[..33].copy_from_slice(&a.ssid);
+                r[33] = a.ssid_len;
+                r[34] = a.rssi as u8;
+                r[35] = a.sec;
+                r[36] = a.chan;
+                n += 1;
+            }
+            c.len = n as u16;
+            0
         }),
         Op::WifiScan => w.map_or(-1, |w| if w.scan() { 0 } else { -2 }),
         Op::WifiConnect => w.map_or(-1, |w| {
@@ -588,6 +684,27 @@ impl NetProxy {
 
     // ---------------------------------------------------------------- 무선 제어 (무선이 안 켜져 있으면 모두 실패/`None`)
 
+    /// IO 코어가 적어 둔 무선 상태 (**기다리지 않음**, 최대 [`SNAP_MS`] 늦음). 무선이 없거나 아직 안 적혔으면 `None`
+    pub fn wifi_status_now(&self) -> Option<WifiStatus> {
+        self.wifi.and(snap()).map(|s| s.st)
+    }
+
+    /// IO 코어가 적어 둔 무선 쪽 망 상태 (**기다리지 않음**). 무선 손잡이가 아니거나 아직 없으면 `None`
+    pub fn wifi_net_now(&self) -> Option<NetStatus> {
+        if self.side != SIDE_WIFI {
+            return None;
+        }
+        self.wifi.and(snap()).and_then(|s| s.net)
+    }
+
+    /// IO 코어가 적어 둔 공유기 목록 앞에서부터 `out` 칸까지 (**기다리지 않음**). 받은 수
+    pub fn wifi_aps_now(&self, out: &mut [WifiAp]) -> usize {
+        let Some(s) = self.wifi.and(snap()) else { return 0 };
+        let n = usize::from(s.n).min(out.len());
+        out[..n].copy_from_slice(&s.aps[..n]);
+        n
+    }
+
     /// 무선 상태 한 벌
     pub fn wifi_status(&mut self) -> Option<WifiStatus> {
         self.call(Op::WifiStatus, |_| {}, |c| (c.rc, c.wstat)).ok().filter(|r| r.0 == 0).map(|r| r.1)
@@ -603,6 +720,31 @@ impl NetProxy {
     /// 찾은 공유기 `i` 번째
     pub fn wifi_ap(&mut self, i: u8) -> Option<WifiAp> {
         self.call(Op::WifiAp, |c| c.h = i, |c| (c.rc, c.wap)).ok().filter(|r| r.0 == 0).map(|r| r.1)
+    }
+
+    /// 찾은 공유기를 `from` 번째부터 `out` 칸만큼 한 번에 (요청 한 번 — 하나씩 물으면 공유기 수만큼 IO 코어를 기다려 MSX 가 멈춤, 2026-12-18 2번 PC 2 초마다 20~30 ms). 받은 수
+    pub fn wifi_aps(&mut self, from: u8, out: &mut [WifiAp]) -> usize {
+        let want = out.len().min(AP_BATCH);
+        self.call(
+            Op::WifiAps,
+            |c| c.h = from,
+            |c| {
+                if c.rc != 0 {
+                    return 0;
+                }
+                let n = usize::from(c.len).min(want);
+                for (i, a) in out[..n].iter_mut().enumerate() {
+                    let r = &c.data[i * AP_REC..(i + 1) * AP_REC];
+                    a.ssid.copy_from_slice(&r[..33]);
+                    a.ssid_len = r[33];
+                    a.rssi = r[34] as i8;
+                    a.sec = r[35];
+                    a.chan = r[36];
+                }
+                n
+            },
+        )
+        .unwrap_or(0)
     }
 
     /// 주변 공유기 찾기를 시작한다

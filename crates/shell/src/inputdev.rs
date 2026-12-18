@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-17
+// made in Kim.T.W. 수정일 : 2026-12-18
 //! 입력 장치 모음 (껍데기 본체용) — 마우스·터치패드·게임패드·키보드 조이스틱을 한 곳에서 받아 MSX 포트 값으로 바꾼다.
 //!
 //! 9.0.23 `uefi/main.c`(`plat_mouse_read`·`ptr_drv`)·`usbmouse.c`·`usbpad.c`·`kernel/fe.c`(`mouse_frame`·`update_joystick`)에 해당한다.
@@ -186,21 +186,42 @@ impl InputDevs {
         }
     }
 
-    /// I2C 터치패드 찾기 (AMD CPU 에서만, 없으면 바로 돌아옴 — 9.0.23 `i2c_tp_init`)
+    /// I2C 터치패드 찾기 (AMD, 그리고 PS/2 마우스가 없는 인텔 — 9.0.23 `i2c_tp_init` + 리눅스 intel-lpss)
     pub fn init_i2c(&mut self, t: &BspToken) {
         let mut p = hal::uefi::i2ctp::Probe::default();
-        self.i2c = hal::uefi::i2ctp::init(t, &mut p);
+        self.i2c = hal::uefi::i2ctp::init(t, &mut p, self.ps2_on);
         crate::bootlog::diag_note(format_args!(
             "touchpad: ps2 mouse {}, amd {}, acpi i2c controllers {} devices {}, gpio {:#x}",
             self.ps2_on, p.amd, p.ctls, p.devs, p.gpio_base
         ));
+        // PS/2 마우스 켜기 단계: 명령 바이트+1, F6 답, 리셋 답 3 개(EE = 없음), 리셋 뒤 F6, ID+1, F4
+        let m = hal::uefi::ps2::mouse_diag();
+        crate::bootlog::diag_note(format_args!(
+            "touchpad ps2: cmd byte+1 {:#x}, F6 {}, reset {:#x} {:#x} {:#x}, F6 again {}, id+1 {:#x}, F4 {}",
+            m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7]
+        ));
+        if p.skip_ps2 {
+            crate::bootlog::diag_note(format_args!("touchpad: intel i2c not tried (ps2 mouse is on)"));
+        }
+        for &(df, did, base, comp) in &p.lpss[..p.nlpss] {
+            crate::bootlog::diag_note(format_args!(
+                "touchpad: intel lpss 0:{:x}.{} 8086:{did:04x} mem {base:#x} id {comp:#x}{}",
+                df >> 3,
+                df & 7,
+                if comp == 0x4457_0140 { " (i2c)" } else { "" }
+            ));
+        }
         for (addr, src) in &p.dev[..p.devs.min(p.dev.len())] {
             crate::bootlog::diag_note(format_args!(
                 "touchpad: i2c device addr {addr:#x} on {}",
                 core::str::from_utf8(&src[..4]).unwrap_or("?")
             ));
         }
-        if p.amd {
+        if p.amd || p.nlpss > 0 {
+            crate::bootlog::diag_note(format_args!(
+                "touchpad: acpi touch-marked {}, speed {} Hz, fast {}, hid {:04x}:{:04x}, reset wait {}",
+                p.touch, p.speed, p.fast, p.vid, p.pid, p.reset_wait
+            ));
             crate::bootlog::diag_note(format_args!(
                 "touchpad: designware ok {} (other id {:#x}), setup fail {}, hid read fail {} bad {}",
                 p.dw_ok, p.dw_bad_id, p.setup_fail, p.hid_fail, p.hid_bad
@@ -219,6 +240,13 @@ impl InputDevs {
                     "not used"
                 }
             ));
+        }
+        if p.rdesc.1 > 0 {
+            crate::bootlog::diag_note(format_args!("touchpad: hid desc {:02x?}", p.hid_raw));
+            for (k, row) in p.rdesc_raw.iter().enumerate().take(p.rdesc.1.div_ceil(32)) {
+                crate::bootlog::diag_note(format_args!("touchpad: report desc {:03} {:02x?}", k * 32, row));
+            }
+            crate::bootlog::diag_note(format_args!("touchpad: mouse report id {}", p.rid));
         }
         if self.i2c.is_some() {
             self.st.set.add(DevKind::I2c, 0);
@@ -386,8 +414,8 @@ impl InputDevs {
         let (r, x, s) = (tp.reports, tp.xerr, tp.stat());
         (self.logged_at, self.logged_n) = (now_ms, self.logged_n + 1);
         crate::bootlog::diag_note(format_args!(
-            "touchpad: polls {} idle {} reports {r} short {} same {} other {} errors {x} moved {}",
-            s.polls, s.idle, s.short, s.same, s.other, s.moved
+            "touchpad: polls {} idle {} reports {r} short {} same {} other {} errors {x} moved {} max read {}k tsc",
+            s.polls, s.idle, s.short, s.same, s.other, s.moved, s.max_kt
         ));
         crate::bootlog::diag_note(format_args!(
             "touchpad: int pin {} pol {} reg {:x?} last {:02x?}",

@@ -22,11 +22,11 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "fs"
-version = "0.5.7"
+version = "0.5.8"
 
 [[package]]
 name = "hal"
-version = "0.5.7"
+version = "0.5.8"
 
 [[package]]
 name = "hash32"
@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "io-boot"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "fs",
  "hal",
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "io-svc"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "fs",
  "rt-sched",
@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "io-usb"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "fs",
  "hal",
@@ -94,7 +94,7 @@ checksum = "0ca88d725a0a943b096803bd34e73a4437208b6077654cc4ecb2947a5f91618d"
 
 [[package]]
 name = "msx-audio"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "libm",
  "msx-state",
@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "msx-codec"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "msx-simd",
  "msx-types",
@@ -111,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "msx-core"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "msx-audio",
  "msx-codec",
@@ -126,32 +126,32 @@ dependencies = [
 
 [[package]]
 name = "msx-simd"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "msx-types",
 ]
 
 [[package]]
 name = "msx-state"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "msx-types",
 ]
 
 [[package]]
 name = "msx-synth"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "msx-types",
 ]
 
 [[package]]
 name = "msx-types"
-version = "0.5.7"
+version = "0.5.8"
 
 [[package]]
 name = "msx-video"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "msx-state",
  "msx-types",
@@ -165,7 +165,7 @@ checksum = "63fa2238e662d3d3c1a71168b3278f23422cf9bf76f6943ee6b1c2581d74eb5c"
 
 [[package]]
 name = "net"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "msx-core",
  "smoltcp",
@@ -173,21 +173,21 @@ dependencies = [
 
 [[package]]
 name = "nic-pci"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "hal",
 ]
 
 [[package]]
 name = "rt-sched"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "hal",
 ]
 
 [[package]]
 name = "shell"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "fs",
  "hal",
@@ -222,11 +222,11 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "usb-host"
-version = "0.5.7"
+version = "0.5.8"
 
 [[package]]
 name = "wifi"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "net",
 ]

@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-08
+// made in Kim.T.W. 수정일 : 2026-12-18
 //! 펌웨어 버스 경계 — PCI 장치(`EFI_PCI_IO`)·펌웨어 USB 장치(`EFI_USB_IO`)·장치 경로 (IO1-0 조사용, **읽기만**).
 //!
 //! 조사 함수는 읽기만 한다. 컨트롤러를 넘겨받을 때만 쓰는 함수(펌웨어 드라이버 떼기·다시 붙이기, 버스 마스터 켜기,
@@ -336,11 +336,26 @@ impl DmaBuf {
         unsafe { core::ptr::write_volatile(self.host.add(off) as *mut u64, v) }
     }
     /// `off`부터 `out.len()`바이트를 복사해 온다(장치가 쓴 데이터 읽기).
+    /// 가운데는 8 바이트씩 읽는다 — 캐시 안 되는 DMA 메모리는 읽기 한 번이 비싸서 바이트씩이면 4 KiB 에 수 ms (2026-12-18 AC 3165 `IWL7.slow` 6 ms)
     pub fn read_bytes(&self, off: usize, out: &mut [u8]) {
         self.check(off, out.len());
-        for (i, b) in out.iter_mut().enumerate() {
+        let n = out.len();
+        let mut i = 0;
+        while i < n && !(self.host as usize + off + i).is_multiple_of(8) {
             // SAFETY: 범위 안.
-            *b = unsafe { core::ptr::read_volatile(self.host.add(off + i)) };
+            out[i] = unsafe { core::ptr::read_volatile(self.host.add(off + i)) };
+            i += 1;
+        }
+        while i + 8 <= n {
+            // SAFETY: 범위 안, 8 바이트 맞춤.
+            let v = unsafe { core::ptr::read_volatile(self.host.add(off + i) as *const u64) };
+            out[i..i + 8].copy_from_slice(&v.to_ne_bytes());
+            i += 8;
+        }
+        while i < n {
+            // SAFETY: 범위 안.
+            out[i] = unsafe { core::ptr::read_volatile(self.host.add(off + i)) };
+            i += 1;
         }
     }
     /// `off`부터 바이트를 써 넣는다.

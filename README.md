@@ -19,9 +19,63 @@ USB 메모리로 PC 를 켜면 바로 MSX 화면이 나오는 UEFI MSX 에뮬레
 
 처음에는 무료 BIOS(C-BIOS)로 켜집니다. 상용 BIOS·게임·음원 롬은 들어 있지 않습니다.
 
+## 지원 하드웨어
+
+드라이버가 없거나 켜지지 않는 장치는 **조용히 꺼 두고**, 까닭을 USB 의 `LOG\` 에 남깁니다.
+
+✅ 실제 PC 에서 확인 · ⬜ 만들었지만 실기 전 (0.5.8 기준)
+
+### 무선랜
+
+| 회사 | 칩 | PCI ID | 상태 |
+|---|---|---|---|
+| Intel | Wi-Fi 6E AX211 | 8086:7AF0·7F70·51F0·54F0·7A70·51F1·7E40 | ✅ |
+| Intel | Wireless-AC 3165 / 7265D | 8086:3165·3166·095A·095B | ✅ |
+| Intel | Wi-Fi 6 AX200 | 8086:2723 | ⬜ |
+| Intel | Wi-Fi 6 AX201 | 8086:02F0·06F0·34F0·3DF0·4DF0·43F0·A0F0 | ⬜ |
+| Intel | Wi-Fi 6E AX210 | 8086:2725 | ⬜ |
+| Realtek | RTL8822CE | 10EC:C822 | ✅ |
+| Realtek | RTL8821CE | 10EC:C821 | ✅ |
+| Realtek | RTL8822BE | 10EC:B822 | ⬜ |
+| Realtek | RTL8723DE | 10EC:D723 | ⬜ |
+| Qualcomm Atheros | QCA9377 / QCA6174 (ath10k) | 168C:0042·003E·0040·0041·0046 | ✅ |
+| MediaTek | MT7921 | 14C3:7961·0608 | ⬜ |
+| MediaTek | MT7922 | 14C3:0616·7922 | ⬜ |
+| MediaTek | MT7902 | 14C3:7902 | ⬜ |
+
+무선랜 펌웨어 파일은 저장소에 없습니다. 칩 회사가 배포하는 파일을 USB 의 `DRV\` 에 넣어 주세요.
+
+### 유선랜
+
+| 회사 | 칩 | 상태 |
+|---|---|---|
+| Realtek | RTL8168/8111 계열, RTL810x, RTL8125 | ✅ |
+| Intel | e1000 (8254x), e1000e (82574) | ⬜ |
+| virtio | virtio-net (QEMU·KVM) | ✅ |
+
+### 소리
+
+| 종류 | 내용 | 상태 |
+|---|---|---|
+| HD Audio | 인텔·AMD 칩셋 내장 소리, Realtek ALC·Conexant 등 표준 코덱 | ✅ |
+| 스피커 앰프 | Realtek ALC298 + 앰프 — LG gram 16Z90R·16Z90R-A·17ZD90R·16Z90TR·Style 14·16Z90S, 삼성 Galaxy Book2 Pro(360)·Book3 Pro(360)·Book3 Ultra | ✅ |
+| HDMI | HD Audio 디지털 출력 | ✅ |
+| USB 오디오 | USB Audio Class 1·2 | ⬜ |
+| virtio-snd | QEMU·KVM | ✅ |
+
+### 입력 장치
+
+| 종류 | 내용 | 상태 |
+|---|---|---|
+| USB | 키보드·마우스·게임패드 (핫플러그) | ✅ |
+| PS/2 | 키보드, 마우스·터치패드 (휠 포함) | ✅ |
+| I2C 터치패드 (AMD) | DesignWare I2C, HID over I2C | ⬜ |
+| I2C 터치패드 (Intel) | LPSS I2C (6세대 이후), HID over I2C — ELAN 등 | ✅ |
+| UEFI 포인터 | 위가 모두 없을 때 펌웨어 마우스 | ✅ |
+
 ## 소스에서 만들기
 
-이 저장소는 배포판(0.5.7)의 소스입니다. Rust 도구 모음은 `rust-toolchain.toml` 에 적혀 있습니다.
+이 저장소는 배포판(0.5.8)의 소스입니다. Rust 도구 모음은 `rust-toolchain.toml` 에 적혀 있습니다.
 
 ```
 cargo build --release --target x86_64-unknown-uefi -p shell --offline
