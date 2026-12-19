@@ -1,0 +1,24 @@
+# made in Kim.T.W. 수정일 : 2026-12-19
+# 드라이버 블록 RTL8168_v1 (유선랜 LAN 종류, 얼린 판) — Realtek RTL8111/8168/8411 (PCIe LAN). 만들기: tools\build_drv.ps1 -Block RTL8168 (x86_64-unknown-uefi → .DRV)
+[package]
+name = "drv-rtl8168-v1"
+description = "Driver block RTL8168_v1 (LAN class): the frozen Realtek RTL8111/8168/8411 (PCIe LAN) polling driver from nic-pci (commit 4cb55aba), behind the drvabi LanApi v1 table. Built into RTL8168_v1.DRV."
+version = "1.0.0"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "RTL8168_v1"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+# build_drv 와 같은 빌드 줄을 쓰려고 둔 자리 (이 블록은 기록 줄을 만들지 않는다 — 단계 기록은 호스트 `log` 로도 안 나간다)
+diag = []
+
+[dependencies]
+drvabi = { path = "../../crates/drvabi" }

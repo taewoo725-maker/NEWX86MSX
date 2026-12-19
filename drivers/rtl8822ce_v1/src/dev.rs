@@ -1,0 +1,484 @@
+// made in Kim.T.W. 수정일 : 2026-12-19
+//! 무선 칩 드라이버가 구현하는 [`WifiDev`] 특성과, 그 위에서 접속(스캔 → 인증·결합 → WPA2 4-way → 키 설치)을 이끌고
+//! `net::Nic`(smoltcp 가 쓰는 랜카드)로 보이는 [`WifiLink`].
+//!
+//! **다음 칩(RTL8822CE/8821CE `rtwdet`)을 얹는 방법**: [`WifiDev`] 를 구현한다 — 칩 켜기·펌웨어는 `poll` 이 조금씩(기다리지 않고) 진행하고 `state` 로 알리고,
+//! 스캔 결과는 [`crate::dot11::parse_beacon`] 으로 [`ApList`] 에 쌓고, 접속은 `assoc_start`(인증·결합 요청은 [`crate::dot11::build_auth`]·[`crate::dot11::build_assoc`] 로 만든다),
+//! 키는 `install_key`, 데이터는 이더넷 프레임 단위(`tx_eth`·`rx_eth`; 칩이 802.11 으로 바꾸는 일은 [`crate::dot11::eth_to_data`]·[`crate::dot11::data_to_eth`])로 주고받는다.
+//! 접속 절차·WPA2·IP 연결·창은 모두 공통이라 칩마다 다시 쓸 필요가 없다.
+
+use crate::dot11::{Ap, ApList};
+use crate::supp::Supplicant;
+use crate::wpa;
+// 블록 판: `net` 은 호스트 시험에서만 (드라이버 파일에는 접속 계층이 들어가지 않는다)
+#[cfg(test)]
+use net::Nic;
+
+/// 단계 로그를 받는 곳 (시험판 전용 — 제품판은 [`crate::dnote!`] 가 아무것도 만들지 않는다)
+pub trait LogSink {
+    fn line(&mut self, a: core::fmt::Arguments<'_>);
+}
+
+/// `dnote!` 가 쓰는 보조: 인자를 먼저 계산한 뒤 로그 곳을 빌리게 순서를 바꾼 호출
+#[cfg(any(feature = "diag", test))]
+pub fn emit(a: core::fmt::Arguments<'_>, log: &mut impl LogSink) {
+    log.line(a);
+}
+
+/// 칩 상태
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DevState {
+    /// 꺼짐(켜지 않았다)
+    Off,
+    /// 켜는 중(리셋·펌웨어·초기화)
+    Starting,
+    /// 쓸 수 있음
+    Ready,
+    /// 실패: 실패한 단계 번호(9.0.23 `ath10k_state` 의 음수 부호 뗀 값)
+    Failed(i32),
+}
+
+/// 칩이 하는 인증·결합 진행
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssocState {
+    Idle,
+    Working,
+    Done,
+    /// 실패한 단계 번호
+    Failed(i32),
+}
+
+/// 칩에 설치할 키
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyInfo {
+    /// 쌍 키(PTK 의 TK)면 `true`, 그룹 키(GTK)면 `false`
+    pub pairwise: bool,
+    pub idx: u8,
+    pub key: [u8; 32],
+    /// 16(CCMP)·32(TKIP)
+    pub len: u8,
+    /// 쌍 키는 공유기 MAC, 그룹 키는 방송 주소
+    pub peer: [u8; 6],
+    pub cipher_ccmp: bool,
+}
+
+/// 무선 칩 드라이버 특성 — 기다리지 않는다(모든 호출은 곧 돌아온다. 오래 걸리는 일은 `poll` 이 조금씩)
+pub trait WifiDev {
+    /// 칩 이름 ("Qualcomm QCA9377" …)
+    fn name(&self) -> &'static str;
+    /// 칩이 알려 준 MAC (켜지기 전에는 0)
+    fn mac(&self) -> [u8; 6];
+    /// 이벤트 처리·진행. 자주(프레임마다) 부른다. `now` 는 ms 시계.
+    fn poll(&mut self, now: u32);
+    fn state(&self) -> DevState;
+    /// 주변 공유기 찾기를 시작한다 (끝나면 `scanning` 이 `false`)
+    fn scan_start(&mut self) -> bool;
+    fn scanning(&self) -> bool;
+    fn aps(&self) -> &ApList;
+    /// 이 공유기에 인증·결합 요청을 보낸다(응답은 `assoc_state` 로)
+    fn assoc_start(&mut self, ap: &Ap, ssid: &[u8]) -> bool;
+    fn assoc_state(&self) -> AssocState;
+    fn install_key(&mut self, k: &KeyInfo) -> bool;
+    /// 4-way 가 끝나 데이터를 통과시킨다(`true`)/막는다(`false`)
+    fn port_open(&mut self, open: bool);
+    /// 연결을 끊는다(칩은 켜 둔 채)
+    fn disassoc(&mut self);
+    /// 이더넷 프레임(머리 14 바이트 + 자료) 보내기. 보냈거나 줄에 올렸으면 `true`
+    fn tx_eth(&mut self, eth: &[u8]) -> bool;
+    /// 받은 이더넷 프레임(복호됨)을 `buf` 에 넣고 길이를 돌려줌, 0 = 없음
+    fn rx_eth(&mut self, buf: &mut [u8]) -> usize;
+    /// 연결된 공유기가 끊겼다(해제 프레임을 받았거나 비콘이 오랫동안 안 옴). 접속 계층이 이를 보고 `Failed(FAIL_LINK)` 로 바꾼다. 안 알려 주는 칩은 항상 `false`.
+    fn link_lost(&self) -> bool {
+        false
+    }
+    /// 접속 단계가 바뀌었다(시험판 기록용). `ap` = 고른 공유기(고르기 전에는 빈 값)
+    fn link_note(&mut self, _st: LinkState, _ap: &Ap) {}
+}
+
+/// 접속 진행 단계 (창이 보이는 글에 쓴다)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkState {
+    /// 아무것도 안 함
+    Idle,
+    /// 공유기를 찾는 중
+    Scanning,
+    /// 인증·결합 중
+    Associating,
+    /// WPA2 4-way 악수 중
+    Handshake,
+    /// 연결됨(데이터 통과)
+    Connected,
+    /// 공유기를 못 찾음 (9.0.23 `uefi_wifi_state` 3)
+    NotFound,
+    /// 접속 실패 (9.0.23 `uefi_wifi_state` 4): 암호가 틀렸거나 결합이 거부됨
+    Failed(i32),
+}
+
+impl LinkState {
+    /// 9.0.23 `uefi_wifi_state()` 와 같은 수: 0 미지정 1 연결 중 2 연결됨 3 공유기 못 찾음 4 접속 실패
+    pub fn code(self) -> i32 {
+        match self {
+            LinkState::Idle => 0,
+            LinkState::Scanning | LinkState::Associating | LinkState::Handshake => 1,
+            LinkState::Connected => 2,
+            LinkState::NotFound => 3,
+            LinkState::Failed(_) => 4,
+        }
+    }
+}
+
+/// 스캔 한 번을 기다리는 최대 시간(ms)
+const SCAN_MAX_MS: u32 = 20_000;
+/// 결합 응답을 기다리는 최대 시간(ms)
+const ASSOC_MAX_MS: u32 = 12_000;
+/// 4-way 악수를 기다리는 최대 시간(ms)
+const HANDSHAKE_MAX_MS: u32 = 10_000;
+const ETH_EAPOL: [u8; 2] = [0x88, 0x8E];
+/// 실패 코드: 결합 실패(칩이 알린 단계 번호 앞에 붙임)
+pub const FAIL_ASSOC: i32 = 100;
+/// 실패 코드: 4-way 시간 초과(암호 틀림이 가장 흔함)
+pub const FAIL_HANDSHAKE: i32 = 200;
+/// 실패 코드: 키 설치 실패
+pub const FAIL_KEY: i32 = 300;
+/// 실패 코드: 칩이 쓸 수 없음
+pub const FAIL_DEV: i32 = 400;
+/// 실패 코드: 연결이 끊김(해제 프레임·비콘 끊김)
+pub const FAIL_LINK: i32 = 500;
+
+/// 접속을 이끄는 공통 계층. 칩 `D` 를 소유하고 `net::Nic` 로 보인다.
+pub struct WifiLink<D: WifiDev> {
+    pub dev: D,
+    st: LinkState,
+    ssid: [u8; 32],
+    ssid_len: usize,
+    pass: [u8; 64],
+    pass_len: usize,
+    target: Ap,
+    /// 마지막으로 접속에 성공한 공유기: 다시 접속할 때 주변을 찾지 않고 바로 간다
+    known: Option<Ap>,
+    /// 지금이 그 바로 가기 (실패하면 보통대로 찾는다)
+    quick: bool,
+    supp: Option<Supplicant>,
+    t0: u32,
+    now: u32,
+    seed: u64,
+    ctr: u32,
+    /// 스캔을 시작해 둠(목표 SSID 를 찾으려고)
+    scan_requested: bool,
+    /// 시험·창 표시용: 마지막으로 받은 EAPOL 수
+    pub eapol_rx: u32,
+    pub eapol_tx: u32,
+    pub rx_frames: u32,
+    pub tx_frames: u32,
+}
+
+impl<D: WifiDev> WifiLink<D> {
+    /// `seed` = 난수의 씨(시계 값 따위)
+    pub fn new(dev: D, seed: u64) -> Self {
+        Self {
+            dev,
+            st: LinkState::Idle,
+            ssid: [0; 32],
+            ssid_len: 0,
+            pass: [0; 64],
+            pass_len: 0,
+            target: Ap::EMPTY,
+            known: None,
+            quick: false,
+            supp: None,
+            t0: 0,
+            now: 0,
+            seed,
+            ctr: 0,
+            scan_requested: false,
+            eapol_rx: 0,
+            eapol_tx: 0,
+            rx_frames: 0,
+            tx_frames: 0,
+        }
+    }
+
+    pub fn state(&self) -> LinkState {
+        self.st
+    }
+
+    /// 칩을 되돌려 받는다
+    pub fn into_dev(self) -> D {
+        self.dev
+    }
+
+    /// 접속 중인(또는 접속한) 공유기
+    pub fn target(&self) -> &Ap {
+        &self.target
+    }
+
+    pub fn ssid(&self) -> &[u8] {
+        &self.ssid[..self.ssid_len]
+    }
+
+    /// 접속을 시작한다: 암호로 PMK 를 만들고(PBKDF2 4096 회) 공유기를 찾아 결합한다. 암호가 비었으면 `false`(열린 공유기는 이 판에서 지원하지 않음 — WPA2 만).
+    pub fn connect(&mut self, ssid: &[u8], pass: &[u8]) -> bool {
+        if ssid.is_empty() || ssid.len() > 32 || pass.len() < 8 || pass.len() > 63 {
+            return false;
+        }
+        self.disconnect();
+        self.ssid[..ssid.len()].copy_from_slice(ssid);
+        self.ssid_len = ssid.len();
+        self.pass[..pass.len()].copy_from_slice(pass);
+        self.pass_len = pass.len();
+        self.t0 = self.now;
+        self.scan_requested = false;
+        self.quick = false;
+        self.st = LinkState::Scanning;
+        true
+    }
+
+    /// 끊는다(칩은 켜 둠)
+    pub fn disconnect(&mut self) {
+        if self.st != LinkState::Idle {
+            self.dev.port_open(false);
+            self.dev.disassoc();
+        }
+        self.supp = None;
+        self.st = LinkState::Idle;
+        self.scan_requested = false;
+    }
+
+    fn nonce(&mut self) -> [u8; 32] {
+        let mut seed = [0u8; 32];
+        seed[..8].copy_from_slice(&self.seed.to_le_bytes());
+        seed[8..12].copy_from_slice(&self.ctr.to_le_bytes());
+        seed[12..16].copy_from_slice(&self.now.to_le_bytes());
+        seed[16..22].copy_from_slice(&self.dev.mac());
+        seed[22..28].copy_from_slice(&self.target.bssid);
+        self.ctr = self.ctr.wrapping_add(1);
+        let a = wpa::sha1(&seed);
+        seed[0] ^= 0x5C;
+        let b = wpa::sha1(&seed);
+        let mut n = [0u8; 32];
+        n[..20].copy_from_slice(&a);
+        n[20..].copy_from_slice(&b[..12]);
+        n
+    }
+
+    /// 한 걸음: 칩 진행 + 접속 상태 기계. 자주 부른다(프레임마다).
+    pub fn step(&mut self, now: u32) {
+        self.now = now;
+        self.dev.poll(now);
+        let before = self.st;
+        match self.st {
+            LinkState::Idle | LinkState::NotFound | LinkState::Failed(_) | LinkState::Connected => {}
+            LinkState::Scanning => self.step_scan(),
+            LinkState::Associating => self.step_assoc(),
+            LinkState::Handshake => self.step_handshake(),
+        }
+        if self.st == LinkState::Connected && matches!(self.dev.state(), DevState::Failed(_) | DevState::Off) {
+            self.st = LinkState::Failed(FAIL_DEV);
+        } else if self.st == LinkState::Connected && self.dev.link_lost() {
+            self.dev.port_open(false);
+            self.st = LinkState::Failed(FAIL_LINK);
+        }
+        if self.st == LinkState::Connected {
+            (self.quick, self.known) = (false, Some(self.target));
+        } else if self.quick && matches!(self.st, LinkState::Failed(_)) {
+            // 바로 가기가 안 됨(채널·공유기가 바뀜): 처음부터 찾는다
+            (self.quick, self.known, self.supp) = (false, None, None);
+            self.dev.disassoc();
+            (self.scan_requested, self.t0) = (false, self.now);
+            self.st = LinkState::Scanning;
+        }
+        if self.st != before {
+            self.dev.link_note(self.st, &self.target);
+        }
+    }
+
+    fn step_scan(&mut self) {
+        let s = self.dev.state();
+        if let DevState::Failed(c) = s {
+            self.st = LinkState::Failed(FAIL_DEV + c);
+            return;
+        }
+        if s != DevState::Ready {
+            if self.now.wrapping_sub(self.t0) > 60_000 {
+                self.st = LinkState::Failed(FAIL_DEV);
+            }
+            return; // 칩이 아직 켜지는 중
+        }
+        if !self.scan_requested
+            && let Some(a) = self.known.filter(|a| a.ssid() == &self.ssid[..self.ssid_len])
+        {
+            (self.quick, self.target) = (true, a);
+            self.begin_assoc();
+            return;
+        }
+        if !self.scan_requested {
+            // 이미 찾는 중이면(자동 접속의 주변 찾기) 그 찾기를 그대로 쓴다
+            self.scan_requested = self.dev.scan_start() || self.dev.scanning();
+            self.t0 = self.now;
+            if !self.scan_requested {
+                self.st = LinkState::Failed(FAIL_DEV);
+            }
+            return;
+        }
+        let mut found = None;
+        if let Some(a) = self.dev.aps().best_for(&self.ssid[..self.ssid_len]) {
+            found = Some(*a);
+        }
+        // 찾았으면 스캔이 끝나기를 기다리지 않고 바로 간다(찾는 동안 채널이 돌아 결합이 늦어지므로 끝난 뒤가 낫다 — 끝났거나 6 초 지났을 때)
+        let waited = self.now.wrapping_sub(self.t0);
+        if let Some(a) = found
+            && (!self.dev.scanning() || waited > 6_000)
+        {
+            self.target = a;
+            self.begin_assoc();
+            return;
+        }
+        if !self.dev.scanning() || waited > SCAN_MAX_MS {
+            self.st = LinkState::NotFound;
+        }
+    }
+
+    fn begin_assoc(&mut self) {
+        if self.target.sec != crate::dot11::SEC_WPA2 {
+            self.st = LinkState::Failed(FAIL_ASSOC + 90); // 이 판은 WPA2-PSK 만
+            return;
+        }
+        let ap = self.target;
+        let ssid = self.ssid;
+        let sl = self.ssid_len;
+        if !self.dev.assoc_start(&ap, &ssid[..sl]) {
+            self.st = LinkState::Failed(FAIL_ASSOC);
+            return;
+        }
+        self.t0 = self.now;
+        self.st = LinkState::Associating;
+    }
+
+    fn step_assoc(&mut self) {
+        match self.dev.assoc_state() {
+            AssocState::Done => {
+                let pass = self.pass;
+                let pl = self.pass_len;
+                let pmk = wpa::pmk(&pass[..pl], &self.ssid[..self.ssid_len]);
+                let own = crate::dot11::own_rsn_ie(crate::dot11::group_cipher(&self.target.rsn[..usize::from(self.target.rsn_len)]));
+                let sn = self.nonce();
+                self.supp = Some(Supplicant::new(pmk, self.target.bssid, self.dev.mac(), own, sn));
+                self.t0 = self.now;
+                self.st = LinkState::Handshake;
+            }
+            AssocState::Failed(c) => self.st = LinkState::Failed(FAIL_ASSOC + c),
+            AssocState::Idle | AssocState::Working => {
+                if self.now.wrapping_sub(self.t0) > ASSOC_MAX_MS {
+                    self.st = LinkState::Failed(FAIL_ASSOC);
+                }
+            }
+        }
+    }
+
+    fn step_handshake(&mut self) {
+        // 받은 프레임은 `rx` 가 처리한다. 여기서는 칩이 받은 프레임을 직접 비워 EAPOL 을 먹는다.
+        let mut buf = [0u8; 400];
+        for _ in 0..8 {
+            let n = self.dev.rx_eth(&mut buf);
+            if n == 0 {
+                break;
+            }
+            self.handle_rx(&buf[..n]);
+            if self.st != LinkState::Handshake {
+                return;
+            }
+        }
+        if self.now.wrapping_sub(self.t0) > HANDSHAKE_MAX_MS {
+            self.st = LinkState::Failed(FAIL_HANDSHAKE);
+        }
+    }
+
+    /// 받은 이더넷 프레임이 EAPOL 이면 처리한다(참 = 먹음)
+    fn handle_rx(&mut self, f: &[u8]) -> bool {
+        if f.len() < 14 + 4 || f[12..14] != ETH_EAPOL {
+            return false;
+        }
+        self.eapol_rx += 1;
+        if self.supp.is_none() {
+            return true;
+        }
+        let mut out = [0u8; 256];
+        let st = self.supp.as_mut().map(|s| s.on_eapol(&f[14..], &mut out)).unwrap_or_default();
+        if st.reply > 0 {
+            let mut fr = [0u8; 14 + 256];
+            fr[..6].copy_from_slice(&self.target.bssid);
+            fr[6..12].copy_from_slice(&self.dev.mac());
+            fr[12..14].copy_from_slice(&ETH_EAPOL);
+            fr[14..14 + st.reply].copy_from_slice(&out[..st.reply]);
+            if self.dev.tx_eth(&fr[..14 + st.reply]) {
+                self.eapol_tx += 1;
+            }
+        }
+        if st.ptk_ready {
+            let tk = self.supp.as_ref().map(|s| s.tk()).unwrap_or([0; 16]);
+            let mut key = [0u8; 32];
+            key[..16].copy_from_slice(&tk);
+            let ok = self.dev.install_key(&KeyInfo { pairwise: true, idx: 0, key, len: 16, peer: self.target.bssid, cipher_ccmp: true });
+            if !ok {
+                self.st = LinkState::Failed(FAIL_KEY);
+                return true;
+            }
+        }
+        if let Some(g) = st.gtk {
+            let ok = self.dev.install_key(&KeyInfo { pairwise: false, idx: g.idx, key: g.key, len: g.len, peer: [0xFF; 6], cipher_ccmp: g.len == 16 });
+            if !ok {
+                self.st = LinkState::Failed(FAIL_KEY);
+                return true;
+            }
+        }
+        if self.st == LinkState::Handshake && self.supp.as_ref().is_some_and(|s| s.done) {
+            self.dev.port_open(true);
+            self.st = LinkState::Connected;
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+impl<D: WifiDev> Nic for WifiLink<D> {
+    fn mac(&self) -> [u8; 6] {
+        self.dev.mac()
+    }
+
+    fn link(&mut self) -> bool {
+        self.st == LinkState::Connected
+    }
+
+    fn tx(&mut self, frame: &[u8]) -> bool {
+        if self.st != LinkState::Connected {
+            return false;
+        }
+        let ok = self.dev.tx_eth(frame);
+        if ok {
+            self.tx_frames += 1;
+        }
+        ok
+    }
+
+    fn rx(&mut self, buf: &mut [u8]) -> usize {
+        for _ in 0..8 {
+            let n = self.dev.rx_eth(buf);
+            if n == 0 {
+                return 0;
+            }
+            let eapol = n >= 14 + 4 && buf[12..14] == ETH_EAPOL;
+            if eapol {
+                let mut tmp = [0u8; 400];
+                let m = n.min(tmp.len());
+                tmp[..m].copy_from_slice(&buf[..m]);
+                self.handle_rx(&tmp[..m]);
+                continue;
+            }
+            if self.st == LinkState::Connected {
+                self.rx_frames += 1;
+                return n;
+            }
+        }
+        0
+    }
+}

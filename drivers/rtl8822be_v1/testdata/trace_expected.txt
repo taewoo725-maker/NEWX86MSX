@@ -1,0 +1,4 @@
+start lines=4450 fnv=8bf5a71a7ab1b429 sum=Ready mac=[02, 55, 66, 77, 88, 99]
+start_real lines=15047 fnv=fb54975cdd83775b sum=Ready mac=[02, 55, 66, 77, 88, 99]
+scan lines=22968 fnv=b169c3f645b915f2 sum=Ready scan=true steps=2091 probes=182 aps=HomeAP/1/-30/3/[10, 20, 30, 40, 50, 60];
+connect lines=9784 fnv=6d7468fcf52e3211 sum=connect=true t=6410 st=Connected m4=true tx=true up=1 rx=22 after_deauth=Failed(500)

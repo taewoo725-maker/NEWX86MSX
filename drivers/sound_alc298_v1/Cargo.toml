@@ -1,0 +1,24 @@
+# made in Kim.T.W. 수정일 : 2026-12-19
+# 소리 드라이버 블록 ALC298_v1 (얼린 판 — 0.5.8 = 1cdbff1e 의 ALC298 스피커 앰프 표). 만들기: tools\build_drv.ps1 -Block ALC298
+[package]
+name = "drv-sound-alc298-v1"
+description = "Sound driver block ALC298_v1: the frozen Realtek ALC298 speaker-amp setup (LG gram / Galaxy Book, from commit 1cdbff1e) behind the drvabi SOUND tables. Built into ALC298_v1.DRV."
+version = "1.0.0"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "ALC298_v1"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+# build_drv.ps1 이 늘 켜는 이름 (이 블록은 기록 문구가 따로 없다)
+diag = []
+
+[dependencies]
+drvabi = { path = "../../crates/drvabi" }

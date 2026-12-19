@@ -1,0 +1,24 @@
+# made in Kim.T.W. 수정일 : 2026-12-19
+# 기종 특수 처리 블록 LENOVO_V14_v1 (BOARD 종류, 얼린 판): Lenovo V14-ARE (82DQ): direct power-off. 만들기: tools\build_drv.ps1 -Block LENOVO_V14
+[package]
+name = "drv-lenovo-v14-v1"
+description = "Board-specific driver block LENOVO_V14_v1 (BOARD class): Lenovo V14-ARE (82DQ): direct power-off. Built into LENOVO_V14_v1.DRV."
+version = "1.0.0"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "LENOVO_V14_v1"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+# build_drv.ps1 이 늘 켜는 이름 (이 블록은 기록 문구가 따로 없다)
+diag = []
+
+[dependencies]
+drvabi = { path = "../../crates/drvabi" }

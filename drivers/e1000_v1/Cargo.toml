@@ -1,0 +1,24 @@
+# made in Kim.T.W. 수정일 : 2026-12-19
+# 드라이버 블록 E1000_v1 (유선랜 LAN 종류, 얼린 판) — Intel 8254x e1000 (PCI LAN). 만들기: tools\build_drv.ps1 -Block E1000 (x86_64-unknown-uefi → .DRV)
+[package]
+name = "drv-e1000-v1"
+description = "Driver block E1000_v1 (LAN class): the frozen Intel 8254x e1000 (PCI LAN) polling driver from nic-pci (commit 4cb55aba), behind the drvabi LanApi v1 table. Built into E1000_v1.DRV."
+version = "1.0.0"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "E1000_v1"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+# build_drv 와 같은 빌드 줄을 쓰려고 둔 자리 (이 블록은 기록 줄을 만들지 않는다 — 단계 기록은 호스트 `log` 로도 안 나간다)
+diag = []
+
+[dependencies]
+drvabi = { path = "../../crates/drvabi" }

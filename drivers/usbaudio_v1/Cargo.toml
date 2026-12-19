@@ -1,0 +1,25 @@
+# made in Kim.T.W. 수정일 : 2026-12-19
+[package]
+name = "drv-usbaudio-v1"
+description = "Sound driver block USBAUDIO_v1 (USB variant): the frozen USB Audio Class 1/2 setup logic (descriptor parse, alt/rate choice, UAC2 clock negotiation, start/stop/mute sequence) of 0.5.8 behind the drvabi UsbSoundApi table. The isochronous schedule stays in the host. Built into USBAUDIO_v1.DRV."
+version = "1.0.0"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "USBAUDIO_v1"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+# build_drv.ps1 이 늘 켜는 이름 (이 블록은 기록 문구가 따로 없다)
+diag = []
+# 시험용 설정 서술자 (호스트 시험에서만 — .DRV 에는 들어가지 않는다)
+fixtures = []
+
+[dependencies]
+drvabi = { path = "../../crates/drvabi" }

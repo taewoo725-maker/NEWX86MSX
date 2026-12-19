@@ -1,0 +1,24 @@
+# made in Kim.T.W. 수정일 : 2026-12-19
+# 드라이버 블록 RTL8822CE_v1 (얼린 판 — c7f71f17 의 rtw 드라이버). 만들기: tools\build_drv.ps1 (x86_64-unknown-uefi → .DRV)
+[package]
+name = "drv-rtl8822ce-v1"
+description = "Driver block RTL8822CE_v1: the frozen RTL8822CE (rtw88) Wi-Fi driver from commit c7f71f17, behind the drvabi v1 tables. Built into RTL8822CE_v1.DRV."
+version = "1.0.0"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "RTL8822CE_v1"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+# 단계 기록 문구를 넣는다 (.DRV 는 늘 이것으로 빌드 — 버릴지는 호스트가 정함)
+diag = []
+
+[dependencies]
+drvabi = { path = "../../crates/drvabi" }

@@ -122,6 +122,9 @@ cargo build --release --target x86_64-unknown-uefi -p shell --offline
 
 만들어진 `target/x86_64-unknown-uefi/release/x86msx-r.efi` 를 USB 의 `EFI/BOOT/BOOTX64.EFI` 로 복사합니다.
 
+드라이버 블록 소스는 `drivers/<칩>_v1/` 에 있습니다 (정의는 각 폴더의 `block.psd1`). 블록 하나 만들기:
+`powershell -File tools\build_drv.ps1 -Block RTL8822CE -Check` (나온 파일 `target_drv/x86_64-unknown-uefi/release/<블록>_v1.efi` = `.DRV`). 펌웨어 파일은 저장소에 없고 릴리스 zip 의 `DRV\` 에 있습니다.
+
 ## 라이선스
 
 GNU GPL v3 이상 ([LICENSE](LICENSE)). 함께 쓴 코드의 출처는 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) 에 있습니다.

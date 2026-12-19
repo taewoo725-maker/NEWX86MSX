@@ -1,0 +1,5 @@
+# made in Kim.T.W. 수정일 : 2026-12-18
+# 블록 길 버스 기록 지문 (cmp_tests.rs): <시나리오> <줄 수> <FNV-1a 64>
+start 2102 bbad6900ca4e7e05
+scan 8640 c730a9be1783c15f
+connect 1546 cb0f650b0bd42ba0
