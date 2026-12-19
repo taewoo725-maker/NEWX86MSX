@@ -2,7 +2,7 @@
 
 USB 메모리로 PC 를 켜면 바로 MSX 화면이 나오는 UEFI MSX 에뮬레이터입니다. MSX, MSX2, MSX2+, turbo R 과 여러 확장 음원·MIDI 음원을 지원합니다.
 
-![SC-55mkII 앞면](docs/manual_img/midi_front.png)
+![X86MSX 첫 화면 (C-BIOS)](docs/manual_img/boot.png)
 
 - **내려받기:** [Releases](../../releases/latest)
 - **사용설명서:** [docs/X86MSX_사용설명서.md](docs/X86MSX_사용설명서.md)
