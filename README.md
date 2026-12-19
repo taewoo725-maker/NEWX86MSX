@@ -38,7 +38,7 @@ USB 메모리로 PC 를 켜면 바로 MSX 화면이 나오는 UEFI MSX 에뮬레
 |  | Realtek RTL8822BE | RTL8822BE | 10EC:B822 | ⬜ |
 |  | Realtek RTL8723DE | RTL8723DE | 10EC:D723 | ⬜ |
 |  | Qualcomm Atheros QCA9377 | QCA9377 | 168C:0042 | ✅ |
-|  | Qualcomm Atheros QCA6174 | QCA6174 | 168C:003E·0041 | ❌ |
+|  | Qualcomm Atheros QCA6174 | QCA6174 | 168C:003E | ⬜ |
 |  | MediaTek MT7921 | MT7921 | 14C3:7961·0608 | ⬜ |
 |  | MediaTek MT7922 | MT7922 | 14C3:0616·7922 | ⬜ |
 |  | MediaTek MT7902 | MT7902 | 14C3:7902 | ⬜ |
