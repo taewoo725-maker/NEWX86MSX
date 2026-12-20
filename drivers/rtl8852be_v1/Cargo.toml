@@ -1,0 +1,25 @@
+# made in Kim.T.W. 수정일 : 2026-12-19
+# 드라이버 블록 RTL8852BE_v1 (Realtek Wi-Fi 6 RTL8852BE, 리눅스 rtw89). 1단계: 전원 켜기 → PCI 처음 설정 → H2C/FWDL 로 펌웨어 올려 "살아남" 확인 → efuse(MAC).
+# 만들기: tools\build_drv.ps1 -Block RTL8852BE (x86_64-unknown-uefi → .DRV). 스캔·접속은 아직 없다 (docs\드라이버 설계방안\RTW89.md).
+[package]
+name = "drv-rtl8852be-v1"
+description = "Driver block RTL8852BE_v1: Realtek RTL8852BE (rtw89, Wi-Fi 6) stage 1 - power on, PCIe pre-init, firmware download over H2C/FWDL until the firmware is alive, then efuse. No scan/connect yet. Built into RTL8852BE_v1.DRV."
+version = "1.0.0"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "RTL8852BE_v1"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+# 단계 기록 문구를 넣는다 (build_drv.ps1 은 늘 켠다)
+diag = []
+
+[dependencies]
+drvabi = { path = "../../crates/drvabi" }

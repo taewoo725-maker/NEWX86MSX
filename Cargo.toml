@@ -23,6 +23,8 @@ members = [
     "crates/shell",
     "crates/usb-host",
     "crates/wifi",
+    # 드라이버 블록 (각자 .DRV 하나 — tools\build_drv.ps1, 정의는 drivers\<폴더>\block.psd1). 기본 빌드에는 넣지 않는다.
+    "drivers/*",
 ]
 
 [workspace.package]

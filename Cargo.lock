@@ -21,6 +21,216 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "drv-ac3165-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-ac7265-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-ax200-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-ax201-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-ax210-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-ax211-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-e1000-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-e1000e-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-i2chid-amd-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-i2chid-intel-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-lenovo-ideapad-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-lenovo-v14-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-lg-gram-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-mt7902-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-mt7921-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-mt7922-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-qca6174-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-qca9377-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-rtl8125-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-rtl8168-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-rtl8723de-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-rtl8821ce-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-rtl8822be-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-rtl8822ce-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-rtl8851be-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-rtl8852ae-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-rtl8852be-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-rtl8852bte-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-sound-alc298-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
+name = "drv-usbaudio-v1"
+version = "1.0.0"
+dependencies = [
+ "drvabi",
+]
+
+[[package]]
 name = "drvabi"
 version = "0.5.8"
 
