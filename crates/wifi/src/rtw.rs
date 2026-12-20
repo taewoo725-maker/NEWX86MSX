@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-17
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! Realtek rtw88 집안 무선랜 드라이버 (RTL8822CE 10EC:C822 · RTL8821CE 10EC:C821 · RTL8822BE 10EC:B822 · RTL8723DE 10EC:D723, 8822BE·8723DE 는 실제 칩 시험 전) — 9.0.23 `uefi/rtwdet.c` 이식 (리눅스 rtw88 의 순서·값을 참고한 BSD-3-Clause 계열 코드, THIRD-PARTY-NOTICES 참조).
 //! RTL8723DE 는 칩 안 CPU 가 8051 이라 펌웨어 올리기·큐 설정이 다르다 — 그 갈래는 `rtw_chan23d.rs`.
 //!
@@ -430,6 +430,8 @@ pub struct Rtw<'a, B: Bus> {
     seq: u16,
     tk: Option<Aes128>,
     gtk: Option<Aes128>,
+    /// CCMP 수신 PN 되풀이 검사표 (복호가 성공한 프레임만 검사)
+    rx_pn: wpa::RxPnWindow,
     gtk_raw: [u8; 16],
     grp_tkip: bool,
     txpn: [u8; 6],
@@ -513,6 +515,7 @@ impl<'a, B: Bus> Rtw<'a, B> {
             seq: 0,
             tk: None,
             gtk: None,
+            rx_pn: wpa::RxPnWindow::new(),
             gtk_raw: [0; 16],
             grp_tkip: false,
             txpn: [0; 6],
@@ -1854,14 +1857,25 @@ impl<'a, B: Bus> Rtw<'a, B> {
                 } else {
                     let Some(k) = self.gtk.as_ref() else { return };
                     match wpa::ccmp_decrypt(k, &f[..hl], body, &mut self.plain) {
-                        Some((n, _)) => n,
+                        Some((n, pn)) => {
+                            // 복호(MIC)가 맞은 뒤에만 PN 되풀이를 검사한다
+                            if !self.rx_pn.accept_gtk(body[3] >> 6, wpa::rx_tid(f), pn) {
+                                return;
+                            }
+                            n
+                        }
                         None => return,
                     }
                 }
             } else {
                 let Some(k) = self.tk.as_ref() else { return };
                 match wpa::ccmp_decrypt(k, &f[..hl], body, &mut self.plain) {
-                    Some((n, _)) => n,
+                    Some((n, pn)) => {
+                        if !self.rx_pn.accept_ptk(wpa::rx_tid(f), pn) {
+                            return;
+                        }
+                        n
+                    }
                     None => return,
                 }
             }
@@ -2252,6 +2266,7 @@ impl<B: Bus> WifiDev for Rtw<'_, B> {
         self.tgt_ssid_len = ssid.len();
         self.tk = None;
         self.gtk = None;
+        self.rx_pn.reset();
         self.bcq = false;
         self.grp_tkip = false;
         self.txpn = [0; 6];
@@ -2287,9 +2302,11 @@ impl<B: Bus> WifiDev for Rtw<'_, B> {
                 return false; // 쌍 키는 CCMP 만
             }
             self.tk = Some(Aes128::new(&raw));
+            self.rx_pn.reset_ptk();
             self.txpn = [0; 6];
         } else if k.cipher_ccmp {
             self.gtk = Some(Aes128::new(&raw));
+            self.rx_pn.reset_gtk(k.idx);
             self.grp_tkip = false;
             self.bcq = true;
         } else {
@@ -2322,6 +2339,7 @@ impl<B: Bus> WifiDev for Rtw<'_, B> {
         self.port_open = false;
         self.tk = None;
         self.gtk = None;
+        self.rx_pn.reset();
         self.bcq = false;
         self.rxq_head = 0;
         self.rxq_tail = 0;

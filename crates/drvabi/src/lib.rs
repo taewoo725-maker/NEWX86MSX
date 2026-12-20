@@ -292,4 +292,5 @@ pub mod touch;
 pub mod lan;
 pub mod board;
 pub mod usbsound;
+pub mod usbwifi;
 

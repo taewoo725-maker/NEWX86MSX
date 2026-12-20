@@ -332,6 +332,82 @@ pub fn board_name(id: u32, sub: u32, out: &mut [u8; 96]) -> usize {
     n
 }
 
+/// QCA6174 집안(003E·0041)이 이 펌웨어(QCA6174 hw3.0, `ATH10K_QCA6174\firmware-6.bin`)로 켜질 수 있는 판인가: SOC_CHIP_ID 의 rev 칸(비트 8~11)이 8·9·10(hw3.0·3.1·3.2).
+/// hw1.x·hw2.x 는 hw2.1 펌웨어가 따로 필요해 거부한다. 그 밖의 장치(QCA9377 = 0042 …)는 이 검사를 하지 않는다 (옛 길 그대로).
+pub fn qca6174_hw_ok(chip_id: u32) -> bool {
+    matches!((chip_id >> 8) & 0xF, 8..=10)
+}
+
+/// QCA6174 집안 장치 번호(003E·0041)인가
+pub fn is_qca6174(dev: u32) -> bool {
+    dev == 0x003E || dev == 0x0041
+}
+
+/// `board-2.bin` 의 항목을 차례로 (이름, 보드 데이터). 모양이 틀리면 거기서 멈춘다.
+fn board_entries<'a>(b: &'a [u8], mut f: impl FnMut(&'a [u8], &'a [u8]) -> bool) {
+    if b.len() < 24 || &b[..16] != b"QCA-ATH10K-BOARD" {
+        return;
+    }
+    let n = b.len();
+    let mut p = 20usize;
+    while p + 8 <= n {
+        let (t, l) = (le32(&b[p..]), le32(&b[p + 4..]) as usize);
+        p += 8;
+        if p + l > n {
+            return;
+        }
+        if t == 0 {
+            let (mut nm, mut dt): (Option<&[u8]>, Option<&[u8]>) = (None, None);
+            let mut q = 0usize;
+            while q + 8 <= l {
+                let (st, sl) = (le32(&b[p + q..]), le32(&b[p + q + 4..]) as usize);
+                q += 8;
+                if q + sl > l {
+                    break;
+                }
+                match st {
+                    0 => nm = Some(&b[p + q..p + q + sl]),
+                    1 => dt = Some(&b[p + q..p + q + sl]),
+                    _ => {}
+                }
+                q += (sl + 3) & !3;
+            }
+            if let (Some(nm), Some(dt)) = (nm, dt) {
+                let nm = &nm[..nm.iter().position(|&c| c == 0).unwrap_or(nm.len())];
+                if f(nm, dt) {
+                    return;
+                }
+            }
+        }
+        p += (l + 3) & !3;
+    }
+}
+
+/// 이 PC 의 항목이 없을 때 대신 쓸 보드 항목 (이름, 데이터): `bus=pci,vendor=168c,device=XXXX,` 로 시작하고 `variant=` 가 없는 것 중
+/// 칩 회사 기준판(`subsystem-vendor=168c`)을 먼저, 없으면 그 장치의 첫 항목. 리눅스는 이때 board.bin(API 1)을 쓴다 — 꾸러미에 그 파일이 없어 대신함.
+pub fn board_fallback(b: &[u8], id: u32) -> Option<(&[u8], &[u8])> {
+    let mut pre = [0u8; 96];
+    let n = board_name(id, 0, &mut pre);
+    // `…device=XXXX,subsystem-vendor=` 까지가 앞머리
+    let cut = n - b"0000,subsystem-device=0000".len();
+    let (pre, refv) = (&pre[..cut], b"168c,");
+    let ok = |nm: &[u8]| nm.len() > cut && &nm[..cut] == pre && !nm.windows(8).any(|w| w == b"variant=");
+    let (mut first, mut refb) = (None, None);
+    board_entries(b, |nm, dt| {
+        if ok(nm) {
+            if first.is_none() {
+                first = Some((nm, dt));
+            }
+            if nm[cut..].starts_with(refv) {
+                refb = Some((nm, dt));
+                return true;
+            }
+        }
+        false
+    });
+    refb.or(first)
+}
+
 /// WMI TLV 한 개를 찾는다: (내용 위치, 길이). `nth` 번째.
 fn tlv_find(p: &[u8], tag: u32, nth: usize) -> Option<(usize, usize)> {
     let mut o = 0;
@@ -2342,6 +2418,15 @@ impl<'a, B: Bus> Ath10k<'a, B> {
         let (rtc, chip, fwi) = (self.r(A_RTC_STATE), self.r(A_RTC_SOC + 0xF0), self.r(A_FW_IND));
         dnote!(self.bus, "ATH.wake res=ok ms={} rtc={:#x} chip={:#010x} fwind={:#x}", self.bus.ms().wrapping_sub(self.t_start), rtc, chip, fwi);
         let _ = (rtc, chip, fwi);
+        // QCA6174 집안(003E·0041)은 칩 판을 확인한다 — hw1.x/hw2.x 는 hw3.0 펌웨어로 켜지지 않는다. QCA9377 은 이 검사를 건너뛴다(옛 길 그대로).
+        if is_qca6174(id >> 16) {
+            if qca6174_hw_ok(chip) {
+                dnote!(self.bus, "ATH.hw rev={} (QCA6174 hw3.x)", (chip >> 8) & 0xF);
+            } else {
+                dnote!(self.bus, "ATH.hw res=fail rev={} why=not_hw3 (QCA6174 hw1.x/hw2.x needs the hw2.1 firmware)", (chip >> 8) & 0xF);
+                return Err(self.fail(21, "chip_rev"));
+            }
+        }
         // 리셋: ce_deinit → irq_disable → MSI → chip_reset (리눅스 순서)
         self.ce_deinit_all();
         self.irq_disable();
@@ -2406,7 +2491,19 @@ impl<'a, B: Bus> Ath10k<'a, B> {
         dnote!(self.bus, "ATH.fw_parse res=ok fw={} otp={}", img.fw.len(), img.otp.len());
         let mut nm = [0u8; 96];
         let nl = board_name(id, sub, &mut nm);
-        let bd = board_find(files.board2, &nm[..nl]).map_err(|_| self.fail(10, "board_find"))?;
+        let bd = match board_find(files.board2, &nm[..nl]) {
+            Ok(bd) => bd,
+            // QCA6174 집안만: 이 PC 의 subsystem 항목이 없으면 같은 장치의 기준 항목으로 (QCA9377 은 옛 길 그대로 실패)
+            Err(-3) if is_qca6174(id >> 16) => match board_fallback(files.board2, id) {
+                Some((fnm, bd)) => {
+                    dnote!(self.bus, "ATH.hw board=fallback want={} use={}", core::str::from_utf8(&nm[..nl]).unwrap_or("?"), core::str::from_utf8(fnm).unwrap_or("?"));
+                    let _ = fnm;
+                    bd
+                }
+                None => return Err(self.fail(10, "board_find")),
+            },
+            Err(_) => return Err(self.fail(10, "board_find")),
+        };
         dnote!(self.bus, "ATH.board res=ok bytes={}", bd.len());
         let ext = self.bmi_read32(hi(HI_BOARD_EXT_DATA)).map_err(|_| self.fail(10, "board_ext"))?;
         if ext != 0 {

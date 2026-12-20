@@ -27,6 +27,7 @@ pub mod touch;
 pub mod lan;
 pub mod board;
 pub mod usbsound;
+pub mod usbwifi;
 
 /// X86MSX 가 아는 보호 드라이버 파일의 지문 — 같은 이름의 파일은 바이트가 이 값이어야 쓴다 (BLOCK.INI 를 고쳐도 풀리지 않는 잠금).
 /// 만드는 법·도구판: `tools\build_drv.ps1` (같은 소스·같은 도구판 → 같은 바이트).

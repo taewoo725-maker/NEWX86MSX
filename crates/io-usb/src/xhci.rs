@@ -23,6 +23,7 @@ use usb_host::r8152;
 use usb_host::hub as hub_mod;
 use usb_host::ring::{EventRing, ProducerRing, TrbRead, TrbWrite};
 use usb_host::scsi;
+use usb_host::usbwifi;
 use usb_host::trb::{Trb, TrbType, code, ctl};
 use usb_host::xhci_logic::{self as logic, AbortCtl, CmdResult, EpCtl, EpState, PortMap, PortTrack, PortVerdict};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -75,6 +76,8 @@ pub use video::{CameraStats, UsbCamera};
 
 // USB 메모리를 뺐다 다시 꽂기 (IO 코어에서, 펌웨어 없이)
 mod replug;
+/// USB 무선 동글의 벌크 길 4개 (명령·BE 보내기, 받은 프레임·MCU 응답 받기) — drvabi `usbwifi::UsbWifiIo`
+pub mod wifipipe;
 pub use replug::{Attach, Gone, Holder, Replug, StickEvent, Takers};
 
 /// DMA 버퍼 위의 TRB 링 메모리(volatile).
@@ -243,6 +246,8 @@ pub struct Xhci {
     /// 전송을 기다리는 동안 부를 일([`Xhci::set_idle`]) 과 그 인자, 다음에 부를 때(µs)
     idle: Option<(IdleFn, usize)>,
     idle_next: u64,
+    /// 전송 하나의 시간 한도(µs). 보통 5 s ([`logic::TRANSFER_TIMEOUT_US`]) — USB 무선 블록이 부르는 동안만 짧게 ([`wifipipe`])
+    xfer_limit_us: u64,
     /// PCI (제조사, 장치)
     ids: (u16, u16),
     /// Supported Protocol 확장 능력에서 안 USB2/USB3 포트 구분
@@ -445,6 +450,7 @@ impl Xhci {
             video_lost: 0,
             idle: None,
             idle_next: 0,
+            xfer_limit_us: logic::TRANSFER_TIMEOUT_US,
             ids: (pci.vendor, pci.device),
             proto,
             dead: false,
@@ -664,7 +670,7 @@ impl Xhci {
         let last = addrs[n - 1];
         self.db.write32(usize::from(slot) * 4, dci as u32);
         self.n_xfer = self.n_xfer.wrapping_add(1);
-        let mut deadline = self.now_us() + logic::TRANSFER_TIMEOUT_US;
+        let mut deadline = self.now_us() + self.xfer_limit_us;
         let done = loop {
             // 기다리는 동안 다른 장치를 돌본다. 그 일이 이벤트 링을 비우면 이번 알림도 보관함에 들어가므로 거기부터 본다
             self.run_idle();
@@ -686,7 +692,7 @@ impl Xhci {
                     }
                 }
             };
-            deadline = self.now_us() + logic::TRANSFER_TIMEOUT_US;
+            deadline = self.now_us() + self.xfer_limit_us;
             if e.trb_type() != TrbType::TransferEvent as u8 {
                 continue;
             }
@@ -1179,6 +1185,28 @@ impl Xhci {
                     f.unsupported += 1;
                 }
             }
+        } else if f.usb_wifi.is_none()
+            && let Some(id) = usbwifi::lookup(d.device.vendor, d.device.product)
+            && let Some(eps) = usbwifi::find_vendor_eps(cfg)
+        {
+            // USB 무선 동글 (MT7610U …): 칩은 켜지 않고 번호만 읽은 뒤 벌크 길 4개를 잡아 둔다. 켜는 일은 USB 무선 블록 몫 (IO 코어, "모르는 장치"로 세지 않음)
+            let seen = self.peek_usb_wifi(&mut d, id, &eps);
+            f.usb_wifi = Some(seen);
+            if seen.rev.is_some_and(usbwifi::mt76x0_rev_ok) {
+                match self.setup_usb_wifi(t, d, seen) {
+                    Ok(p) => {
+                        dnote!("usbwifi p{} rings=ok (cmd {:02X} be {:02X} rx {:02X} resp {:02X})", p.port(), p.roles.cmd, p.roles.ac[0], p.roles.rx, p.roles.cmd_resp);
+                        f.usb_wifi_pipe = Some(p);
+                    }
+                    Err((e, d)) => {
+                        dnote!("usbwifi rings=fail {:?}", e);
+                        f.last_error = Some(e);
+                        self.keep(d);
+                    }
+                }
+            } else {
+                self.keep(d);
+            }
         } else if f.midi.is_none() && desc::find_midi(cfg).is_some() {
             match self.setup_midi(t, d) {
                 Ok(m) => f.midi = Some(m),
@@ -1223,6 +1251,44 @@ impl Xhci {
     }
 
     /// 쓰지 않는 장치(허브·지원 안 하는 장치)는 컨트롤러를 멈출 때까지 들고 있다가 그때 버퍼를 돌려준다.
+    /// USB 무선 동글을 알아보기만 한다: 설정 고르기 → 칩 번호(ASIC_VERSION)·MAC 판(MAC_CSR0) 읽기 두 번. 쓰기는 없다.
+    /// 첫 읽기가 안 되면 둘째는 하지 않는다 (부팅이 제어 전송 시간 초과를 두 번 기다리지 않게).
+    fn peek_usb_wifi(&mut self, d: &mut Dev, id: &'static usbwifi::UsbWifiId, eps: &usbwifi::VendorEps) -> UsbWifiSeen {
+        let mut s = UsbWifiSeen { vid: id.vid, pid: id.pid, chip: id.chip, port: d.port, route: d.route, eps: *eps, rev: None, mac_rev: None, configured: false };
+        s.configured = d.control_out(self, desc::set_configuration(eps.config_value)).is_ok();
+        let rd = |x: &mut Self, d: &mut Dev, addr: u32| {
+            let mut v = [0u8; 4];
+            d.control_in(x, usbwifi::mt76_read32(addr), &mut v).ok().map(|()| u32::from_le_bytes(v))
+        };
+        if s.configured {
+            s.rev = rd(self, d, usbwifi::MT76_ASIC_VERSION);
+            if s.rev.is_some() {
+                s.mac_rev = rd(self, d, usbwifi::MT76_MAC_CSR0);
+            }
+        }
+        let roles = usbwifi::mt76_roles(eps).is_some();
+        dnote!(
+            "usbwifi p{} r{:X} {:04X}:{:04X} {} cfg={} if={} in={:02X?} out={:02X?} mps={}/{} roles={} set_cfg={} rev={:08X} macrev={:08X} chip_ok={}",
+            s.port,
+            s.route,
+            s.vid,
+            s.pid,
+            s.chip,
+            eps.config_value,
+            eps.iface,
+            eps.ins(),
+            eps.outs(),
+            eps.in_max_packet,
+            eps.out_max_packet,
+            roles,
+            s.configured,
+            s.rev.unwrap_or(0xFFFF_FFFF),
+            s.mac_rev.unwrap_or(0xFFFF_FFFF),
+            s.rev.is_some_and(usbwifi::mt76x0_rev_ok)
+        );
+        s
+    }
+
     fn keep(&mut self, d: Dev) {
         if let Some(slot) = self.devs.iter_mut().find(|s| s.is_none()) {
             *slot = Some(d);
@@ -1271,6 +1337,8 @@ impl Xhci {
             if !hub_mod::parse_port_status(&st).connected {
                 continue;
             }
+            let mut tries = 0u8;
+            'again: loop {
             hub.control_out(self, hub_mod::set_port_feature(port, hub_mod::feature::PORT_RESET))?;
             let mut ps = hub_mod::parse_port_status(&st);
             for _ in 0..50 {
@@ -1285,7 +1353,7 @@ impl Xhci {
             let _ = hub.control_out(self, hub_mod::clear_port_feature(port, hub_mod::feature::C_PORT_CONNECTION));
             if !ps.enabled {
                 f.unsupported += 1;
-                continue;
+                break 'again;
             }
             self.clk.wait(logic::PORT_RESET_RECOVERY_US, || false);
             let child_speed = match ps.speed2() {
@@ -1303,11 +1371,25 @@ impl Xhci {
             };
             let route = hub_mod::route_string(hub.route, hub.tier, port);
             match self.address_device(t, hub.port, child_speed, route, parent, hub.tier + 1) {
-                Ok(d) => self.probe(t, f, d),
+                Ok(d) => {
+                    // 전속으로 올라온 고속 동글(서술자는 512): 허브 포트를 다시 리셋해 고속 협상을 다시 해 본다. 두 번 해도 전속이면 아래 길(건너뜀)
+                    if usbwifi::full_speed_retry(d.speed, d.device.usb_version, d.device.vendor, d.device.product, &d.cfg[..d.cfg_len], tries) {
+                        tries += 1;
+                        dnote!("usbwifi p{} speed retry {}/{} spd={:?} hubport={}", d.port, tries, usbwifi::SPEED_RETRIES, d.speed, port);
+                        self.discard_dev(t, d);
+                        continue 'again;
+                    }
+                    if tries > 0 {
+                        dnote!("usbwifi p{} speed after {} retries = {:?}", d.port, tries, d.speed);
+                    }
+                    self.probe(t, f, d);
+                }
                 Err(e) => {
                     f.unsupported += 1;
                     f.last_error = Some(e);
                 }
+            }
+            break 'again;
             }
         }
         Ok(())
@@ -2236,6 +2318,28 @@ pub struct Found {
     pub nic: Option<Nic>,
     /// USB 오디오(재생) — [`Xhci::enable_audio`] 로 켰을 때만
     pub audio: Option<UsbAudio>,
+    /// USB 무선 동글 (알아보기만 함 — 칩은 꺼진 채)
+    pub usb_wifi: Option<UsbWifiSeen>,
+    /// 그 동글의 USB 길 (벌크 링 4개를 잡았을 때만) — USB 무선 블록이 IO 코어에서 쓴다
+    pub usb_wifi_pipe: Option<wifipipe::UsbWifiPipe>,
+}
+
+/// 부팅 열거에서 본 USB 무선 동글 하나 (칩을 켜지 않고 읽은 것)
+#[derive(Clone, Copy, Debug)]
+pub struct UsbWifiSeen {
+    pub vid: u16,
+    pub pid: u16,
+    /// 짧은 칩 이름 (`MT7610U`)
+    pub chip: &'static str,
+    /// 루트 포트·허브 경로 (카드 목록의 "자리")
+    pub port: u8,
+    pub route: u32,
+    pub eps: usbwifi::VendorEps,
+    /// ASIC_VERSION (읽지 못하면 `None`)
+    pub rev: Option<u32>,
+    pub mac_rev: Option<u32>,
+    /// SET_CONFIGURATION 이 됐는가
+    pub configured: bool,
 }
 
 /// 장치→호스트 방향(인터럽트·벌크 IN) 끝점 하나: 보고·꾸러미 한 개를 받아 두는 요청을 항상 걸어 둔다.

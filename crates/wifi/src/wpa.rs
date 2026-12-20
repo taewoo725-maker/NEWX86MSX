@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-18
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! WPA2-PSK(CCMP)에 필요한 암호 부품 — 9.0.23 `uefi/wpa.c` 를 그대로 옮긴 것(표준 문서의 알고리즘을 직접 구현, 외부 크레이트 없음).
 //!
 //! SHA-1, HMAC-SHA1, PBKDF2(PMK, 4096 회), PRF(PTK), EAPOL MIC, AES-128, AES 키 풀기(RFC 3394), CCM(RFC 3610), CCMP(IEEE 802.11), TKIP 수신 복호.
@@ -611,6 +611,75 @@ pub fn ccmp_decrypt(a: &Aes128, hdr: &[u8], body: &[u8], out: &mut [u8]) -> Opti
         return None;
     }
     Some((body.len() - 16, pn))
+}
+
+// ---------------------------------------------------------------- CCMP 수신 PN 되풀이(replay) 방어
+
+/// 수신 프레임의 TID (QoS 데이터면 QoS 제어의 하위 4비트, 아니면 16 = 비QoS 칸). 4주소 프레임은 QoS 제어가 30바이트 자리.
+pub fn rx_tid(f: &[u8]) -> usize {
+    if f.len() < 2 || f[0] & 0x80 == 0 {
+        return 16;
+    }
+    let off = if f[1] & 3 == 3 { 30 } else { 24 };
+    f.get(off).map_or(16, |q| usize::from(q & 0x0f))
+}
+
+/// CCMP 수신 PN 되풀이 검사표: 개별 키(PTK) 17칸(TID 0~15 + 비QoS) + 그룹 키(GTK) 키 번호 4개 × 17칸.
+/// 칸마다 '다음에 받을 수 있는 가장 작은 PN'(`next`)을 기억한다. 처음 0 은 "하나도 못 받음" 이라 첫 프레임이 PN 0 이어도 받는다.
+/// 검사는 O(1), 할당 없음. **복호(MIC)가 성공한 프레임에만** 부를 것 — 가짜 프레임이 기억값을 올리지 못하게.
+pub struct RxPnWindow {
+    ptk: [u64; 17],
+    gtk: [[u64; 17]; 4],
+}
+
+impl RxPnWindow {
+    pub const fn new() -> Self {
+        Self { ptk: [0; 17], gtk: [[0; 17]; 4] }
+    }
+
+    /// 전부 처음 상태로 (접속 정리·새 접속 때)
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// 개별 키를 새로 설치·다시 맺을 때
+    pub fn reset_ptk(&mut self) {
+        self.ptk = [0; 17];
+    }
+
+    /// 그룹 키(번호 `idx`)를 새로 설치할 때. 번호가 0~3 밖이면 그룹 키 전부.
+    pub fn reset_gtk(&mut self, idx: u8) {
+        match self.gtk.get_mut(usize::from(idx)) {
+            Some(w) => *w = [0; 17],
+            None => self.gtk = [[0; 17]; 4],
+        }
+    }
+
+    /// 개별 키 프레임 하나를 검사: 받아도 되면 `true` 하고 기억값을 `pn + 1` 로 올린다.
+    pub fn accept_ptk(&mut self, tid: usize, pn: [u8; 6]) -> bool {
+        Self::accept(&mut self.ptk[tid.min(16)], pn)
+    }
+
+    /// 그룹 키(프레임 CCMP 머리의 키 번호 `kid` = 머리 3번째 바이트 >> 6) 프레임 하나를 검사.
+    pub fn accept_gtk(&mut self, kid: u8, tid: usize, pn: [u8; 6]) -> bool {
+        Self::accept(&mut self.gtk[usize::from(kid & 3)][tid.min(16)], pn)
+    }
+
+    /// `next` 보다 작으면 거부. 받으면 `pn + 1` (48비트 끝 `2^48 - 1` 을 받으면 `next = 2^48` 이라 이후는 모두 거부).
+    fn accept(next: &mut u64, pn: [u8; 6]) -> bool {
+        let p = u64::from(pn[0]) | u64::from(pn[1]) << 8 | u64::from(pn[2]) << 16 | u64::from(pn[3]) << 24 | u64::from(pn[4]) << 32 | u64::from(pn[5]) << 40;
+        if p < *next {
+            return false;
+        }
+        *next = p + 1;
+        true
+    }
+}
+
+impl Default for RxPnWindow {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 // ---------------------------------------------------------------- TKIP 수신 복호 (IEEE 802.11i)

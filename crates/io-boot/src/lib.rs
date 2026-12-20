@@ -44,13 +44,15 @@ pub use camsvc::{PIXELS as CAMERA_PIXELS, camera};
 pub mod iostat;
 mod lanblk;
 mod netsvc;
+mod usbwifi;
 mod wifiblk;
 mod wifisvc;
 pub use audiosvc::{AudioPort, OutDiag as AudioOutDiag, set_usb_sound_hook};
 pub use lanblk::{LanPlan, LanResult, lan_block_result, lan_present, lan_try_guard, set_lan_block};
 pub use nic_pci::uefi::LanBlockInit;
-pub use wifiblk::{BlockCand, BlockPlan, set_wifi_block, wifi_block_result};
-pub use wifisvc::{WifiPresent, wifi_present};
+pub use usbwifi::{St as UsbWifiSt, USB_WIFI_KEY, UsbWifiPlan, UsbWifiResult, set_usb_wifi_block, usb_wifi_log, usb_wifi_result};
+pub use wifiblk::{BlockCand, BlockPlan, set_wifi_block, wifi_block_result, wifi_block_used};
+pub use wifisvc::{WifiPresent, is_wifi_dev, set_wifi_card, wifi_card_name, wifi_cards, wifi_present};
 pub use io_usb::xhci::mouse_raw as usb_mouse_raw; // 시험판: USB 마우스 처음 보고들 (M590 진단)
 pub use wifisvc::{set_wifi_boot, wifi_fast_take};
 /// 부팅 자동 접속 계획·빠른 다시 접속 기억 글 (셸이 만들고 읽음)
@@ -378,6 +380,10 @@ impl IoState {
             n.poll(now_ms);
         }
         // 무선: 칩 이벤트·접속 진행(기다리지 않음) + 받기
+        // USB 동글이면 이 걸음 동안만 컨트롤러를 건다 (아래 `unbind_usb` 까지 — 찾기·접속·보내기·받기가 모두 이 안)
+        if let Some(w) = wifi.as_deref_mut() {
+            w.bind_usb(x);
+        }
         if let (Some(w), Some(n), Some(io)) = (wifi.as_mut(), wnet.as_mut(), wio.as_deref_mut()) {
             w.step(now_ms);
             if switch(n, io, wifi_on) && !wifi_on {
@@ -413,6 +419,7 @@ impl IoState {
             w.auto_step(now_ms, wifi_on, has_ip); // 부팅 자동 접속 (칩이 켜지자마자, 메인 고리를 기다리지 않음) + IP 를 준 공유기 기억
             netsvc::publish_wifi(&w.status());
             netsvc::publish_snap(w, wnet.as_mut(), now_ms as u32);
+            w.unbind_usb();
         }
         for (i, n) in [net.as_mut(), wnet.as_mut()].into_iter().enumerate() {
             let Some(n) = n else { continue };
@@ -1272,6 +1279,8 @@ impl Storage {
         let has_audio = audio.is_some();
         // USB 랜: 네트워크를 켰고 같은 컨트롤러에 있으면 켠다(칩 초기화 — 수십~수백 ms). 아니면 놓아 준다.
         let mut nic = found.nic.take();
+        // USB 무선 동글 (MT7610U 의 USB 길 — 열거 때 잡아 둠): 셸이 블록을 올려 두었을 때만 쓴다
+        let mut usb_wifi = found.usb_wifi_pipe.take();
         let mut net_state: Option<(net::Net<'static>, *mut netsvc::IoNic)> = None;
         // 무선랜: 켜 달라고 했고 장치가 있으면 켠다. 유선(USB·PCI)과 **함께** 돌며 IP 스택·주소가 따로다 (마스터님 2026-12-08). 못 켜면(파일·칩 문제) 유선만.
         let mut wifi_rt: Option<&'static mut wifisvc::WifiRt> = None;
@@ -1280,7 +1289,21 @@ impl Storage {
             && let Some(setup) = net_setup
             && let Some(ws) = setup.wifi
         {
-            wifi_rt = wifisvc::start(t, &pcis[..np], ws, clk.ticks_per_us);
+            // 고른 카드가 USB 동글이면 그것 먼저, 아니면 PCIe 먼저. 먼저 것이 안 되면 같은 부팅에서 다른 쪽 (켜진 무선은 늘 하나)
+            let uplan = usbwifi::plan();
+            if uplan.is_some_and(|p| p.chosen)
+                && let (Some(pl), Some(pp)) = (uplan, usb_wifi.take())
+            {
+                wifi_rt = wifisvc::start_usb(t, &mut x, pp, pl, clk.ticks_per_us);
+            }
+            if wifi_rt.is_none() {
+                wifi_rt = wifisvc::start(t, &pcis[..np], ws, clk.ticks_per_us);
+            }
+            if wifi_rt.is_none()
+                && let (Some(pl), Some(pp)) = (uplan, usb_wifi.take())
+            {
+                wifi_rt = wifisvc::start_usb(t, &mut x, pp, pl, clk.ticks_per_us);
+            }
             if let Some(w) = wifi_rt.as_mut() {
                 wnet_state = make_net(t, &clk, NetSetup { manual: setup.wifi_manual, last: setup.wifi_last, ..setup }, w.mac());
                 if wnet_state.is_none() {
@@ -1288,6 +1311,13 @@ impl Storage {
                     wifi_rt = None;
                 }
             }
+        }
+        // 쓰지 않은 동글 길은 푼다 (블록이 있었으면 "안 씀" 으로 — 셸이 결과를 적지 않게)
+        if let Some(pp) = usb_wifi.take() {
+            pp.free(t);
+        }
+        if usbwifi::plan().is_some() && usbwifi::usb_wifi_result().st == usbwifi::St::Pending {
+            usbwifi::set_state(usbwifi::St::NotUsed, 0);
         }
         if let Some(n) = nic.as_mut()
             && mode == Mode::Boot

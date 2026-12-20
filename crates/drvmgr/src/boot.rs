@@ -10,7 +10,7 @@ use crate::sha256::{self, Short};
 /// 드라이버 파일 최대 크기
 pub const MAX_DRV: usize = 4 << 20;
 /// 자료 파일 최대 크기
-pub const MAX_DATA: usize = 2 << 20;
+pub const MAX_DATA: usize = 4 << 20;
 
 /// 부르는 쪽이 해 줄 일
 pub trait Env {

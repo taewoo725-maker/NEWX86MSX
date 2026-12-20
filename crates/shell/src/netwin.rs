@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-08
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! 네트워크 창 (3차 C) — 9.0.23 `kernel/fe_net.inc`(대화 창 18) 의 **유선** 부분과 인터넷 시간 맞춤(`ntp_step`·`ntp_apply`, `src/ntpc.inc`).
 //!
 //! 줄(9.0.23 `net_rows` 의 유선 창 차례): 유선 켜기 · 부팅시 기다리는 시간 · 시간 자동 맞춤 · 시간 서버 · 시간대 · 주소 설정(자동 DHCP/수동) · IP · 마스크 · 게이트웨이 · DNS,
@@ -11,15 +11,17 @@
 use crate::browse_ui::TEXT as INK;
 use crate::browse_ui::{
     Frame,
-    ACC, BADTXT, CHIP, CHIPLINE, DARK, FAINT, LINE, MUTED, OK, Scale, WARNTXT, boxed,
-    frame as card, pick, wrapped,
+    ACC, BADTXT, CHIP, CHIPLINE, DARK, FAINT, HEADBG, LINE, MUTED, OK, SEL, SHADOW, Scale, WARNTXT,
+    boxed, dim, frame as card, pick, rect, wrapped,
 };
 use crate::font::Font;
 use crate::lang::{self, S, tr};
 use crate::overlay::{Canvas, HELP, NOTE, TEXT, fit};
 use crate::settings::Settings;
+use crate::status;
 use crate::toolwin::*;
-use crate::ui_net::{keybar, row_bg, section, segment, switch};
+use crate::ui_net::{keybar_keep, row_bg, section, segment, switch};
+use crate::wificard::{CardState, Cards};
 use crate::uifont::{self, Face};
 use msx_core::netcard::{NET_SETUP, NET_UP, NetHost};
 use net::ntp;
@@ -427,6 +429,8 @@ impl NtpRun {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
     Wired,
+    /// 무선 카드 고르기 (카드가 둘 이상일 때만)
+    Card,
     Network,
     Pass,
     BootWait,
@@ -460,6 +464,25 @@ const ROWS: [Row; 11] = [
 /// 9.0.23 무선 창 줄 차례 (1 · 3 · 4 · 10 · 11 · 13 · 12 · 5 · 6 · 7 · 8 · 9) + 다시 연결 · 핑
 const WIFI_ROWS: [Row; 14] = [
     Row::Wired,
+    Row::Network,
+    Row::Pass,
+    Row::BootWait,
+    Row::Ntp,
+    Row::Server,
+    Row::Tz,
+    Row::Addr,
+    Row::Ip,
+    Row::Mask,
+    Row::Gw,
+    Row::Dns,
+    Row::Reconnect,
+    Row::Ping,
+];
+
+/// 무선 카드가 둘 이상인 PC 의 무선 창: "무선 (Wi-Fi)" 바로 아래에 "무선 카드"
+const WIFI_CARD_ROWS: [Row; 15] = [
+    Row::Wired,
+    Row::Card,
     Row::Network,
     Row::Pass,
     Row::BootWait,
@@ -518,6 +541,12 @@ pub struct NetWin<'a> {
     err: bool,
     /// 설정 파일에 저장할 것이 바뀜
     pub changed: bool,
+    /// 무선 카드 (둘 이상일 때만 — 하나면 창은 예전과 똑같다)
+    cards: Option<Cards>,
+    /// 카드 목록 작은 창이 열려 있으면 그 안의 고른 줄
+    pop: Option<usize>,
+    /// 다음 부팅에 쓸 카드를 바꿨음 (셸이 이 PC 에 기억)
+    pub card_changed: bool,
 }
 
 impl<'a> NetWin<'a> {
@@ -548,6 +577,9 @@ impl<'a> NetWin<'a> {
             msg: Txt::new(),
             err: false,
             changed: false,
+            cards: None,
+            pop: None,
+            card_changed: false,
         };
         w.refresh();
         w
@@ -568,6 +600,17 @@ impl<'a> NetWin<'a> {
     pub fn wifi(mut self, ssid: Option<&str>, pass_len: usize) -> Self {
         self.wifi = Some((Txt::from(ssid.unwrap_or("")), pass_len));
         self
+    }
+
+    /// 무선 카드 목록 (둘 이상일 때만 "무선 카드" 줄이 생긴다)
+    pub fn cards(mut self, c: Cards) -> Self {
+        self.cards = c.many().then_some(c);
+        self
+    }
+
+    /// 창에서 고친 카드 목록 (다음 부팅에 쓸 카드 = `pick`)
+    pub fn cards_now(&self) -> Option<Cards> {
+        self.cards
     }
 
     /// 창이 열려 있는 동안 접속하는 곳이 정해지면 이름을 바꾼다. 바뀌었으면 `true`
@@ -597,6 +640,9 @@ impl<'a> NetWin<'a> {
     }
 
     fn rows(&self) -> &'static [Row] {
+        if self.wifi.is_some() && self.cards.is_some() {
+            return if self.folded() { &WIFI_CARD_ROWS[..WIFI_OFF_ROWS + 1] } else { &WIFI_CARD_ROWS };
+        }
         match (self.wifi.is_some(), self.folded()) {
             (true, true) => &WIFI_ROWS[..WIFI_OFF_ROWS],
             (true, false) => &WIFI_ROWS,
@@ -636,7 +682,7 @@ impl<'a> NetWin<'a> {
 
     fn enabled(&self, r: Row) -> bool {
         match r {
-            Row::Wired | Row::Ntp | Row::Server | Row::Tz => true,
+            Row::Wired | Row::Card | Row::Ntp | Row::Server | Row::Tz => true,
             _ if !self.cart => false,
             Row::Pass => self.wifi.is_some_and(|(s, _)| !s.is_empty()),
             Row::Ip | Row::Mask | Row::Gw | Row::Dns => self.cfg.manual,
@@ -890,11 +936,47 @@ impl<'a> NetWin<'a> {
         }
     }
 
+    /// 다음 부팅에 쓸 카드를 바꾼 뒤: 알림 글
+    fn card_picked(&mut self) {
+        let Some(c) = self.cards else { return };
+        self.card_changed = true;
+        self.changed = true;
+        let mut n = crate::toolwin::Txt::<48>::new();
+        c.chip(c.pick, &mut n);
+        let s = match () {
+            _ if c.pick == c.boot && c.fallback() => S::NwCardFailed,
+            _ if c.pick == c.boot => S::NwCardNow,
+            _ => S::NwCardSet,
+        };
+        self.say_f(s, format_args!("{}", n.as_str()), false);
+    }
+
+    /// 카드 목록 작은 창의 키: Up/Down 고르기 · Enter 쓰기 · Esc 닫기
+    fn pop_key(&mut self, at: usize, code: u8) {
+        let n = self.cards.map_or(0, |c| c.len());
+        match code {
+            K_ESC => self.pop = None,
+            K_UP => self.pop = Some(at.saturating_sub(1)),
+            K_DOWN => self.pop = Some((at + 1).min(n.saturating_sub(1))),
+            K_ENTER | 0x9C => {
+                self.pop = None;
+                if self.cards.as_mut().is_some_and(|c| c.set_pick(at)) {
+                    self.card_picked();
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// 키 하나 (9.0.23 `netdlg_key` 의 유선 부분)
     pub fn handle(&mut self, code: u8) -> Flow {
         let code = nav(code);
         if let Some(r) = self.edit {
             self.edit_key(r, code);
+            return Flow::Stay;
+        }
+        if let Some(at) = self.pop {
+            self.pop_key(at, code);
             return Flow::Stay;
         }
         let rows = self.rows();
@@ -918,11 +1000,20 @@ impl<'a> NetWin<'a> {
                     .find(|&i| self.enabled(rows[i]))
                     .unwrap_or(self.sel);
             }
+            // 무선 카드 줄: [ ] 앞·다음 카드 · \ 기본 카드(처음 찾은 것) · Enter 카드 목록 (화살표는 옮기기만)
+            0x1A | 0x1B | 0x2B if r == Row::Card => {
+                let c = self.cards.as_mut();
+                if c.is_some_and(|c| if code == 0x2B { c.set_pick(0) } else { c.step(code == 0x1B) }) {
+                    self.card_picked();
+                }
+            }
+            K_ENTER | 0x9C if r == Row::Card => self.pop = self.cards.map(|c| c.pick),
             K_LEFT | K_RIGHT | K_SPACE
                 if self.enabled(r)
                     && !matches!(
                         r,
-                        Row::Network
+                        Row::Card
+                            | Row::Network
                             | Row::Pass
                             | Row::Ip
                             | Row::Mask
@@ -952,6 +1043,16 @@ impl<'a> NetWin<'a> {
 
     fn value(&self, r: Row, v: &mut Txt<64>) {
         match r {
+            Row::Card => {
+                if let Some(c) = self.cards {
+                    let i = c.shown();
+                    v.push("[ ").push(c.short(i).as_str()).push(" ] ");
+                    v.num(i as u64 + 1).push("/").num(c.len() as u64);
+                    if let Some(n) = c.instead() {
+                        v.push("  (").push(n.as_str()).push(")");
+                    }
+                }
+            }
             Row::Network => {
                 let name = self.wifi.as_ref().map_or("", |(s, _)| s.as_str());
                 v.push(if name.is_empty() {
@@ -1057,6 +1158,7 @@ impl<'a> NetWin<'a> {
     fn label(r: Row) -> &'static str {
         match r {
             Row::Wired => tr(S::NwWired),
+            Row::Card => tr(S::NwCard),
             Row::Network => tr(S::NwWifiTitle),
             Row::Pass => tr(S::NwWifiPassRow),
             Row::BootWait => tr(S::NwBootWait),
@@ -1108,11 +1210,13 @@ impl<'a> NetWin<'a> {
         let p = |v: u32| k.p(v);
         let t = k.line();
         let wifi = self.wifi.is_some();
+        // 무선 카드가 둘 이상이면 "무선 카드" 줄 하나만큼 더 (하나면 예전 그대로)
+        let card_row = if wifi && self.cards.is_some() { 29 } else { 0 };
         let height = if self.folded() {
             // 무선은 네 줄, 유선은 한 줄. 알림 글이 있으면 그만큼 더
-            (if wifi { 232 } else { 148 }) + if self.msg.is_empty() { 0 } else { 44 }
+            (if wifi { 232 } else { 148 }) + card_row + if self.msg.is_empty() { 0 } else { 44 }
         } else if wifi {
-            700
+            700 + card_row
         } else {
             748
         };
@@ -1186,6 +1290,12 @@ impl<'a> NetWin<'a> {
                 vx_min.saturating_sub(x + p(20)),
             );
             match r {
+                Row::Card => {
+                    if let Some(cs) = self.cards {
+                        let left = x + p(16) + uifont::width(face, self.label_of(r), p(14)) + p(14);
+                        self.card_value(c, k, cs, left, right, y, rh, sel);
+                    }
+                }
                 Row::Wired => switch(c, k, right, y, rh, self.cart),
                 Row::Ntp => switch(c, k, right, y, rh, self.ntp.on),
                 Row::Addr if live => segment(
@@ -1266,7 +1376,21 @@ impl<'a> NetWin<'a> {
         y += sh;
         let (mut d, mut n) = (Txt::<96>::new(), Txt::<48>::new());
         self.diag_text(&mut d, &mut n);
-        if self.ctl.is_some() {
+        if let Some(cs) = self.cards {
+            // 카드가 둘 이상: 진단 줄은 어느 카드를 쓰고 어느 카드가 쉬는지 (그 아래에 MAC·프레임 또는 무선이 꺼진 까닭)
+            kv(c, y, tr(S::NwDiag), "", INK);
+            let lines = wrapped(Some(c), vx, y + p(3), p(18), cs.diag().as_str(), p(12), vmax, INK);
+            y += sh.max(lines * p(18) + p(6));
+            if self.ctl.is_some() {
+                kv(c, y, "", d.as_str(), MUTED);
+                y += sh;
+                kv(c, y, "", n.as_str(), MUTED);
+                y += sh;
+            } else if cs.active.is_none() {
+                let lines = wrapped(Some(c), vx, y + p(3), p(18), d.as_str(), p(12), vmax, MUTED);
+                y += sh.max(lines * p(18) + p(6));
+            }
+        } else if self.ctl.is_some() {
             kv(c, y, tr(S::NwDiag), d.as_str(), MUTED);
             y += sh;
             kv(c, y, "", n.as_str(), MUTED);
@@ -1288,6 +1412,105 @@ impl<'a> NetWin<'a> {
             y += wrapped(Some(c), lx, y, p(17), tr(S::NwWifiNote), p(12), mw, FAINT) * p(17) + p(3);
         }
         self.draw_foot(c, k, &fr, lx, y, mw);
+        self.draw_pop(c, k, &fr);
+    }
+
+    /// "무선 카드" 줄의 값: `[  RTL8822CE · 내장  ]   1/2`
+    #[allow(clippy::too_many_arguments)]
+    /// 고른 카드가 안 켜져 다른 카드를 대신 쓰면 그 카드를 보이고 왼쪽에 `MT7610U 안 켜짐, 대신 씀` (자리가 모자라면 뺌)
+    fn card_value(&self, c: &mut Canvas<'_>, k: Scale, cs: Cards, left: u32, right: u32, y: u32, rh: u32, sel: bool) {
+        let p = |v: u32| k.p(v);
+        let shown = cs.shown();
+        let mut cnt = Txt::<16>::new();
+        cnt.num(shown as u64 + 1).push("/").num(cs.len() as u64);
+        let cw = uifont::width(Face::Regular, cnt.as_str(), p(13));
+        let cx = right.saturating_sub(cw);
+        uifont::draw(c, Face::Regular, cx, y, rh, cnt.as_str(), p(13), INK, cw);
+        let name = cs.short(shown);
+        let col = if sel { ACC } else { WARNTXT };
+        let nw = uifont::width(Face::Regular, name.as_str(), p(13));
+        let bw = uifont::width(Face::Regular, "]", p(13));
+        let gap = p(10);
+        let rb = cx.saturating_sub(p(16) + bw);
+        uifont::draw(c, Face::Regular, rb, y, rh, "]", p(13), col, bw);
+        let nx = rb.saturating_sub(gap + nw);
+        uifont::draw(c, Face::Regular, nx, y, rh, name.as_str(), p(13), col, nw);
+        let lb = nx.saturating_sub(gap + bw);
+        uifont::draw(c, Face::Regular, lb, y, rh, "[", p(13), col, bw);
+        if let Some(note) = cs.instead() {
+            let room = lb.saturating_sub(p(12)).saturating_sub(left);
+            let w = uifont::width(Face::Regular, note.as_str(), p(12));
+            if w <= room {
+                uifont::draw(c, Face::Regular, lb - p(12) - w, y, rh, note.as_str(), p(12), BADTXT, w);
+            }
+        }
+    }
+
+    /// 카드 목록 작은 창 (창 위에 — 창은 어둡게)
+    fn draw_pop(&self, c: &mut Canvas<'_>, k: Scale, fr: &Frame) {
+        let (Some(at), Some(cs)) = (self.pop, self.cards) else { return };
+        let p = |v: u32| k.p(v);
+        let t = k.line();
+        dim(c);
+        let (x, w) = (fr.x + p(30), fr.w.saturating_sub(p(60)));
+        let (eh, pad) = (p(54), p(16));
+        let notes_h = p(42);
+        let h = p(46) + pad / 2 + (eh + p(6)) * cs.len() as u32 + p(2) + notes_h + p(54);
+        let y = fr.body_y + t + p(6) + p(29) * 2 + p(22);
+        status::rrect(c, x + p(4), y + p(6), w, h, p(12), SHADOW);
+        boxed(c, x, y, w, h, p(12), t, CHIPLINE, HEADBG);
+        // 머리: 제목 · N개 찾음
+        uifont::draw(c, Face::Bold, x + p(20), y + p(8), p(34), tr(S::NwCardPick), p(16), INK, w / 2);
+        let mut f = Txt::<32>::new();
+        let _ = lang::fill(&mut TxtW(&mut f), tr(S::NwCardFound), format_args!("{}", cs.len()));
+        let fw = uifont::width(Face::Regular, f.as_str(), p(12));
+        uifont::draw(c, Face::Regular, x + w - p(20) - fw, y + p(8), p(34), f.as_str(), p(12), MUTED, fw);
+        rect(c, x + pad, y + p(46), w.saturating_sub(2 * pad), t, LINE);
+        let mut ey = y + p(46) + pad / 2;
+        let (ix, iw) = (x + p(10), w.saturating_sub(p(20)));
+        for i in 0..cs.len() {
+            let on = i == at;
+            if on {
+                status::rrect(c, ix, ey, iw, eh, p(8), SEL);
+                status::rrect(c, ix, ey + p(8), p(4), eh.saturating_sub(p(16)), p(2), ACC);
+            }
+            let mut nm = Txt::<48>::new();
+            cs.chip(i, &mut nm);
+            uifont::draw(c, Face::Bold, ix + p(14), ey + p(4), p(26), nm.as_str(), p(15), if on { ACC } else { INK }, iw / 2);
+            uifont::draw(c, Face::Regular, ix + p(14), ey + p(27), p(20), cs.place(i).as_str(), p(12), MUTED, iw.saturating_sub(p(120)));
+            // 상태 알약
+            let st = cs.state(i);
+            let lbl = cs.state_text(i);
+            let pw = (uifont::width(Face::Regular, lbl, p(12)) + p(28)).max(p(66));
+            let (px, ph) = (ix + iw - p(14) - pw, p(24));
+            let (line, ink) = match st {
+                CardState::InUse => (OK, OK),
+                CardState::Next => (ACC, ACC),
+                CardState::Off => (BADTXT, BADTXT),
+                CardState::Standby => (MUTED, INK),
+            };
+            boxed(c, px, ey + (eh - ph) / 2, pw, ph, ph / 2, t, line, DARK);
+            let lw = uifont::width(Face::Regular, lbl, p(12));
+            uifont::draw(c, Face::Regular, px + (pw - lw) / 2, ey + (eh - ph) / 2, ph, lbl, p(12), ink, lw);
+            ey += eh + p(6);
+        }
+        ey += p(2);
+        for (i, note) in [tr(S::NwCardNote1), tr(S::NwCardNote2)].iter().enumerate() {
+            uifont::draw(c, Face::Regular, x + p(24), ey + p(21) * i as u32, p(22), note, p(12), INK, w.saturating_sub(p(40)));
+        }
+        let ky = y + h - p(42);
+        rect(c, x + pad, ky, w.saturating_sub(2 * pad), t, LINE);
+        // 키 줄
+        let mut hs = [("", ""); 12];
+        let n = crate::browse_ui::keys(tr(S::NwCardPopKeys), &mut hs);
+        let (mut kx, bh) = (x + p(20), p(20));
+        for (key, desc) in &hs[..n] {
+            let kw = uifont::width(Face::Mono, key, p(11)) + p(16);
+            boxed(c, kx, ky + p(11), kw, bh, p(5), t, CHIPLINE, CHIP);
+            uifont::draw(c, Face::Mono, kx + p(8), ky + p(11), bh, key, p(11), INK, kw);
+            kx += kw + p(5);
+            kx += uifont::draw(c, Face::Regular, kx, ky + p(9), p(24), desc, p(12), MUTED, (x + w).saturating_sub(kx)) + p(16);
+        }
     }
 
     /// 알림 줄과 맨 아래 키 안내
@@ -1305,14 +1528,19 @@ impl<'a> NetWin<'a> {
                 if self.err { BADTXT } else { OK },
             );
         }
-        keybar(
+        // 무선 카드 줄에서는 Enter(카드 목록)도 보인다 (다른 줄은 누구나 아는 키라 뺌)
+        let card_row = self.edit.is_none() && self.rows().get(self.sel) == Some(&Row::Card);
+        keybar_keep(
             c,
             k,
             fr.x,
             fr.w,
             fr.cmd_y,
+            card_row,
             if self.edit.is_some() {
                 tr(S::NwEditKeys)
+            } else if self.rows().get(self.sel) == Some(&Row::Card) {
+                tr(S::NwCardKeys)
             } else {
                 tr(S::NwKeys)
             },

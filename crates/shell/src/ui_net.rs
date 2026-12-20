@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-04
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! 네트워크·무선 창의 새 모양이 함께 쓰는 조각 — 시안 `docs/ui_시안_20261203/Net.dc.html` 의 줄·스위치·두 칸 고르기·구역 머리·키 줄.
 
 use crate::browse_ui::{
@@ -100,6 +100,11 @@ pub(crate) fn section(c: &mut Canvas<'_>, k: Scale, x: u32, y: u32, w: u32, labe
 
 /// 카드 아래 키 줄: 앱의 명령 줄 글을 칩으로, 넘치면 다음 줄로 (틀은 `frame` 에 키 없이 그린 뒤). `x`·`w`·`cmd_y` = [`crate::browse_ui::Frame`] 값
 pub(crate) fn keybar(c: &mut Canvas<'_>, k: Scale, x: u32, w: u32, cmd_y: u32, line: &str) {
+    keybar_keep(c, k, x, w, cmd_y, false, line);
+}
+
+/// [`keybar`] 와 같고, `enter` 면 Enter 조각도 칩으로 낸다 (그 줄에서 Enter 가 하는 일이 뻔하지 않을 때)
+pub(crate) fn keybar_keep(c: &mut Canvas<'_>, k: Scale, x: u32, w: u32, cmd_y: u32, enter: bool, line: &str) {
     let p = |v: u32| k.p(v);
     let t = k.line();
     let mut hs = [("", ""); 12];
@@ -115,7 +120,7 @@ pub(crate) fn keybar(c: &mut Canvas<'_>, k: Scale, x: u32, w: u32, cmd_y: u32, l
     let list = || {
         hs[..n]
             .iter()
-            .filter(|h| !h.1.is_empty() && !crate::ui::obvious_key(h.0))
+            .filter(|h| !h.1.is_empty() && ((enter && h.0 == "Enter") || !crate::ui::obvious_key(h.0)))
     };
     let mut rows = 1u32;
     let mut kx = left;

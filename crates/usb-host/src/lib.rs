@@ -30,5 +30,6 @@ pub mod ring;
 pub mod scsi;
 pub mod trb;
 pub mod uac;
+pub mod usbwifi;
 pub mod uvc;
 pub mod xhci_logic;

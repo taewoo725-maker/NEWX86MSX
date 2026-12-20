@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-03
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! UEFI 장치 경로에서 USB 위치 읽기 — "부팅 장치가 이 컨트롤러의 어느 포트(·허브 포트)에 있는가".
 //!
 //! 장치 경로의 USB 노드(종류 3, 하위 5, 길이 6)는 `부모 포트 번호`(**0부터**, EDK2 `UsbBus` 규칙)와 인터페이스 번호를 가진다.
@@ -37,6 +37,22 @@ pub fn matches(ports: &[u8], root_port: u8, route: u32) -> bool {
     }
     // 허브 단계 수가 같아야 한다(남는 단계가 있으면 다른 장치)
     route >> (4 * (ports.len() as u32 - 1)) == 0
+}
+
+/// 장치 경로의 USB 포트 목록(`ports`, 0부터)을 열거 위치 `(루트 포트 1부터, 경로 문자열)` 로 바꾼다 — [`matches`] 의 거꾸로.
+/// 목록이 비었거나 5단을 넘거나 포트 번호가 15 를 넘으면 `None`.
+pub fn root_route(ports: &[u8]) -> Option<(u8, u32)> {
+    if ports.is_empty() || ports.len() > 6 {
+        return None;
+    }
+    let mut route = 0u32;
+    for (k, &p) in ports[1..].iter().enumerate() {
+        if p >= 15 {
+            return None;
+        }
+        route |= (u32::from(p) + 1) << (4 * k as u32);
+    }
+    Some((ports[0].wrapping_add(1), route))
 }
 
 /// 쓰지 않고 둔 USB3 허브 뒤에 부팅 장치가 있어 못 찾은 것인가 — 장치 경로에 USB 위치가 있는데(`n_ports`) 그 위치의 저장장치가 없고(`found`)

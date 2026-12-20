@@ -7280,6 +7280,8 @@ impl App<'_> {
         wifi_off: shell::wifiwin::WifiOff,
         ntp: &mut shell::netwin::NtpRun,
         net_drv: shell::cartctl::NetDrv,
+        cards: &mut shell::wificard::Cards,
+        wifi_pc: [u8; 8],
     ) -> (bool, Option<bool>) {
         let (t, tsc_hz, t_start) = (l.env.t, l.env.tsc_hz, l.env.t_start);
         let ms = |tsc: u64| ((tsc - t_start) * 1000 / tsc_hz) as u32;
@@ -7334,7 +7336,8 @@ impl App<'_> {
                 let mut side = net_side.as_ref().and_then(|p| p.wifi_side());
                 let ctl = side.as_mut().map(|p| p as &mut dyn shell::netwin::NetCtl);
                 let mut win = shell::netwin::NetWin::new(ctl, ntp, cfg0, on)
-                    .wifi(Some(ssid.as_str()), pass_len);
+                    .wifi(Some(ssid.as_str()), pass_len)
+                    .cards(*cards);
                 win.live = live;
                 win.no_host = Some(shell::wifiwin::off_note(wifi_off));
                 win.select(sel);
@@ -7347,6 +7350,15 @@ impl App<'_> {
                     })
                 );
                 sel = win.selected();
+                // 다음 부팅에 쓸 무선 카드를 바꿈: 이 PC 에 기억 (설정 파일 `NetCardPc<n>`)
+                if win.card_changed
+                    && let Some(c) = win.cards_now()
+                    && let Some(id) = c.get(c.pick).map(|x| x.id)
+                {
+                    *cards = c;
+                    self.cur.set_wifi_card_of_pc(wifi_pc, id);
+                    bootlog::diag_note(format_args!("wifi.card pick=#{} id={} for next boot (remembered for this PC, active now=#{})", c.pick, id.text().as_str(), c.boot));
+                }
                 if win.changed {
                     changed = true;
                     win.cfg.store(&mut self.cur);
@@ -10909,6 +10921,56 @@ impl shell::midiload::Src for FwSrc<'_> {
 /// USB 를 못 넘겨받았다는 글을 화면에 두는 시간 (µs)
 const TAKEOVER_FAIL_SHOW_US: usize = 5_000_000;
 
+/// 무선 카드가 둘 이상인 PC: 켜기가 끝난 뒤 어느 카드가 켜졌는지·맡은 드라이버를 적는다 (무선 창의 "사용 중" 알약)
+fn wifi_card_started(cards: &mut shell::wificard::Cards) {
+    use shell::wificard::Drv;
+    if !cards.many() {
+        return;
+    }
+    let on = io_boot::wifi_active();
+    // 켜진 카드: USB 동글이 켜졌으면 그 카드, 고른 동글이 안 돼 PCIe 가 대신 켜졌으면 첫 PCIe 카드, 아니면 고른 카드
+    let usb_on = io_boot::usb_wifi_result().st == io_boot::UsbWifiSt::Ready;
+    let is_usb = |c: &shell::wificard::Cards, i: usize| c.get(i).is_some_and(|x| x.id.usb.is_some());
+    let at = if usb_on {
+        (0..cards.len()).find(|&i| is_usb(cards, i))
+    } else if on && is_usb(cards, cards.boot) {
+        (0..cards.len()).find(|&i| !is_usb(cards, i))
+    } else {
+        on.then_some(cards.boot)
+    };
+    cards.active = at;
+    // 고른 동글이 안 켜졌으면 그 까닭 번호 (창의 진단 줄 `(code 70)`)
+    let ur = io_boot::usb_wifi_result();
+    if is_usb(cards, cards.boot) && ur.st == io_boot::UsbWifiSt::Failed {
+        cards.boot_fail = ur.code;
+    }
+    let drv = match io_boot::wifi_block_used() {
+        Some(i) => Drv::Block(drvboot::wifi_block_ver(i)),
+        None => Drv::BuiltIn,
+    };
+    if let Some(a) = at
+        && !usb_on
+    {
+        cards.set_drv(a, drv);
+    }
+    let shown = at.unwrap_or(cards.boot);
+    let mut chip = shell::toolwin::Txt::<48>::new();
+    cards.chip(shown, &mut chip);
+    bootlog::diag_note(format_args!(
+        "wifi.card switch end active=#{} {} started={} drv={}{}",
+        shown,
+        chip.as_str(),
+        u8::from(on),
+        match drv {
+            _ if usb_on => "usb-block",
+            Drv::Block(_) if on => "block",
+            _ if on => "built-in",
+            _ => "-",
+        },
+        if at.is_some_and(|a| a != cards.boot) { " (chosen card did not start - fallback in the same boot)" } else { "" }
+    ));
+}
+
 fn try_usbio(
     t: &BspToken,
     tsc_hz: u64,
@@ -11590,10 +11652,14 @@ struct BootNet {
     net_cart: bool,
     /// 네트워크 호스트에 주는 설정 (호스트가 필요 없으면 `None`)
     net_setup: Option<io_boot::NetSetup>,
+    /// 무선 카드 목록 (둘 이상일 때만 채움 — 무선 창의 "무선 카드" 줄)
+    wifi_cards: shell::wificard::Cards,
+    /// 이 PC 의 지문 (카드와 상관없이 — 고른 카드를 PC 마다 기억하는 데)
+    wifi_pc: [u8; 8],
 }
 
 /// 네트워크 카트리지·무선 파일·호스트 설정을 정한다 (`main_loop` 앞쪽을 옮긴 것). 펌웨어·보드 파일은 USB 를 넘겨받기 전에(펌웨어 길로) 읽어 둔다.
-fn boot_net(t: &BspToken, vol: &Option<BootVol>, ini: &Settings, tsc_hz: u64) -> BootNet {
+fn boot_net(t: &BspToken, vol: &Option<BootVol>, ini: &mut Settings, tsc_hz: u64) -> BootNet {
     let ath_ini = vol
         .as_ref()
         .and_then(|v| read_drv(t, v, "DRV\\ATH10K.INI", 512))
@@ -11604,12 +11670,20 @@ fn boot_net(t: &BspToken, vol: &Option<BootVol>, ini: &Settings, tsc_hz: u64) ->
     let ms = |t0: u64| (hal::time::tsc() - t0) / (tsc_hz / 1000).max(1);
     let mut present: Option<io_boot::WifiPresent> = None;
     let mut block = false;
+    let mut wifi_cards = shell::wificard::Cards::new();
+    let mut wifi_pc = [0u8; 8];
+    let mut usb_chosen = false;
     if wifi_wanted && let Some(v) = vol.as_ref() {
         bootlog::diag_stage("wifi.find");
         let t0 = hal::time::tsc();
         let mut pcis = [None; 256];
         let np = hal::uefi::bus::pci_devices(t, &mut pcis);
         let w = (np > 0).then(|| io_boot::wifi_present(&pcis[..np]));
+        // 무선 카드가 둘 이상이면 하나만 고른다 (이 PC 에 기억한 카드, 없으면 기본 카드 = 지금까지 쓰던 첫 카드). 고른 카드의 설정이 이름 없는 키로 오고, 그 칩의 파일만 읽는다
+        let w = match pick_wifi_card(t, v, &pcis[..np], ini, &mut wifi_cards, &mut wifi_pc, &mut usb_chosen) {
+            Some(d) => Some(io_boot::wifi_present(&[Some(d)])),
+            None => w,
+        };
         match w.and_then(|w| w.dev) {
             Some(d) => bootlog::diag_note(format_args!(
                 "wifi.find: {:04x}:{:04x} at {}:{}.{} (pci {} devices) in {} ms",
@@ -11627,8 +11701,12 @@ fn boot_net(t: &BspToken, vol: &Option<BootVol>, ini: &Settings, tsc_hz: u64) ->
             block = drvboot::wifi_block(t, v, &d, ini.wifi_drv_test == Some(true));
             bootlog::diag_note(format_args!("wifi.load: block={} in {} ms", u8::from(block), ms(t0)));
         }
+        // USB 무선 동글 블록 (`DRV\WIFI\` 에 `Ids=USB:` 블록이 있으면 올려 둔다 — 동글은 USB 를 넘겨받은 뒤 열거되므로 꽂혀 있는지는 IO 쪽이 본다)
+        let t1 = hal::time::tsc();
+        let usb_block = drvboot::usb_wifi_block(t, v, usb_chosen);
+        bootlog::diag_note(format_args!("wifi.load: usb_block={} chosen={} in {} ms", u8::from(usb_block), u8::from(usb_chosen), ms(t1)));
         // 부팅 자동 접속 계획 + 이 PC 의 빠른 다시 접속 기억 (블록·붙박이 드라이버 모두) — 칩이 켜지자마자 IO 코어가 접속
-        if dev.is_some() || present.is_none() {
+        if dev.is_some() || present.is_none() || usb_block {
             drvboot::wifi_fast_boot(t, v, dev.as_ref(), ini);
         }
         bootlog::diag_stage("wifi.read");
@@ -11715,7 +11793,21 @@ fn boot_net(t: &BspToken, vol: &Option<BootVol>, ini: &Settings, tsc_hz: u64) ->
             // Qualcomm 칩이 없으면 900 KB 펌웨어는 읽지 않는다 (있는지만 보고 빈 것으로 — 칩이 없으면 쓰이지 않는다)
             let qca = present.as_ref().is_none_or(|p| p.qca);
             let (fw, b2) = if qca {
-                (read_drv(t, v, "DRV\\ATH10K\\firmware-6.bin", 900_000).map(|b| &*b), read_drv(t, v, "DRV\\ATH10K\\board-2.bin", 400_000))
+                // QCA6174(003E·0041)는 진짜 QCA6174 hw3.0 파일(`ATH10K_QCA6174`)을 먼저 — 릴리스에는 블록 폴더 DRV\WIFI\QCA6174\ 안에 이미 들어 있다. 없으면 옛 DRV\ATH10K\ (QCA9377 용)
+                let q6174 = present.as_ref().is_some_and(|p| matches!(p.qca_dev, 0x003E | 0x0041));
+                // (펌웨어, 보드) 경로 쌍 — 블록 폴더의 것을 먼저, 그다음 DRV 바로 아래, 없으면 옛 DRV\ATH10K\ (QCA9377 용)
+                const NEW: [(&str, &str); 2] = [
+                    ("DRV\\WIFI\\QCA6174\\ATH10K_QCA6174\\firmware-6.bin", "DRV\\WIFI\\QCA6174\\ATH10K_QCA6174\\board-2.bin"),
+                    ("DRV\\ATH10K_QCA6174\\firmware-6.bin", "DRV\\ATH10K_QCA6174\\board-2.bin"),
+                ];
+                let pick = if q6174 { NEW.iter().copied().find(|(f, b)| exists(v, f) && exists(v, b)) } else { None };
+                match pick {
+                    Some((f, b)) => {
+                        bootlog::diag_note(format_args!("wifi.read: QCA6174 files from {f}"));
+                        (read_drv(t, v, f, 900_000).map(|b| &*b), read_drv(t, v, b, 400_000))
+                    }
+                    None => (read_drv(t, v, "DRV\\ATH10K\\firmware-6.bin", 900_000).map(|b| &*b), read_drv(t, v, "DRV\\ATH10K\\board-2.bin", 400_000)),
+                }
             } else {
                 (exists(v, "DRV\\ATH10K\\firmware-6.bin").then_some(&[][..]), None)
             };
@@ -11785,7 +11877,102 @@ fn boot_net(t: &BspToken, vol: &Option<BootVol>, ini: &Settings, tsc_hz: u64) ->
         wifi_off,
         net_cart,
         net_setup,
+        wifi_cards,
+        wifi_pc,
     }
+}
+
+/// 무선 카드가 둘 이상인 PC (부팅 때, 메인 코어): 카드 목록을 만들고 켤 카드 하나를 골라 `io_boot` 에 알린다. 고른 카드 (하나뿐이면 `None` — 예전 그대로)
+fn pick_wifi_card(
+    t: &BspToken,
+    v: &BootVol,
+    pcis: &[Option<hal::uefi::bus::PciDev>],
+    ini: &mut Settings,
+    cards: &mut shell::wificard::Cards,
+    pc: &mut [u8; 8],
+    usb_chosen: &mut bool,
+) -> Option<hal::uefi::bus::PciDev> {
+    use shell::wificard::{Card, CardId, Drv, MAX_CARDS};
+    let mut cl = [None; MAX_CARDS];
+    let nc = io_boot::wifi_cards(pcis, &mut cl);
+    // USB 무선 동글 (펌웨어가 본 USB 장치 중 `DRV\WIFI\` 의 USB 블록이 맡는 것) — PCIe 카드 뒤에 붙는다
+    let mut ud = [None; 2];
+    let nu = if nc < MAX_CARDS { drvboot::usb_wifi_dongles(t, v, &mut ud[..(MAX_CARDS - nc).min(2)]) } else { 0 };
+    if nc + nu < 2 {
+        return None;
+    }
+    let id = |d: &hal::uefi::bus::PciDev| CardId { vendor: d.vendor, device: d.device, bus: d.bus as u8, dev: d.dev as u8, func: d.func as u8, usb: None };
+    for d in cl[..nc].iter().flatten() {
+        cards.push(Card { id: id(d), chip: io_boot::wifi_card_name(d.vendor, d.device), drv: Drv::BuiltIn });
+    }
+    drvboot::wifi_card_blocks(t, v, cards);
+    for &(u, chip) in ud[..nu].iter().flatten() {
+        cards.push(Card { id: CardId::usb_card(u.vid, u.pid, u.port, u.route), chip, drv: Drv::Block(u.ver) });
+    }
+    // 이 PC 의 지문 (무선 칩 번호는 넣지 않음 — 어느 카드를 골라도 같은 PC)
+    let uuid = hal::uefi::smbios_structs(t).and_then(drvmgr::fp::smbios_uuid);
+    *pc = drvmgr::fp::pc_fingerprint(uuid, 0, 0, 0, 0);
+    let mem = ini.wifi_card_of_pc(*pc);
+    let at = mem.and_then(|m| cards.find(m));
+    cards.set_boot(at.unwrap_or(0));
+    for i in 0..cards.len() {
+        if let Some(c) = cards.get(i)
+            && let Some((port, route)) = c.id.usb
+        {
+            bootlog::diag_note(format_args!(
+                "wifi.cards #{} {} {:04x}:{:04x} where=usb-p{}.{:x} drv={}",
+                i,
+                c.chip,
+                c.id.vendor,
+                c.id.device,
+                port,
+                route,
+                match c.drv {
+                    Drv::Block(v) => if v == 1 { "block-v1" } else { "block" },
+                    Drv::BuiltIn => "built-in",
+                }
+            ));
+        } else if let Some(c) = cards.get(i) {
+            bootlog::diag_note(format_args!(
+                "wifi.cards #{} {} {:04x}:{:04x} at {:02x}:{:02x}.{:x} where=internal-pcie drv={}",
+                i,
+                if c.chip.is_empty() { "?" } else { c.chip },
+                c.id.vendor,
+                c.id.device,
+                c.id.bus,
+                c.id.dev,
+                c.id.func,
+                match c.drv {
+                    Drv::Block(_) => "block",
+                    Drv::BuiltIn => "built-in",
+                }
+            ));
+        }
+    }
+    let chosen = cards.get(cards.boot).map(|c| c.id).unwrap_or_default();
+    let default = cards.get(0).map(|c| c.id).unwrap_or_default();
+    let owner = ini.net_card.unwrap_or(default);
+    let swapped = ini.use_wifi_card(chosen, default);
+    bootlog::diag_note(format_args!(
+        "wifi.card chosen=#{} id={} why={} (only this card starts, {} other(s) stay off)",
+        cards.boot,
+        chosen.text().as_str(),
+        match (mem, at) {
+            (Some(_), Some(_)) => "pc-memory",
+            (Some(_), None) => "pc-memory-card-gone,default",
+            _ => "default",
+        },
+        cards.len() - 1
+    ));
+    if swapped {
+        bootlog::diag_note(format_args!("wifi.card switch start from={} to={} (per-card settings swapped)", owner.text().as_str(), chosen.text().as_str()));
+    }
+    // 고른 카드가 USB 동글이면 PCIe 카드는 고르지 않는다 (IO 쪽이 동글을 먼저 켜고, 안 되면 같은 부팅에서 기본 PCIe 카드)
+    if chosen.usb.is_some() {
+        *usb_chosen = true;
+        return None;
+    }
+    cl.get(cards.boot).copied().flatten().inspect(io_boot::set_wifi_card)
 }
 
 /// 부팅 롬 묶음 — 부팅 USB 를 넘겨받기 전에(펌웨어로 읽을 수 있을 때) 읽어 둔 장치 롬 (메뉴에서 기종을 바꾸면 넘겨받은 USB 에서 다시 읽는다)
@@ -17564,7 +17751,9 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
         wifi_off,
         net_cart,
         net_setup,
-    } = boot_net(t, &vol, &ini, tsc_hz);
+        mut wifi_cards,
+        wifi_pc,
+    } = boot_net(t, &vol, &mut ini, tsc_hz);
     // 소리·터치패드·기종 드라이버 블록 (USB 를 넘겨받기 전 `vol` 로 한 번만 읽는다 — 블록 폴더가 없으면 아무 일도 안 하고 붙박이 코드가 그대로 맡는다)
     if let Some(v) = vol.as_ref() {
         drvboot::boot_blocks(t, v, tsc_hz);
@@ -17734,6 +17923,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
         bootlog::diag_stage_risky("usbio.take");
         bootlog::diag_fs_busy(false);
         usbio = try_usbio(t, tsc_hz, net_setup);
+        wifi_card_started(&mut wifi_cards);
         if usbio.is_none() {
             bootlog::diag_fs_busy(true); // 못 넘겨받았거나 돌려받았다 — 펌웨어 USB 가 그대로
         } else {
@@ -20742,6 +20932,8 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                         wifi_off,
                         &mut ntp,
                         net_drv,
+                        &mut wifi_cards,
+                        wifi_pc,
                     );
                     app.net_wifi_closed(sw_req, net_drv, &mut set_check_at, &mut pending_act);
                     f0 = hal::time::tsc();

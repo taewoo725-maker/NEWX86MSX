@@ -7,7 +7,7 @@
 //! 펌웨어 호출(PCI 설정 공간)은 켜는 동안(메인 코어)만 하고, 그 뒤 IO 코어는 MMIO·DMA 메모리·포트만 만진다.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use hal::BspToken;
 use hal::mmio::Mmio;
@@ -96,6 +96,8 @@ pub struct WifiPresent {
     pub mt: u32,
     pub iwl: u32,
     pub qca: bool,
+    /// 그 Qualcomm 장치의 PCI 번호 (003E·0041 이면 셸이 `ATH10K_QCA6174` 펌웨어 폴더를 먼저 읽는다)
+    pub qca_dev: u16,
     /// 무선 장치 (아는 칩 먼저 — `start` 가 고르는 차례와 같음, 없으면 PCI 분류 02:80 인 첫 장치)
     pub dev: Option<PciDev>,
 }
@@ -119,11 +121,76 @@ pub fn wifi_present(pcis: &[Option<PciDev>]) -> WifiPresent {
         }
         if p.vendor == 0x168C && DEVICES.contains(&p.device) {
             w.qca = true;
+            if w.qca_dev == 0 {
+                w.qca_dev = p.device;
+            }
             first[3].get_or_insert(*p);
         }
     }
     w.dev = first.iter().flatten().next().copied().or_else(|| pcis.iter().flatten().find(|p| p.class.0 == 0x02 && p.class.1 == 0x80).copied());
     w
+}
+
+/// 무선 장치인가 (아는 칩 표에 있거나 PCI 분류 02:80 = 그 밖의 네트워크 = 거의 모두 무선랜)
+pub fn is_wifi_dev(p: &PciDev) -> bool {
+    wifi::rtw::find_chip(p.vendor, p.device).is_some()
+        || mt7921::find_chip(p.vendor, p.device).is_some()
+        || iwl::find_chip(p.vendor, p.device).is_some()
+        || (p.vendor == 0x168C && DEVICES.contains(&p.device))
+        || (p.class.0 == 0x02 && p.class.1 == 0x80)
+}
+
+/// 이 PC 의 무선 카드 모두 (`out` 에 채운 수). 첫째 = 지금까지 쓰던 카드(`wifi_present` 의 `dev` — 기본 카드), 나머지는 PCI 차례.
+/// 카드가 둘 이상이면 셸이 하나를 골라 [`set_wifi_card`] 로 알린다 — 고른 카드만 켜고 나머지는 손대지 않는다.
+pub fn wifi_cards(pcis: &[Option<PciDev>], out: &mut [Option<PciDev>]) -> usize {
+    let mut n = 0;
+    let first = wifi_present(pcis).dev;
+    for p in first.iter().chain(pcis.iter().flatten().filter(|p| is_wifi_dev(p) && first.is_none_or(|f| pack(&f) != pack(p)))) {
+        if n == out.len() {
+            break;
+        }
+        out[n] = Some(*p);
+        n += 1;
+    }
+    n
+}
+
+/// 카드 이름 (짧게: `RTL8822CE`·`MT7922`·`AX210`·`AC 3165`·`QCA9377`). 모르는 칩은 빈 글 (셸이 번호로 적음)
+pub fn wifi_card_name(vendor: u16, device: u16) -> &'static str {
+    let full = if let Some(c) = wifi::rtw::find_chip(vendor, device) {
+        c.name
+    } else if let Some(c) = mt7921::find_chip(vendor, device) {
+        c.name
+    } else if let Some(c) = iwl::find_chip(vendor, device) {
+        if c.name.contains("-AC ") {
+            return match device {
+                0x095A | 0x095B => "AC 7265",
+                _ => "AC 3165",
+            };
+        }
+        c.name
+    } else if vendor == 0x168C && DEVICES.contains(&device) {
+        return match device {
+            0x0042 | 0x0046 => "QCA9377",
+            0x003E => "QCA6174",
+            _ => "QCA",
+        };
+    } else {
+        return "";
+    };
+    full.rsplit(' ').next().unwrap_or(full)
+}
+
+/// 고른 카드 자리 (0 = 안 고름: 지금처럼 칩 표 차례의 첫 칩)
+static WANT: AtomicU32 = AtomicU32::new(0);
+
+fn pack(p: &PciDev) -> u32 {
+    1 << 31 | ((p.seg as u32) & 0x7F) << 24 | ((p.bus as u32) & 0xFF) << 16 | ((p.dev as u32) & 0xFF) << 8 | ((p.func as u32) & 0xFF)
+}
+
+/// 셸이 부르는 곳 (부팅 중, `start_mode` 앞, 메인 코어): 무선 카드가 둘 이상일 때 켤 카드 하나. 다른 카드는 켜지 않는다
+pub fn set_wifi_card(d: &PciDev) {
+    WANT.store(pack(d), Ordering::Release);
 }
 
 /// 무선이 켜져 있나(칩이 `Ready`) — 셸이 어느 창을 쓸지 가리는 데
@@ -281,6 +348,8 @@ pub(crate) enum Chip {
     Iwl7(Iwl7<'static, PciBus>),
     /// USB 의 드라이버 블록(.DRV) — `DRV\WIFI\<블록>\`
     Blk(crate::wifiblk::Blk),
+    /// USB 무선 동글 + 그 블록(.DRV, `DRV\WIFI\MT7610U\`) — 컨트롤러는 걸음마다 잠깐 건다 ([`WifiRt::bind_usb`])
+    Usb(crate::usbwifi::UsbChip),
 }
 
 impl Chip {
@@ -293,6 +362,7 @@ impl Chip {
             Chip::Iwl(c) => c.start(),
             Chip::Iwl7(c) => c.start(),
             Chip::Blk(c) => c.dev.start(),
+            Chip::Usb(c) => c.start(),
         }
     }
     fn bus_detach(&mut self) {
@@ -310,16 +380,20 @@ impl Chip {
             Chip::Iwl(c) => c.power_off(),
             Chip::Iwl7(c) => c.power_off(),
             Chip::Blk(c) => c.dev.power_off(),
+            Chip::Usb(c) => c.power_off(),
         }
     }
-    fn into_bus(self) -> PciBus {
+    /// PCI 칩이면 그 버스, USB 동글이면 그 USB 길
+    #[allow(clippy::result_large_err)] // 둘 다 돌려받을 값 그 자체 (상자로 감쌀 할당자가 없다), 끌 때 한 번만 부름
+    fn into_bus(self) -> Result<PciBus, io_usb::xhci::wifipipe::UsbWifiPipe> {
         match self {
-            Chip::Ath(c) => c.into_bus(),
-            Chip::Rtw(c) => c.into_bus(),
-            Chip::Mt(c) => c.into_bus(),
-            Chip::Iwl(c) => c.into_bus(),
-            Chip::Iwl7(c) => c.into_bus(),
-            Chip::Blk(c) => c.bus,
+            Chip::Ath(c) => Ok(c.into_bus()),
+            Chip::Rtw(c) => Ok(c.into_bus()),
+            Chip::Mt(c) => Ok(c.into_bus()),
+            Chip::Iwl(c) => Ok(c.into_bus()),
+            Chip::Iwl7(c) => Ok(c.into_bus()),
+            Chip::Blk(c) => Ok(c.bus),
+            Chip::Usb(c) => Err(c.pipe),
         }
     }
 }
@@ -333,6 +407,7 @@ impl WifiDev for Chip {
             Chip::Iwl(c) => c.name(),
             Chip::Iwl7(c) => c.name(),
             Chip::Blk(c) => c.dev.name(),
+            Chip::Usb(c) => c.name(),
         }
     }
     fn mac(&self) -> [u8; 6] {
@@ -343,6 +418,7 @@ impl WifiDev for Chip {
             Chip::Iwl(c) => c.mac(),
             Chip::Iwl7(c) => c.mac(),
             Chip::Blk(c) => c.dev.mac(),
+            Chip::Usb(c) => c.mac(),
         }
     }
     fn poll(&mut self, now: u32) {
@@ -353,6 +429,7 @@ impl WifiDev for Chip {
             Chip::Iwl(c) => c.poll(now),
             Chip::Iwl7(c) => c.poll(now),
             Chip::Blk(c) => c.dev.poll(now),
+            Chip::Usb(c) => c.poll(now),
         }
     }
     fn state(&self) -> DevState {
@@ -363,6 +440,7 @@ impl WifiDev for Chip {
             Chip::Iwl(c) => c.state(),
             Chip::Iwl7(c) => c.state(),
             Chip::Blk(c) => c.dev.state(),
+            Chip::Usb(c) => c.state(),
         }
     }
     fn scan_start(&mut self) -> bool {
@@ -373,6 +451,7 @@ impl WifiDev for Chip {
             Chip::Iwl(c) => c.scan_start(),
             Chip::Iwl7(c) => c.scan_start(),
             Chip::Blk(c) => c.dev.scan_start(),
+            Chip::Usb(c) => c.scan_start(),
         }
     }
     fn scanning(&self) -> bool {
@@ -383,6 +462,7 @@ impl WifiDev for Chip {
             Chip::Iwl(c) => c.scanning(),
             Chip::Iwl7(c) => c.scanning(),
             Chip::Blk(c) => c.dev.scanning(),
+            Chip::Usb(c) => c.scanning(),
         }
     }
     fn aps(&self) -> &ApList {
@@ -393,6 +473,7 @@ impl WifiDev for Chip {
             Chip::Iwl(c) => c.aps(),
             Chip::Iwl7(c) => c.aps(),
             Chip::Blk(c) => c.dev.aps(),
+            Chip::Usb(c) => c.aps(),
         }
     }
     fn assoc_start(&mut self, ap: &Ap, ssid: &[u8]) -> bool {
@@ -403,6 +484,7 @@ impl WifiDev for Chip {
             Chip::Iwl(c) => c.assoc_start(ap, ssid),
             Chip::Iwl7(c) => c.assoc_start(ap, ssid),
             Chip::Blk(c) => c.dev.assoc_start(ap, ssid),
+            Chip::Usb(c) => c.assoc_start(ap, ssid),
         }
     }
     fn assoc_state(&self) -> AssocState {
@@ -413,6 +495,7 @@ impl WifiDev for Chip {
             Chip::Iwl(c) => c.assoc_state(),
             Chip::Iwl7(c) => c.assoc_state(),
             Chip::Blk(c) => c.dev.assoc_state(),
+            Chip::Usb(c) => c.assoc_state(),
         }
     }
     fn install_key(&mut self, k: &KeyInfo) -> bool {
@@ -423,6 +506,7 @@ impl WifiDev for Chip {
             Chip::Iwl(c) => c.install_key(k),
             Chip::Iwl7(c) => c.install_key(k),
             Chip::Blk(c) => c.dev.install_key(k),
+            Chip::Usb(c) => c.install_key(k),
         }
     }
     fn port_open(&mut self, open: bool) {
@@ -433,6 +517,7 @@ impl WifiDev for Chip {
             Chip::Iwl(c) => c.port_open(open),
             Chip::Iwl7(c) => c.port_open(open),
             Chip::Blk(c) => c.dev.port_open(open),
+            Chip::Usb(c) => c.port_open(open),
         }
     }
     fn disassoc(&mut self) {
@@ -443,6 +528,7 @@ impl WifiDev for Chip {
             Chip::Iwl(c) => c.disassoc(),
             Chip::Iwl7(c) => c.disassoc(),
             Chip::Blk(c) => c.dev.disassoc(),
+            Chip::Usb(c) => c.disassoc(),
         }
     }
     fn tx_eth(&mut self, eth: &[u8]) -> bool {
@@ -453,6 +539,7 @@ impl WifiDev for Chip {
             Chip::Iwl(c) => c.tx_eth(eth),
             Chip::Iwl7(c) => c.tx_eth(eth),
             Chip::Blk(c) => c.dev.tx_eth(eth),
+            Chip::Usb(c) => c.tx_eth(eth),
         }
     }
     fn rx_eth(&mut self, buf: &mut [u8]) -> usize {
@@ -463,6 +550,7 @@ impl WifiDev for Chip {
             Chip::Iwl(c) => c.rx_eth(buf),
             Chip::Iwl7(c) => c.rx_eth(buf),
             Chip::Blk(c) => c.dev.rx_eth(buf),
+            Chip::Usb(c) => c.rx_eth(buf),
         }
     }
     fn link_note(&mut self, st: LinkState, ap: &wifi::dot11::Ap) {
@@ -473,6 +561,7 @@ impl WifiDev for Chip {
             Chip::Iwl(c) => c.link_note(st, ap),
             Chip::Iwl7(c) => c.link_note(st, ap),
             Chip::Blk(c) => c.dev.link_note(st, ap),
+            Chip::Usb(c) => c.link_note(st, ap),
         }
     }
 
@@ -484,6 +573,7 @@ impl WifiDev for Chip {
             Chip::Iwl(c) => c.link_lost(),
             Chip::Iwl7(c) => c.link_lost(),
             Chip::Blk(c) => c.dev.link_lost(),
+            Chip::Usb(c) => c.link_lost(),
         }
     }
 }
@@ -491,7 +581,8 @@ impl WifiDev for Chip {
 /// 켜져 있는 무선: 접속을 이끄는 공통 계층(`WifiLink`)이 칩을 소유한다.
 pub(crate) struct WifiRt {
     pub(crate) link: WifiLink<Chip>,
-    pci: PciDev,
+    /// PCI 칩 (USB 동글이면 `None`)
+    pci: Option<PciDev>,
     /// 블록 드라이버일 때만: 지킴이 (됨·안 됨을 한 번 정한다)
     watch: Option<drvmgr::wifi::Watch>,
     /// 부팅 자동 접속 (셸이 [`set_wifi_boot`] 로 건넨 계획이 있을 때) — 칩이 켜지자마자 IO 코어가 접속한다
@@ -610,6 +701,7 @@ impl WifiRt {
             Chip::Iwl(ref c) => c.chip().label,
             Chip::Iwl7(ref c) => c.chip().label,
             Chip::Blk(ref c) => c.label,
+            Chip::Usb(ref c) => c.label,
         }
     }
 
@@ -651,7 +743,11 @@ impl WifiRt {
         let Some(w) = self.watch.as_mut() else { return };
         let l = &self.link;
         if let Some(v) = w.step(now_ms as u32, l.dev.state(), l.state(), l.dev.scanning(), l.dev.aps().len(), has_ip) {
-            crate::wifiblk::set_verdict(v);
+            if matches!(self.link.dev, Chip::Usb(_)) {
+                crate::usbwifi::set_verdict(v);
+            } else {
+                crate::wifiblk::set_verdict(v);
+            }
         }
     }
 
@@ -738,9 +834,28 @@ impl WifiRt {
     /// 돌려준다(칩은 이미 `stop` 됨): DMA 풀기 + 펌웨어 드라이버 다시 붙이기
     pub(crate) fn free(self, t: &BspToken) -> hal::uefi::Status {
         let WifiRt { link, pci, .. } = self;
-        let bus = link.into_dev().into_bus();
-        bus.dma.free(t);
-        pci.give_back(t)
+        match link.into_dev().into_bus() {
+            Ok(bus) => {
+                bus.dma.free(t);
+                pci.map_or(hal::uefi::SUCCESS, |p| p.give_back(t))
+            }
+            Err(pipe) => {
+                pipe.free(t);
+                hal::uefi::SUCCESS
+            }
+        }
+    }
+
+    /// USB 동글이면 이 걸음 동안 쓸 컨트롤러를 건다 (IO 코어 `net_step`, 걸음 끝에 [`Self::unbind_usb`]). PCI 칩이면 아무것도 안 함
+    pub(crate) fn bind_usb(&mut self, x: &mut io_usb::xhci::Xhci) {
+        if let Chip::Usb(c) = &mut self.link.dev {
+            c.bind(x);
+        }
+    }
+    pub(crate) fn unbind_usb(&mut self) {
+        if let Chip::Usb(c) = &mut self.link.dev {
+            c.unbind();
+        }
     }
 }
 
@@ -765,6 +880,17 @@ pub(crate) fn start(t: &BspToken, pcis: &[Option<PciDev>], ws: WifiSetup, ticks_
     // 단계 기록은 이 함수 안에서도 같은 줄 통로로
     let note = |a: core::fmt::Arguments<'_>| {
         let _ = a;
+    };
+    // 카드가 둘 이상이라 셸이 하나를 골랐으면 그 카드만 본다 (다른 카드는 켜지 않음 — 켜진 무선은 늘 하나)
+    let want = WANT.load(Ordering::Acquire);
+    let one: [Option<PciDev>; 1];
+    let pcis: &[Option<PciDev>] = match pcis.iter().flatten().find(|p| want != 0 && pack(p) == want) {
+        Some(d) => {
+            note(format_args!("wifi.card start only {:04x}:{:04x} at {}:{}.{} (other wireless cards stay off)", d.vendor, d.device, d.bus, d.dev, d.func));
+            one = [Some(*d)];
+            &one
+        }
+        None => pcis,
     };
     // 드라이버 블록(USB 의 `DRV\WIFI\<블록>\`)이 이 PC 의 칩을 맡으면 먼저 켜 본다. 다 안 되면 아래 붙박이 드라이버 (블록이 없으면 지금과 똑같다)
     if let Some(plan) = crate::wifiblk::plan()
@@ -921,7 +1047,7 @@ pub(crate) fn start(t: &BspToken, pcis: &[Option<PciDev>], ws: WifiSetup, ticks_
         Chip::Ath(Ath10k::new(bus, Files { fw: ws.fw, board2: ws.board2 }))
     };
     let seed = hal::time::tsc();
-    let rt = WifiRt { link: WifiLink::new(chip, seed ^ (seed << 21)), pci: dev, watch: None, auto: None, auto_on: false, ip_seen: false };
+    let rt = WifiRt { link: WifiLink::new(chip, seed ^ (seed << 21)), pci: Some(dev), watch: None, auto: None, auto_on: false, ip_seen: false };
     let p = mem.as_mut_ptr().cast::<WifiRt>();
     // SAFETY: `mem` 은 0 으로 채운 새 영역(4 KiB 정렬, 크기 충분, 안 돌려줌). 값을 한 번 써 넣고 `'static` 로 빌린다(이 메모리는 이 값 말고 아무도 안 만진다).
     let rt: &'static mut WifiRt = unsafe {
@@ -948,6 +1074,80 @@ pub(crate) fn release(w: &'static mut WifiRt, t: &BspToken) -> hal::uefi::Status
     // SAFETY: 이 자리의 값은 `start` 가 쓴 것이고, 여기서 한 번만 읽어 간다(호출한 쪽은 이 참조를 더 쓰지 않는다 — 소유권을 넘겼다).
     let owned = unsafe { core::ptr::read(w) };
     owned.free(t)
+}
+
+/// USB 무선 동글 블록으로 켠다 (메인 코어, 부팅 중, USB 열거 뒤). PCIe 블록([`start_block`])과 같이 "시도 중" 표시 + 30 초 감시 타이머 안에서
+/// 1·2 단계를 걸음으로 돌린다 (걸음 하나 = 블록 호출 예산 안). 못 켜면 USB 길을 풀고 `None` + 이 PC 의 "안 되는 파일" 에 적는다.
+pub(crate) fn start_usb(t: &BspToken, x: &mut io_usb::xhci::Xhci, pipe: io_usb::xhci::wifipipe::UsbWifiPipe, plan: &crate::usbwifi::UsbWifiPlan, ticks_per_us: u64) -> Option<&'static mut WifiRt> {
+    use crate::usbwifi::{MacMasked, St, USB_WIFI_KEY, set_state};
+    let tpu = ticks_per_us.max(1);
+    let ms = |t0: u64| (hal::time::tsc() - t0) / (tpu * 1000);
+    let note = |a: core::fmt::Arguments<'_>| {
+        let _ = a;
+    };
+    let (vid, pid) = pipe.vendor_product();
+    if !plan.ids.iter().any(|i| (i.vendor, i.device) == (vid, pid)) {
+        note(format_args!("usbwifi.start {:04x}:{:04x} res=skip why=not_served file={}", vid, pid, plan.file));
+        set_state(St::NotUsed, 0);
+        pipe.free(t);
+        return None;
+    }
+    let Some(mem) = hal::uefi::alloc_pages(t, core::mem::size_of::<WifiRt>(), false) else {
+        note(format_args!("usbwifi.start file={} res=fail why=memory", plan.file));
+        set_state(St::NotUsed, 0);
+        pipe.free(t);
+        return None;
+    };
+    let port = pipe.port();
+    let chip = Chip::Usb(crate::usbwifi::UsbChip::new(drvmgr::usbwifi::UsbWifiDev::new(plan.blk, plan.label), pipe, plan.label));
+    let seed = hal::time::tsc();
+    let rt = WifiRt { link: WifiLink::new(chip, seed ^ (seed << 21)), pci: None, watch: Some(drvmgr::wifi::Watch::default()), auto: None, auto_on: false, ip_seen: false };
+    let p = mem.as_mut_ptr().cast::<WifiRt>();
+    // SAFETY: `start` 와 같다 (0 으로 채운 새 영역, 안 돌려줌, 이 값만 쓴다)
+    let rt: &'static mut WifiRt = unsafe {
+        p.write(rt);
+        &mut *p
+    };
+    // 켜다 멈추면 다음 부팅이 이 파일을 건너뛰게 + 감시 타이머 (PCIe 블록과 같음)
+    crate::wifiblk::mark_try(t, USB_WIFI_KEY, &plan.sha);
+    hal::uefi::watchdog_arm(t, BLOCK_START_WATCHDOG_S);
+    note(format_args!("usbwifi.start {:04x}:{:04x} port={} file={} watchdog={}s", vid, pid, port, plan.file, BLOCK_START_WATCHDOG_S));
+    let t0 = hal::time::tsc();
+    // 걸음 한계: 감시 타이머보다 짧게 (20 초) — 걸음 하나는 60 ms 예산이라 넘을 일은 없다
+    let (mut steps, mut st) = (0u32, DevState::Off);
+    while ms(t0) < 20_000 {
+        rt.bind_usb(x);
+        rt.link.dev.poll(ms(0) as u32);
+        rt.unbind_usb();
+        steps += 1;
+        st = rt.link.dev.state();
+        if matches!(st, DevState::Ready | DevState::Failed(_)) {
+            break;
+        }
+    }
+    hal::uefi::watchdog_off(t);
+    crate::wifiblk::clear_try(t);
+    let took = ms(t0);
+    if st != DevState::Ready {
+        let code = match st {
+            DevState::Failed(c) => c as u16,
+            _ => 0xFFFF,
+        };
+        note(format_args!("usbwifi.start file={} res=fail state={:?} steps={} ms={} -> failed_on_this_pc", plan.file, st, steps, took));
+        // 실패한 요청이 무엇이든 동글이 아직 살아 있나 한 번 본다 (장치 상태·설정·서술자 번호·제조사 읽기) — 다음 실기 LOG 로 원인을 가린다
+        if let Chip::Usb(c) = &mut rt.link.dev {
+            c.pipe.diag(x, note);
+        }
+        crate::wifiblk::mark_bad(t, USB_WIFI_KEY, &plan.sha);
+        set_state(St::Failed, code);
+        let _ = release(rt, t);
+        return None;
+    }
+    note(format_args!("usbwifi.start file={} res=ok steps={} ms={} mac={}", plan.file, steps, took, MacMasked(rt.mac())));
+    set_state(St::Ready, 0);
+    rt.auto = take_boot_join();
+    ACTIVE.store(true, Ordering::Relaxed);
+    Some(rt)
 }
 
 /// 블록 드라이버 하나를 켠다 (메인 코어, 부팅 중). 못 켜면 칩을 끄고 돌려준 뒤 `None` + 이 PC 의 "안 되는 파일" 에 적는다.
@@ -993,7 +1193,7 @@ fn start_block(t: &BspToken, dev: PciDev, plan: &crate::wifiblk::BlockPlan, c: &
     let bus = PciBus { dev, t: t as *const BspToken, m, dma, ticks_per_us: tpu };
     let chip = Chip::Blk(crate::wifiblk::Blk::new(c, bus, plan.files));
     let seed = hal::time::tsc();
-    let rt = WifiRt { link: WifiLink::new(chip, seed ^ (seed << 21)), pci: dev, watch: Some(drvmgr::wifi::Watch::default()), auto: None, auto_on: false, ip_seen: false };
+    let rt = WifiRt { link: WifiLink::new(chip, seed ^ (seed << 21)), pci: Some(dev), watch: Some(drvmgr::wifi::Watch::default()), auto: None, auto_on: false, ip_seen: false };
     let p = mem.as_mut_ptr().cast::<WifiRt>();
     // SAFETY: `start` 와 같다 (0 으로 채운 새 영역, 안 돌려줌, 이 값만 쓴다). 자리가 정해진 뒤 호스트 표 ctx 를 맞춘다.
     let rt: &'static mut WifiRt = unsafe {

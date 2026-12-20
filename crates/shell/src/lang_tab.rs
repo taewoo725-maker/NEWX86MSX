@@ -786,6 +786,24 @@ pub enum S {
     NwWifiOffNotEnabled,
     NwWifiOffNoFiles,
     NwWifiOffNoDevice,
+    NwCard,
+    NwCardInt,
+    NwCardBlock,
+    NwCardNative,
+    NwCardInuse,
+    NwCardWait,
+    NwCardNext,
+    NwCardOff,
+    NwCardPick,
+    NwCardFound,
+    NwCardNote1,
+    NwCardNote2,
+    NwCardPopKeys,
+    NwCardKeys,
+    NwCardSet,
+    NwCardNow,
+    NwCardInstead,
+    NwCardFailed,
     VbMakeAsk,
     VbAskKeys,  // 9.0.23 S_VHD_ASK_KEYS
     VbBtnThis,  // 9.0.23 S_VHD_BTN_THIS
@@ -1000,7 +1018,7 @@ pub enum S {
     HtTrouble,  // 9.0.23 S_HT_TROUBLE
 }
 
-pub const N: usize = 987;
+pub const N: usize = 1005;
 
 pub static TAB: [[&str; LANGS]; N] = [
     ["계속", "Resume", "続ける", "", "", "", "", "", "", ""],
@@ -1778,6 +1796,24 @@ pub static TAB: [[&str; LANGS]; N] = [
     ["무선이 꺼져 있습니다 (설정 파일에 NetWifi=1 을 쓰고 다시 시작하세요)", "Wi-Fi is off (write NetWifi=1 in the settings file and restart)", "無線はオフです (設定ファイルに NetWifi=1 を書いて再起動)", "", "", "", "", "", "", ""],
     ["무선 꺼짐: USB 의 DRV\\ATH10K\\firmware-6.bin 과 board-2.bin 이 없습니다", "Wi-Fi off: DRV\\ATH10K\\firmware-6.bin and board-2.bin not found on the USB drive", "無線オフ: USBの DRV\\ATH10K\\firmware-6.bin と board-2.bin がありません", "", "", "", "", "", "", ""],
     ["무선 꺼짐: 무선 어댑터(QCA9377)가 없거나 켜지 못했습니다", "Wi-Fi off: no wireless adapter (QCA9377) or it could not be started", "無線オフ: 無線アダプター(QCA9377)がないか起動できません", "", "", "", "", "", "", ""],
+    ["무선 카드", "Wireless card", "無線カード", "", "", "", "", "", "", ""],
+    ["내장", "internal", "内蔵", "", "", "", "", "", "", ""],
+    ["블록", "block", "ブロック", "", "", "", "", "", "", ""],
+    ["붙박이", "built-in driver", "内蔵ドライバー", "", "", "", "", "", "", ""],
+    ["사용 중", "In use", "使用中", "", "", "", "", "", "", ""],
+    ["대기", "Standby", "待機", "", "", "", "", "", "", ""],
+    ["다음 부팅", "Next boot", "次回起動", "", "", "", "", "", "", ""],
+    ["안 켜짐", "Not started", "未起動", "", "", "", "", "", "", ""],
+    ["무선 카드 고르기", "Choose wireless card", "無線カードの選択", "", "", "", "", "", "", ""],
+    ["{}개 찾음", "{} found", "{}個検出", "", "", "", "", "", "", ""],
+    ["고른 카드는 다음 부팅부터 씁니다 (켜는 동안 MSX 가 멈추지 않게).", "The chosen card is used from the next boot (so the MSX never stops while it starts).", "選んだカードは次回起動から使います (起動中に MSX が止まらないように)。", "", "", "", "", "", "", ""],
+    ["고른 카드는 이 PC 에 기억합니다.", "The choice is remembered for this PC.", "選んだカードはこの PC に記憶します。", "", "", "", "", "", "", ""],
+    ["Up/Down 고르기   Enter 쓰기   Esc 닫기", "Up/Down select   Enter use   Esc close", "Up/Down 選択   Enter 使う   Esc 閉じる", "", "", "", "", "", "", ""],
+    ["Up/Down 고르기   [ ] 카드 바꾸기   Enter 카드 목록   Esc 닫기(저장)", "Up/Down select   [ ] change card   Enter card list   Esc close (saved)", "Up/Down 選択   [ ] カード変更   Enter カード一覧   Esc 閉じる(保存)", "", "", "", "", "", "", ""],
+    ["{} - 다음 부팅부터 이 카드를 씁니다", "{} - used from the next boot", "{} - 次回起動からこのカードを使います", "", "", "", "", "", "", ""],
+    ["{} - 지금 쓰는 카드입니다", "{} - the card in use now", "{} - 今使っているカードです", "", "", "", "", "", "", ""],
+    ["{} 안 켜짐, 대신 씀", "{} did not start, using this", "{} 未起動、代わりに使用", "", "", "", "", "", "", ""],
+    ["{} - 이 부팅에 안 켜져 다른 카드를 씁니다", "{} - did not start this boot, another card is used", "{} - 今回起動しなかったので別のカードを使います", "", "", "", "", "", "", ""],
     ["이 폴더를 가상 하드로 만들까요?", "Make this folder a virtual hard disk?", "このフォルダを仮想ハードディスクにしますか?", "", "", "", "", "", "", ""],
     ["←/→ 단추   Enter 누르기   N 새 가상 하드 만들기   Esc 취소", "Left/Right button   Enter press   N New virtual disk   Esc Cancel", "←/→ ボタン   Enter 押す   N 新しい仮想ディスク   Esc 取消", "", "", "", "", "", "", ""],
     ["이 폴더로 (Enter)", "This folder (Enter)", "このフォルダ (Enter)", "", "", "", "", "", "", ""],

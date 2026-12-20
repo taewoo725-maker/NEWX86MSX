@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-16
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! L5 새 껍데기 (S1). 펌웨어를 모르는 부분만 여기(호스트에서 시험) — 진입점·펌웨어 호출은 `main.rs` + `hal`.
 //!
 //! - [`screen`] — 화면 배치·그리기 (9.0.23 `kernel/fe.c` 의 `layout`·`draw_margins`·`fill_side_margins`·`pres_line`·`recompute_palette`)
@@ -121,6 +121,7 @@ pub mod uifont;
 pub mod usbtools;
 pub mod vhdform;
 pub mod vsync;
+pub mod wificard;
 pub mod wifiwin;
 /// 화면 위 창 `Win` (구조조정 P4 — 옛 창 번호 2~41)
 pub mod win;

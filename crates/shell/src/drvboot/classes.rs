@@ -9,7 +9,7 @@
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 use drvabi::board::{BoardFacts, OffInfo, PLAN_THERMAL, PLAN_WIFI_SWITCH, ThermIn};
-use drvabi::{CLASS_BOARD, CLASS_LAN, CLASS_SOUND, CLASS_TOUCH};
+use drvabi::{CLASS_BOARD, CLASS_LAN, CLASS_SOUND, CLASS_TOUCH, CLASS_WIFI};
 use drvmgr::board::{self as dboard, BoardBlock, BoardIo, HostSlot, PowerOff, Probe};
 use drvmgr::ini::{BlockIni, Name};
 use drvmgr::sound::{SET_MAX, SoundBlock, SoundSet, TryGuard};
@@ -751,5 +751,143 @@ pub fn usb_sound_tick(st: &io_boot::Storage) {
             note!("DRVM.usbsound result res=fail why=underrun tds={} under={} recov={}", tds, under, recov);
             blocks::mark(blocks::USB_SLOT, false, "underrun");
         }
+    }
+}
+
+// ---------------------------------------------------------------- WIFI, USB 동글 변형 (`DRV\WIFI\MT7610U\`)
+/// 카드 목록에 올릴 USB 무선 동글 하나 (펌웨어가 본 USB 장치 중 `DRV\WIFI\` 의 USB 블록이 맡는 것)
+#[derive(Clone, Copy, Debug)]
+pub struct UsbDongle {
+    pub vid: u16,
+    pub pid: u16,
+    /// 열거 위치 (루트 포트 1부터, 경로 문자열) — 카드 번호 `vvvv:pppp@usb:p<포트>.<경로>`
+    pub port: u8,
+    pub route: u32,
+    /// 그 블록의 가장 높은 판
+    pub ver: u32,
+}
+
+/// USB 블록이 맡는 칩 이름 (카드 목록에 'static 으로 보임)
+fn leak_name(t: &BspToken, n: Name) -> &'static str {
+    leak_str(t, n.as_str()).unwrap_or("USB Wi-Fi")
+}
+
+/// 펌웨어가 본 USB 장치 중 USB 무선 블록이 맡는 동글을 모은다 (부팅 때, 메인 코어, USB 를 넘겨받기 전 — 장치와 통신하지 않음). 모은 수
+pub fn usb_wifi_dongles(t: &BspToken, v: &BootVol, out: &mut [Option<(UsbDongle, &'static str)>]) -> usize {
+    let (names, n) = blocks::dirs(t, v, CLASS_WIFI);
+    let mut inis: [Option<(Name, &'static [u8], u32)>; 4] = [None; 4];
+    let mut ni = 0;
+    for d in &names[..n] {
+        let Some((text, b)) = blocks::read_ini(t, v, CLASS_WIFI, *d) else { continue };
+        if b.class != CLASS_WIFI || drvmgr::usbwifi::ini_usb_ids(text) == 0 || ni == inis.len() {
+            continue;
+        }
+        inis[ni] = Some((*d, text, b.drvs().iter().map(|e| e.version).max().unwrap_or(0)));
+        ni += 1;
+    }
+    if ni == 0 {
+        return 0;
+    }
+    let mut usbs: [Option<hal::uefi::bus::UsbIface>; 64] = [None; 64];
+    let nu = hal::uefi::bus::usb_interfaces(t, &mut usbs);
+    let mut k = 0;
+    for u in usbs[..nu].iter().flatten() {
+        let Some((blk, _, ver)) = inis[..ni].iter().flatten().find(|(_, text, _)| drvmgr::usbwifi::ini_serves_usb(text, u.vendor, u.product)) else { continue };
+        let mut ports = [0u8; 8];
+        let np = usb_host::devpath::usb_ports(hal::uefi::bus::device_path(t, u.handle), &mut ports);
+        let Some((port, route)) = usb_host::devpath::root_route(&ports[..np]) else { continue };
+        let dg = UsbDongle { vid: u.vendor, pid: u.product, port, route, ver: *ver };
+        // 인터페이스가 여럿인 장치는 한 번만
+        if out[..k].iter().flatten().any(|(o, _)| (o.port, o.route) == (port, route)) || k == out.len() {
+            continue;
+        }
+        out[k] = Some((dg, leak_name(t, *blk)));
+        k += 1;
+    }
+    note!("DRVM.usbwifi dongles usb_blocks={} fw_usb_ifaces={} found={}", ni, nu, k);
+    k
+}
+
+static USBWIFI_PLANNED: AtomicBool = AtomicBool::new(false);
+static USBWIFI_GUARD: Guard = Guard::new();
+
+/// `DRV\WIFI\` 안에서 `Ids=` 에 `USB:` 칸이 있는 무선 블록을 올리고 `open` 까지 해서 `io_boot::set_usb_wifi_block` 에 건다 (부팅 때, 메인 코어, USB 를 넘겨받기 전).
+/// `chosen` = 고른 무선 카드가 USB 동글이다 (그러면 IO 쪽이 PCIe 무선보다 먼저 켠다). 블록이 없거나 안 되면 아무것도 걸지 않는다 — 지금과 같다.
+/// 켜기(1·2 단계)는 동글을 열거한 뒤 `io_boot` 가 "시도 중" 표시 + 30 초 감시 타이머 안에서 한다. 건넸으면 `true`
+pub fn usb_wifi_block(t: &BspToken, v: &BootVol, chosen: bool) -> bool {
+    let (names, n) = blocks::dirs(t, v, CLASS_WIFI);
+    for d in &names[..n] {
+        let Some((text, b)) = blocks::read_ini(t, v, CLASS_WIFI, *d) else { continue };
+        let nids = drvmgr::usbwifi::ini_usb_ids(text);
+        if b.class != CLASS_WIFI || nids == 0 {
+            continue;
+        }
+        let Some(bi) = blocks::leak(t, b) else { return false };
+        let bi: &'static BlockIni = bi;
+        note!("DRVM.usbwifi find block={} usb_ids={} drvs={} chosen={}", d, nids, bi.drvs().len(), u8::from(chosen));
+        let Some(p) = blocks::prepare(t, v, CLASS_WIFI, *d, bi, io_boot::USB_WIFI_KEY, (0, 0)) else { continue };
+        let guard: &'static Guard = &USBWIFI_GUARD;
+        for pk in p.picked.iter().flatten() {
+            let Some(code) = blocks::code_mem(t, pk.bytes, pk.cand.file) else { continue };
+            guard.arm(t, CLASS_WIFI, io_boot::USB_WIFI_KEY, &pk.sha);
+            guard.begin();
+            guard.watchdog_on(SOUND_WATCHDOG_S);
+            // SAFETY: `code` 는 방금 잡은 실행 메모리(풀지 않음). `pk.bytes` 는 `boot::pick` 이 지문을 확인한 파일
+            let r = unsafe { drvmgr::usbwifi::load_usb_wifi(pk.bytes, code) };
+            let l = match r {
+                Ok(l) => l,
+                Err(e) => {
+                    guard.watchdog_off();
+                    guard.end();
+                    note!("DRVM.load file={} res=fail why={} sha={}", pk.cand.file, e.word(), drvmgr::sha256::Short(pk.sha));
+                    continue;
+                }
+            };
+            note!("DRVM.load file={} res=ok abi={} class=usbwifi name=\"{}\" image={}B relocs={} at={:#x} ids={} why={}", pk.cand.file, l.abi, l.name, l.image_size, l.relocs, l.base, l.ids.len(), pk.cand.why.word());
+            let (Some(ub), Some(files)) = (blocks::leak(t, drvmgr::usbwifi::UsbWifiBlock::new(l.api, Some(io_boot::usb_wifi_log))), blocks::leak(t, p.files)) else {
+                guard.watchdog_off();
+                guard.end();
+                return false;
+            };
+            let files: &'static drvabi::DrvFiles = files;
+            // `open` 은 자리가 'static 이기를 바란다 (블록이 호스트 표 주소를 기억함). 장치는 만지지 않는다 (자료 파일·표 확인만)
+            let ub: &'static mut drvmgr::usbwifi::UsbWifiBlock = ub;
+            let o = ub.open(files);
+            guard.watchdog_off();
+            guard.end();
+            let open = match o {
+                Ok(o) => o,
+                Err(e) => {
+                    note!("DRVM.usbwifi open res=fail code={} file={}", e, pk.cand.file);
+                    continue;
+                }
+            };
+            let fname = leak_str(t, pk.cand.file.as_str()).unwrap_or("block");
+            let label = super::leak_label(t, l.name, pk.cand.file.as_str()).unwrap_or(l.name);
+            let Some(plan) = blocks::leak(t, io_boot::UsbWifiPlan { blk: open, ids: l.ids, file: fname, label, sha: pk.sha, chosen }) else { return false };
+            let plan: &'static io_boot::UsbWifiPlan = plan;
+            io_boot::set_usb_wifi_block(plan);
+            blocks::register(t, v, CLASS_WIFI, &p, pk.cand.file, pk.sha);
+            USBWIFI_PLANNED.store(true, Ordering::Release);
+            note!("DRVM.usbwifi plan=set block={} file={} why={} (IO side starts it after USB enumeration; PCIe Wi-Fi in the same boot if it fails)", d, pk.cand.file, pk.cand.why.word());
+            return true;
+        }
+    }
+    false
+}
+
+/// 메인 고리 (프레임마다, 원자값만 읽음): USB 무선 블록 결과를 한 번 PC 기억에 (켜기 실패 = 안 됨, 지킴이 결론 = 됨·안 됨)
+pub fn usb_wifi_tick() {
+    if !USBWIFI_PLANNED.load(Ordering::Acquire) {
+        return;
+    }
+    let r = io_boot::usb_wifi_result();
+    match (r.st, r.verdict) {
+        (io_boot::UsbWifiSt::Failed, _) => blocks::mark(CLASS_WIFI, false, "start"),
+        (io_boot::UsbWifiSt::Ready, 1) => blocks::mark(CLASS_WIFI, true, ""),
+        (io_boot::UsbWifiSt::Ready, 2) => blocks::mark(CLASS_WIFI, false, "dev_failed"),
+        (io_boot::UsbWifiSt::Ready, 3) => blocks::mark(CLASS_WIFI, false, "no_aps"),
+        (io_boot::UsbWifiSt::Ready, 4) => blocks::mark(CLASS_WIFI, false, "no_ip"),
+        _ => {}
     }
 }

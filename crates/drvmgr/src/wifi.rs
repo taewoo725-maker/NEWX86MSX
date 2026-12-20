@@ -26,7 +26,7 @@ pub fn ap_from_c(c: &ApC) -> Ap {
     Ap { ssid: c.ssid, ssid_len: c.ssid_len.min(32), bssid: c.bssid, chan: c.chan, freq: c.freq, rssi: c.rssi, sec: c.sec, cap: c.cap, rsn: c.rsn, rsn_len: c.rsn_len.min(48) }
 }
 
-fn link_pack(s: LinkState) -> u64 {
+pub fn link_pack(s: LinkState) -> u64 {
     use drvabi::*;
     match s {
         LinkState::Idle => pack(LS_IDLE, 0),

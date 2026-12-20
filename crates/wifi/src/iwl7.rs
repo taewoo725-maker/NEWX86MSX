@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-18
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! 인텔 7000 집안 무선랜 드라이버 — **Dual Band Wireless-AC 3165** (PCI 8086:3165·3166) · **AC 7265 "D"** (8086:095A·095B, HW_REV 0x210),
 //! 펌웨어 `iwlwifi-7265D-29.ucode`. 리눅스 iwlwifi 의 1세대 PCIe 전송(`pcie/trans.c`·`pcie/tx.c`·`pcie/rx.c`)과 옛 mvm 길(`mvm/fw.c`·`mvm/nvm.c`·
 //! `iwl-phy-db.c`·`mvm/scan.c` LMAC·`mvm/mac-ctxt.c`·`mvm/binding.c`·`mvm/sta.c`·`mvm/time-event.c`·`mvm/tx.c`·`mvm/rx.c`)을 옮겼다
@@ -290,6 +290,8 @@ pub struct Iwl7<'a, B: Bus> {
     aid: u16,
     tk: Option<Aes128>,
     gtk: Option<Aes128>,
+    /// CCMP 수신 PN 되풀이 검사표 (복호가 성공한 프레임만 검사)
+    rx_pn: wpa::RxPnWindow,
     gtk_raw: [u8; 16],
     grp_tkip: bool,
     txpn: [u8; 6],
@@ -404,6 +406,7 @@ impl<'a, B: Bus> Iwl7<'a, B> {
             aid: 0,
             tk: None,
             gtk: None,
+            rx_pn: wpa::RxPnWindow::new(),
             gtk_raw: [0; 16],
             grp_tkip: false,
             txpn: [0; 6],
@@ -1746,14 +1749,25 @@ impl<'a, B: Bus> Iwl7<'a, B> {
                 } else {
                     let Some(k) = self.gtk.as_ref() else { return };
                     match wpa::ccmp_decrypt(k, &f[..hl], body, &mut self.plain) {
-                        Some((n, _)) => n,
+                        Some((n, pn)) => {
+                            // 복호(MIC)가 맞은 뒤에만 PN 되풀이를 검사한다
+                            if !self.rx_pn.accept_gtk(body[3] >> 6, wpa::rx_tid(f), pn) {
+                                return;
+                            }
+                            n
+                        }
                         None => return,
                     }
                 }
             } else {
                 let Some(k) = self.tk.as_ref() else { return };
                 match wpa::ccmp_decrypt(k, &f[..hl], body, &mut self.plain) {
-                    Some((n, _)) => n,
+                    Some((n, pn)) => {
+                        if !self.rx_pn.accept_ptk(wpa::rx_tid(f), pn) {
+                            return;
+                        }
+                        n
+                    }
                     None => return,
                 }
             }
@@ -2287,6 +2301,7 @@ impl<'a, B: Bus> Iwl7<'a, B> {
     fn reset_link(&mut self) {
         self.tk = None;
         self.gtk = None;
+        self.rx_pn.reset();
         self.bcq = false;
         self.grp_tkip = false;
         self.txpn = [0; 6];
@@ -2460,9 +2475,11 @@ impl<B: Bus> WifiDev for Iwl7<'_, B> {
                 return false;
             }
             self.tk = Some(Aes128::new(&raw));
+            self.rx_pn.reset_ptk();
             self.txpn = [0; 6];
         } else if key.cipher_ccmp {
             self.gtk = Some(Aes128::new(&raw));
+            self.rx_pn.reset_gtk(key.idx);
             self.grp_tkip = false;
             self.bcq = true;
         } else {

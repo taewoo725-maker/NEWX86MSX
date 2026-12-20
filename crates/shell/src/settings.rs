@@ -348,6 +348,12 @@ pub struct Settings {
     net_pass_len: usize,
     /// 저장한 무선 네트워크 (9.0.23 `NetSv0S`·`NetSv0P` …) — 읽을 때는 [`Settings::saved_nets`]
     pub net_saved: crate::netsaved::SavedNets,
+    /// 무선 카드가 둘 이상인 PC: 이름 없는 키(`NetSSID`·`NetPass`·`NetBootWait`·`NetWifi*`)의 주인 카드 (`NetCard=`, 없으면 그 PC 의 기본 카드 — [`crate::wificard`])
+    pub net_card: Option<crate::wificard::CardId>,
+    /// 다른 카드들의 설정 (`NetCd<n>`·`NetCd<n>S`·`NetCd<n>P`·`NetCd<n>L`)
+    pub net_card_sets: [Option<crate::wificard::CardSet>; crate::wificard::MAX_SETS],
+    /// PC 마다 고른 카드 (`NetCardPc<n>=<PC 지문>,<카드>` — 맨 뒤가 가장 새것)
+    pub net_card_pc: [Option<([u8; 8], crate::wificard::CardId)>; crate::wificard::MAX_PCS],
     /// 주소를 받으면 인터넷 시간(NTP)으로 시계 맞추기 (9.0.23 `NtpOn`, 기본 켬) · 시간대(분, `NtpTz` −720~840, 기본 540 = 한국) · 시간 서버 번호(`NtpServer` 0~6)
     pub ntp_on: Option<bool>,
     pub ntp_tz: Option<i16>,
@@ -1072,6 +1078,9 @@ impl Settings {
             net_pass: [0; NAME_MAX],
             net_pass_len: 0,
             net_saved: crate::netsaved::SavedNets::new(),
+            net_card: None,
+            net_card_sets: [None; crate::wificard::MAX_SETS],
+            net_card_pc: [None; crate::wificard::MAX_PCS],
             ntp_on: None,
             ntp_tz: None,
             ntp_server: None,
@@ -1414,6 +1423,165 @@ impl Settings {
         l
     }
 
+    /// 무선 카드가 둘 이상인 PC 의 부팅 때: `id` 카드의 설정이 이름 없는 키(`NetSSID`·`NetPass`·`NetBootWait`·`NetWifi*`)에 오게 한다.
+    /// 그 키의 주인(`NetCard`, 없으면 `default` — 예전 설정 파일은 기본 카드의 것)이 다른 카드면 지금 값을 그 카드 칸에 넣어 두고 `id` 의 칸을 꺼내 온다.
+    /// 칸이 없는 새 카드는 지금 값을 그대로 물려받되 DHCP 기록만 비운다. 바꿨으면 `true`
+    pub fn use_wifi_card(&mut self, id: crate::wificard::CardId, default: crate::wificard::CardId) -> bool {
+        let owner = self.net_card.unwrap_or(default);
+        self.net_card = Some(id);
+        if owner == id {
+            return false;
+        }
+        let now = self.card_set_now(owner);
+        let mine = self
+            .net_card_sets
+            .iter_mut()
+            .find(|c| c.is_some_and(|c| c.id == id))
+            .and_then(Option::take);
+        self.put_card_set(now);
+        match mine {
+            Some(m) => self.apply_card_set(&m),
+            None => self.net_w_lease = None,
+        }
+        true
+    }
+
+    /// 지금 이름 없는 키의 값을 카드 `id` 의 칸으로
+    fn card_set_now(&self, id: crate::wificard::CardId) -> crate::wificard::CardSet {
+        let mut c = crate::wificard::CardSet::new(id);
+        c.set_ssid(self.net_ssid().unwrap_or(""));
+        c.set_pass(self.net_pass().unwrap_or(""));
+        (c.wait, c.manual, c.ip, c.mask, c.gw, c.dns, c.lease) =
+            (self.net_boot_wait, self.net_w_manual, self.net_w_ip, self.net_w_mask, self.net_w_gw, self.net_w_dns, self.net_w_lease);
+        c
+    }
+
+    /// 카드 칸을 이름 없는 키로
+    fn apply_card_set(&mut self, c: &crate::wificard::CardSet) {
+        (self.net_ssid_len, self.net_pass_len) = (0, 0);
+        self.set_net_ssid(c.ssid());
+        self.set_net_pass(c.pass());
+        (self.net_boot_wait, self.net_w_manual, self.net_w_ip, self.net_w_mask, self.net_w_gw, self.net_w_dns, self.net_w_lease) =
+            (c.wait, c.manual, c.ip, c.mask, c.gw, c.dns, c.lease);
+    }
+
+    /// 카드 칸을 둔다: 같은 카드 칸 → 빈 칸 → 가장 오래된 칸(맨 앞)을 버리고 맨 뒤
+    fn put_card_set(&mut self, c: crate::wificard::CardSet) {
+        let sets = &mut self.net_card_sets;
+        if let Some(i) = sets.iter().position(|x| x.is_some_and(|x| x.id == c.id)).or_else(|| sets.iter().position(Option::is_none)) {
+            sets[i] = Some(c);
+        } else {
+            sets.rotate_left(1);
+            sets[crate::wificard::MAX_SETS - 1] = Some(c);
+        }
+    }
+
+    /// 설정 파일의 `NetCd<n>…` 한 줄 (`t` = 꼬리 글자, 0 = 머리 줄 `카드,기다림,수동,IP,마스크,게이트웨이,DNS` — 빈 칸 `-`)
+    fn card_set_field(&mut self, i: usize, t: u8, v: &str) {
+        let c = self.net_card_sets[i].get_or_insert(crate::wificard::CardSet::new(crate::wificard::CardId::default()));
+        match t {
+            b'S' => c.set_ssid(v),
+            b'P' => c.set_pass(v),
+            b'L' => c.lease = Lease::parse(v),
+            _ => {
+                let mut it = v.trim().split(',').map(str::trim);
+                let Some(id) = it.next().and_then(crate::wificard::CardId::parse) else {
+                    self.net_card_sets[i] = None;
+                    return;
+                };
+                c.id = id;
+                c.wait = it.next().and_then(|x| x.parse::<u8>().ok()).map(|x| x.min(60));
+                c.manual = match it.next() {
+                    Some("1") => Some(true),
+                    Some("0") => Some(false),
+                    _ => None,
+                };
+                for f in [&mut c.ip, &mut c.mask, &mut c.gw, &mut c.dns] {
+                    *f = it.next().and_then(parse_ip);
+                }
+            }
+        }
+    }
+
+    /// 이 PC(지문)에 고른 카드
+    pub fn wifi_card_of_pc(&self, pc: [u8; 8]) -> Option<crate::wificard::CardId> {
+        self.net_card_pc.iter().rev().flatten().find(|x| x.0 == pc).map(|x| x.1)
+    }
+
+    /// 이 PC 에 고른 카드를 기억한다 (같은 PC 줄은 바꿈, 넘치면 가장 오래된 PC 를 버림)
+    pub fn set_wifi_card_of_pc(&mut self, pc: [u8; 8], id: crate::wificard::CardId) {
+        let l = &mut self.net_card_pc;
+        if let Some(i) = l.iter().position(|x| x.is_some_and(|x| x.0 == pc)) {
+            l[i] = None;
+        }
+        let mut k = 0;
+        for i in 0..l.len() {
+            if let Some(x) = l[i] {
+                l[k] = Some(x);
+                k += 1;
+            }
+        }
+        if k == l.len() {
+            l.rotate_left(1);
+            k -= 1;
+        }
+        l[k] = Some((pc, id));
+        for x in l[k + 1..].iter_mut() {
+            *x = None;
+        }
+    }
+
+    /// 무선 카드 키들을 쓴다 (`NetCard`·`NetCd<n>`·`NetCardPc<n>`)
+    fn write_cards(&self, w: &mut Out<'_>) -> Option<()> {
+        if let Some(id) = self.net_card {
+            w.s("NetCard=")?.s(id.text().as_str())?.s("\r\n")?;
+        }
+        for (i, c) in self.net_card_sets.iter().enumerate() {
+            // 머리 줄 없이 이름·암호 줄만 있던 칸(카드를 모름)은 버림
+            let Some(c) = c.filter(|c| c.id != crate::wificard::CardId::default()) else { continue };
+            let n = [b'0' + i as u8];
+            let n = core::str::from_utf8(&n).unwrap_or("0");
+            w.s("NetCd")?.s(n)?.s("=")?.s(c.id.text().as_str())?.s(",")?;
+            match c.wait {
+                Some(x) => w.num(x)?,
+                None => w.s("-")?,
+            };
+            w.s(match c.manual {
+                Some(true) => ",1",
+                Some(false) => ",0",
+                None => ",-",
+            })?;
+            for a in [c.ip, c.mask, c.gw, c.dns] {
+                w.s(",")?;
+                match a {
+                    Some(a) => w.ip(a)?,
+                    None => w.s("-")?,
+                };
+            }
+            w.s("\r\n")?;
+            if c.ssid_len > 0 {
+                w.s("NetCd")?.s(n)?.s("S=")?.s(c.ssid())?.s("\r\n")?;
+            }
+            if c.pass_len > 0 {
+                w.s("NetCd")?.s(n)?.s("P=")?.s(c.pass())?.s("\r\n")?;
+            }
+            if let Some(l) = c.lease {
+                w.s("NetCd")?.s(n)?.s("L=")?.ip(l.ip)?.s(",")?.ip(l.mask)?.s(",")?.ip(l.gw)?;
+                w.s(",")?.ip(l.dns)?.s(",")?.num32(l.until)?.s("\r\n")?;
+            }
+        }
+        for (i, x) in self.net_card_pc.iter().enumerate() {
+            let Some((pc, id)) = x else { continue };
+            let n = [b'0' + i as u8];
+            w.s("NetCardPc")?.s(core::str::from_utf8(&n).unwrap_or("0"))?.s("=")?;
+            for b in pc {
+                w.hex(*b)?;
+            }
+            w.s(",")?.s(id.text().as_str())?.s("\r\n")?;
+        }
+        Some(())
+    }
+
     /// 접속한 공유기를 목록 맨 앞에 넣고 다음 부팅에 붙을 곳으로
     pub fn remember_net(&mut self, ssid: &str, pass: &str) {
         let mut l = self.saved_nets();
@@ -1598,6 +1766,17 @@ impl Settings {
             }
             "NetPass" => {
                 s.set_net_pass(v);
+            }
+            "NetCard" => s.net_card = crate::wificard::CardId::parse(v),
+            k if crate::wificard::set_key(k).is_some() => {
+                if let Some((i, t)) = crate::wificard::set_key(k) {
+                    s.card_set_field(i, t, v);
+                }
+            }
+            k if crate::wificard::pc_key(k).is_some() => {
+                if let Some(i) = crate::wificard::pc_key(k) {
+                    s.net_card_pc[i] = crate::wificard::parse_pc(v);
+                }
             }
             k if saved_key(k).is_some() => {
                 if let Some((i, pass)) = saved_key(k) {
@@ -2008,6 +2187,7 @@ impl Settings {
             w.s("NetSv")?.s(n)?.s("S=")?.s(e.ssid())?.s("\r\n")?;
             w.s("NetSv")?.s(n)?.s("P=")?.s(e.pass())?.s("\r\n")?;
         }
+        self.write_cards(&mut w)?;
         if let Some(o) = self.ntp_on {
             w.s(if o { "NtpOn=1\r\n" } else { "NtpOn=0\r\n" })?;
         }

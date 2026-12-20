@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-17
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! MediaTek MT7921 집안 무선랜 드라이버 — **MT7922** (PCI 14C3:0616 · 14C3:7922), **MT7921** (14C3:7961 · 14C3:0608 RZ608), **MT7902** (14C3:7902).
 //! 리눅스 mt76 (`mt7921`·`mt792x`·`mt76_connac`) 의 순서와 값을 옮겼다
 //! (BSD-3-Clause-Clear / ISC, Copyright MediaTek Inc. · Lorenzo Bianconi · Felix Fietkau, THIRD-PARTY-NOTICES 참조). 실제 칩으로는 **아직 시험 전**이다.
@@ -393,6 +393,8 @@ pub struct Mt7921<'a, B: Bus> {
     seq: u16,
     tk: Option<Aes128>,
     gtk: Option<Aes128>,
+    /// CCMP 수신 PN 되풀이 검사표 (복호가 성공한 프레임만 검사)
+    rx_pn: wpa::RxPnWindow,
     gtk_raw: [u8; 16],
     grp_tkip: bool,
     txpn: [u8; 6],
@@ -469,6 +471,7 @@ impl<'a, B: Bus> Mt7921<'a, B> {
             seq: 0,
             tk: None,
             gtk: None,
+            rx_pn: wpa::RxPnWindow::new(),
             gtk_raw: [0; 16],
             grp_tkip: false,
             txpn: [0; 6],
@@ -1366,14 +1369,25 @@ impl<'a, B: Bus> Mt7921<'a, B> {
                 } else {
                     let Some(k) = self.gtk.as_ref() else { return };
                     match wpa::ccmp_decrypt(k, &f[..hl], body, &mut self.plain) {
-                        Some((n, _)) => n,
+                        Some((n, pn)) => {
+                            // 복호(MIC)가 맞은 뒤에만 PN 되풀이를 검사한다
+                            if !self.rx_pn.accept_gtk(body[3] >> 6, wpa::rx_tid(f), pn) {
+                                return;
+                            }
+                            n
+                        }
                         None => return,
                     }
                 }
             } else {
                 let Some(k) = self.tk.as_ref() else { return };
                 match wpa::ccmp_decrypt(k, &f[..hl], body, &mut self.plain) {
-                    Some((n, _)) => n,
+                    Some((n, pn)) => {
+                        if !self.rx_pn.accept_ptk(wpa::rx_tid(f), pn) {
+                            return;
+                        }
+                        n
+                    }
                     None => return,
                 }
             }
@@ -1783,6 +1797,7 @@ impl<B: Bus> WifiDev for Mt7921<'_, B> {
         self.tgt_ssid_len = ssid.len();
         self.tk = None;
         self.gtk = None;
+        self.rx_pn.reset();
         self.bcq = false;
         self.grp_tkip = false;
         self.txpn = [0; 6];
@@ -1823,9 +1838,11 @@ impl<B: Bus> WifiDev for Mt7921<'_, B> {
                 return false; // 쌍 키는 CCMP 만
             }
             self.tk = Some(Aes128::new(&raw));
+            self.rx_pn.reset_ptk();
             self.txpn = [0; 6];
         } else if k.cipher_ccmp {
             self.gtk = Some(Aes128::new(&raw));
+            self.rx_pn.reset_gtk(k.idx);
             self.grp_tkip = false;
             self.bcq = true;
         } else {
@@ -1872,6 +1889,7 @@ impl<B: Bus> WifiDev for Mt7921<'_, B> {
         self.port_open = false;
         self.tk = None;
         self.gtk = None;
+        self.rx_pn.reset();
         self.bcq = false;
         self.rxq_head = 0;
         self.rxq_tail = 0;

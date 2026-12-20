@@ -37,11 +37,19 @@ USB 메모리로 PC 를 켜면 바로 MSX 화면이 나오는 UEFI MSX 에뮬레
 |  | Realtek RTL8821CE | RTL8821CE | 10EC:C821 | ✅ |
 |  | Realtek RTL8822BE | RTL8822BE | 10EC:B822 | ⬜ |
 |  | Realtek RTL8723DE | RTL8723DE | 10EC:D723 | ⬜ |
+|  | Realtek RTL8852BE | RTL8852BE | 10EC:B852·B85B | ⬜ |
+|  | Realtek RTL8851BE | RTL8851BE | 10EC:B851 | ⬜ |
+|  | Realtek RTL8852AE | RTL8852AE | 10EC:8852·A85A | ⬜ |
+|  | Realtek RTL8852BTE | RTL8852BTE | 10EC:B520 | ⬜ |
+|  | Intel Wireless-AC 9260·9560 | AC9260 | 8086:2526·271B·271C·30DC·31DC·9DF0·A370 | ⬜ |
 |  | Qualcomm Atheros QCA9377 | QCA9377 | 168C:0042 | ✅ |
 |  | Qualcomm Atheros QCA6174 | QCA6174 | 168C:003E | ⬜ |
 |  | MediaTek MT7921 | MT7921 | 14C3:7961·0608 | ⬜ |
 |  | MediaTek MT7922 | MT7922 | 14C3:0616·7922 | ⬜ |
 |  | MediaTek MT7902 | MT7902 | 14C3:7902 | ⬜ |
+|  | Intel Dual Band Wireless-AC 8265·8260 | AC8265 | 8086:24F3·24F4·24F5·24F6·24FD | ⬜ |
+|  | Qualcomm Atheros QCA9565 (AR9565) | ATH9K | 168C:0036 | ⬜ |
+|  | MediaTek MT7610U USB 무선랜 동글 | MT7610U | USB 0E8D:7610·148F:7610·13B1:003E·7392:A711·B711·C711·148F:761A·760A·0B05:17D1·17DB·0DF6:0075·0079·2019:AB31·2001:3D02·0586:3425·07B8:7610·04BB:0951·057C:8502·293C:5702·20F4:806B·2357:0123·010B·0105·0E8D:7630·7650 | ✅ |
 | 유선랜 | Realtek RTL8168/8111·RTL810x | RTL8168 | 10EC:8168·8136 | ✅ |
 |  | Realtek RTL8125 | RTL8125 | 10EC:8125·3000 | ✅ |
 |  | Intel e1000 (8254x) | E1000 | 8086:100E·100F | ⬜ |
@@ -64,7 +72,7 @@ PCI 장치가 아닌 것은 PCI ID 칸에 USB·ACPI·SMBIOS 번호를 적었습�
 
 ## 소스에서 만들기
 
-이 저장소는 배포판(0.5.9)의 소스입니다. Rust 도구 모음은 `rust-toolchain.toml` 에 적혀 있습니다.
+이 저장소는 배포판(0.5.10)의 소스입니다. Rust 도구 모음은 `rust-toolchain.toml` 에 적혀 있습니다.
 
 ```
 cargo build --release --target x86_64-unknown-uefi -p shell --offline

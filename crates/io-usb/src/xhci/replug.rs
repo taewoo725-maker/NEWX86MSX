@@ -439,7 +439,13 @@ impl Xhci {
                 },
                 _ => Attach::NoSpare,
             },
-            hotplug::NewDev::Stick | hotplug::NewDev::Other => Attach::Other,
+            hotplug::NewDev::Stick | hotplug::NewDev::Other => {
+                if let Some(id) = usb_host::usbwifi::lookup(vid, pid) {
+                    // USB 무선 동글: 도는 동안에는 붙이지 않는다 (무선 카드는 다음 부팅부터 — wificard.rs)
+                    dnote!("usb new {vid:04X}:{pid:04X} = USB Wi-Fi {} (not used while running; no USB Wi-Fi block yet)", id.chip);
+                }
+                Attach::Other
+            }
         };
         if !what.taken() {
             self.disable_slot(slot);

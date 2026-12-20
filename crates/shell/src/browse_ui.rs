@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-13
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! 파일 고르기 창의 새 모양 — 시안 `docs/ui_시안_20261203/Browse.dc.html` 의 치수·색을 그대로 옮긴 것(1280×800 기준 점).
 //! 시안에 없는 지금 항목(`ROMtype` 칸, F2·F3·F4·F5·Ins·Del 키)은 같은 모양으로 남긴다.
 
@@ -264,9 +264,11 @@ pub(crate) fn keys<'a>(s: &'a str, out: &mut [(&'a str, &'a str); 12]) -> usize 
         if n == out.len() {
             break;
         }
-        out[n] = part
-            .split_once(' ')
-            .map_or((part, ""), |(k, d)| (k, d.trim()));
+        // "[ ] 값" 처럼 키 자체에 빈칸이 있는 것 (조정 키 [ ])
+        out[n] = match part.strip_prefix("[ ] ") {
+            Some(d) => (&part[..3], d.trim()),
+            None => part.split_once(' ').map_or((part, ""), |(k, d)| (k, d.trim())),
+        };
         n += 1;
     }
     n

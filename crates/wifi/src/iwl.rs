@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-18
+// made in Kim.T.W. 수정일 : 2026-12-19
 //! 인텔 무선랜 드라이버 — 22000 집안 **AX200** (PCI 8086:2723, 떨어진 카드 "cc-a0" + Hr 라디오) · **AX201** (CNVi Qu/QuZ: 칩셋 안 MAC + Hr 라디오),
 //! AX210 집안 **AX210** (8086:2725, 떨어진 카드 "ty" + Gf) · **AX211** (CNVi "so" 51F0·54F0·7A70·51F1·7AF0·7F70, 메테오 레이크 "ma" 7E40 + Gf).
 //! 리눅스 iwlwifi (`pcie/trans*.c`·`pcie/ctxt-info.c`·`pcie/ctxt-info-v2.c`·`fw/pnvm.c`·`pcie/rx.c`·`pcie/tx-gen2.c`·`mvm/*.c`) 의 순서와 값을 옮겼다
@@ -461,6 +461,8 @@ pub struct Iwl<'a, B: Bus> {
     aid: u16,
     tk: Option<Aes128>,
     gtk: Option<Aes128>,
+    /// CCMP 수신 PN 되풀이 검사표 (복호가 성공한 프레임만 검사)
+    rx_pn: wpa::RxPnWindow,
     gtk_raw: [u8; 16],
     grp_tkip: bool,
     txpn: [u8; 6],
@@ -558,6 +560,7 @@ impl<'a, B: Bus> Iwl<'a, B> {
             aid: 0,
             tk: None,
             gtk: None,
+            rx_pn: wpa::RxPnWindow::new(),
             gtk_raw: [0; 16],
             grp_tkip: false,
             txpn: [0; 6],
@@ -1836,14 +1839,25 @@ impl<'a, B: Bus> Iwl<'a, B> {
                 } else {
                     let Some(k) = self.gtk.as_ref() else { return };
                     match wpa::ccmp_decrypt(k, &f[..hl], body, &mut self.plain) {
-                        Some((n, _)) => n,
+                        Some((n, pn)) => {
+                            // 복호(MIC)가 맞은 뒤에만 PN 되풀이를 검사한다
+                            if !self.rx_pn.accept_gtk(body[3] >> 6, wpa::rx_tid(f), pn) {
+                                return;
+                            }
+                            n
+                        }
                         None => return,
                     }
                 }
             } else {
                 let Some(k) = self.tk.as_ref() else { return };
                 match wpa::ccmp_decrypt(k, &f[..hl], body, &mut self.plain) {
-                    Some((n, _)) => n,
+                    Some((n, pn)) => {
+                        if !self.rx_pn.accept_ptk(wpa::rx_tid(f), pn) {
+                            return;
+                        }
+                        n
+                    }
                     None => return,
                 }
             }
@@ -2343,6 +2357,7 @@ impl<'a, B: Bus> Iwl<'a, B> {
     fn reset_link(&mut self) {
         self.tk = None;
         self.gtk = None;
+        self.rx_pn.reset();
         self.bcq = false;
         self.grp_tkip = false;
         self.txpn = [0; 6];
@@ -2456,9 +2471,11 @@ impl<B: Bus> WifiDev for Iwl<'_, B> {
                 return false;
             }
             self.tk = Some(Aes128::new(&raw));
+            self.rx_pn.reset_ptk();
             self.txpn = [0; 6];
         } else if k.cipher_ccmp {
             self.gtk = Some(Aes128::new(&raw));
+            self.rx_pn.reset_gtk(k.idx);
             self.grp_tkip = false;
             self.bcq = true;
         } else {

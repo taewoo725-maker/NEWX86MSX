@@ -10,7 +10,7 @@
 //!
 //! 블록 폴더가 없으면 아무것도 하지 않는다 — 지금과 똑같이 붙박이 드라이버만 쓴다.
 
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 use drvabi::{CLASS_WIFI, DrvFiles, FileRef, MAX_FILES};
 use drvmgr::boot::{self, Env, Picked};
@@ -37,7 +37,7 @@ macro_rules! note {
 
 mod blocks;
 mod classes;
-pub use classes::{board_tick, boot_blocks, lan_tick, sound_result, touch_tick, touch_try, touch_used, usb_sound_boot_done, usb_sound_tick};
+pub use classes::{board_tick, boot_blocks, lan_tick, sound_result, touch_tick, touch_try, touch_used, usb_sound_boot_done, usb_sound_tick, usb_wifi_block, usb_wifi_dongles, usb_wifi_tick};
 
 /// 블록 폴더 안 파일 읽기 (부팅 USB — 펌웨어 길 또는 넘겨받은 길)
 struct Reader<'a> {
@@ -99,6 +99,43 @@ struct Memo {
 
 static MEMO: AtomicPtr<Memo> = AtomicPtr::new(core::ptr::null_mut());
 
+/// 올린 무선 블록 후보(첫째·대신 쓸 것)의 판 번호 (`_v<N>` — 0 = 모름). 무선 창의 카드 목록에 보임
+static BLOCK_VER: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+/// 올린 무선 블록 후보 `i` 의 판 번호 (0 = 모름)
+pub fn wifi_block_ver(i: usize) -> u32 {
+    BLOCK_VER.get(i).map_or(0, |v| v.load(Ordering::Relaxed))
+}
+
+/// 무선 카드가 둘 이상인 PC (부팅 때, 메인 코어): 카드마다 맡는 블록이 `DRV\WIFI\` 에 있으면 그 카드를 `블록 (가장 높은 판)` 으로 적는다.
+/// `BLOCK.INI` 만 읽는다 (드라이버를 올리지는 않음 — 켜는 카드 하나만 [`wifi_block`] 이 올린다)
+pub fn wifi_card_blocks(t: &BspToken, v: &BootVol, cards: &mut shell::wificard::Cards) {
+    let mut dirs = [Name::EMPTY; MAX_BLOCKS];
+    let mut nd = 0;
+    list(t, v, "DRV\\WIFI", &mut |nm, is_dir| {
+        if is_dir && let Some(n) = Name::new(nm) {
+            dirs[nd] = n;
+            nd += 1;
+        }
+        nd < MAX_BLOCKS
+    });
+    for d in &dirs[..nd] {
+        let mut r = Reader { t, v, class: CLASS_WIFI, block: *d };
+        let Some(b) = r.read("BLOCK.INI", 16 * 1024).and_then(ini::parse) else { continue };
+        if b.class != CLASS_WIFI {
+            continue;
+        }
+        let ver = b.drvs().iter().map(|e| e.version).max().unwrap_or(0);
+        for i in 0..cards.len() {
+            let Some(c) = cards.get(i).copied() else { continue };
+            if b.serves(c.id.vendor, c.id.device) && c.drv == shell::wificard::Drv::BuiltIn {
+                cards.set_drv(i, shell::wificard::Drv::Block(ver));
+                note!("wifi.cards block={} serves #{} {:04x}:{:04x} v{}", d, i, c.id.vendor, c.id.device, ver);
+            }
+        }
+    }
+}
+
 /// 부팅 때: 이 칩의 블록을 찾아 올린다. 블록을 건넸으면 `true` (그러면 무선 서비스는 켠다)
 pub fn wifi_block(t: &BspToken, v: &BootVol, dev: &PciDev, test_first: bool) -> bool {
     let chip = (dev.vendor, dev.device);
@@ -129,7 +166,12 @@ pub fn wifi_block(t: &BspToken, v: &BootVol, dev: &PciDev, test_first: bool) -> 
             continue;
         };
         if b.ids_ignored > 0 {
-            note!("DRVM.ini block={} ids_ignored={} (unknown Ids= form)", d, b.ids_ignored);
+            let usb = drvmgr::usbwifi::ini_usb_ids(text);
+            if usb == b.ids_ignored as usize {
+                note!("DRVM.ini block={} usb_ids={} (USB Wi-Fi block - not for PCIe chips, loaded by the USB path)", d, usb);
+            } else {
+                note!("DRVM.ini block={} ids_ignored={} (unknown Ids= form)", d, b.ids_ignored);
+            }
         }
         if b.class != CLASS_WIFI {
             note!("DRVM.ini block={} res=fail why=class (Class= is not WIFI)", d);
@@ -241,6 +283,7 @@ pub fn wifi_block(t: &BspToken, v: &BootVol, dev: &PciDev, test_first: bool) -> 
                 let label = leak_label(t, l.name, file.as_str()).unwrap_or(l.name);
                 let fname = leak_label(t, file.as_str(), "").unwrap_or("block");
                 cands[k] = Some(io_boot::BlockCand { api: l.api, file: fname, label, sha: p.sha });
+                BLOCK_VER[k].store(ini::drv_name_version(file.as_str()).map_or(0, |x| x.1), Ordering::Relaxed);
                 memo_c[k] = Some((file, p.sha));
                 k += 1;
             }
@@ -296,6 +339,7 @@ fn leak_label(t: &BspToken, name: &str, file: &str) -> Option<&'static str> {
 pub fn tick(st: &mut io_boot::Storage) {
     fast_tick(st);
     block_tick(st);
+    usb_wifi_tick(); // USB 무선 동글 블록 결과 (원자값만 읽음, 적기는 아래 블록 기억과 같은 길)
     touch_tick(); // 터치패드 블록이 보고를 받았나 (원자값만 읽음)
     board_tick(); // 기종 블록이 열 확인을 해냈나
     lan_tick(); // 유선랜 블록 결과 (IO 코어가 적어 둔 값을 읽기만)

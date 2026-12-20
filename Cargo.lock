@@ -21,194 +21,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
-name = "drv-ac3165-v1"
-version = "1.0.0"
-dependencies = [
- "drvabi",
-]
-
-[[package]]
-name = "drv-ac7265-v1"
-version = "1.0.0"
-dependencies = [
- "drvabi",
-]
-
-[[package]]
-name = "drv-ax200-v1"
-version = "1.0.0"
-dependencies = [
- "drvabi",
-]
-
-[[package]]
-name = "drv-ax201-v1"
-version = "1.0.0"
-dependencies = [
- "drvabi",
-]
-
-[[package]]
-name = "drv-ax210-v1"
-version = "1.0.0"
-dependencies = [
- "drvabi",
-]
-
-[[package]]
-name = "drv-ax211-v1"
-version = "1.0.0"
-dependencies = [
- "drvabi",
-]
-
-[[package]]
-name = "drv-e1000-v1"
-version = "1.0.0"
-dependencies = [
- "drvabi",
-]
-
-[[package]]
-name = "drv-e1000e-v1"
-version = "1.0.0"
-dependencies = [
- "drvabi",
-]
-
-[[package]]
-name = "drv-i2chid-amd-v1"
-version = "1.0.0"
-dependencies = [
- "drvabi",
-]
-
-[[package]]
-name = "drv-i2chid-intel-v1"
-version = "1.0.0"
-dependencies = [
- "drvabi",
-]
-
-[[package]]
-name = "drv-lenovo-ideapad-v1"
-version = "1.0.0"
-dependencies = [
- "drvabi",
-]
-
-[[package]]
-name = "drv-lenovo-v14-v1"
-version = "1.0.0"
-dependencies = [
- "drvabi",
-]
-
-[[package]]
-name = "drv-lg-gram-v1"
-version = "1.0.0"
-dependencies = [
- "drvabi",
-]
-
-[[package]]
-name = "drv-mt7902-v1"
-version = "1.0.0"
-dependencies = [
- "drvabi",
-]
-
-[[package]]
-name = "drv-mt7921-v1"
-version = "1.0.0"
-dependencies = [
- "drvabi",
-]
-
-[[package]]
-name = "drv-mt7922-v1"
-version = "1.0.0"
-dependencies = [
- "drvabi",
-]
-
-[[package]]
-name = "drv-qca6174-v1"
-version = "1.0.0"
-dependencies = [
- "drvabi",
-]
-
-[[package]]
-name = "drv-qca9377-v1"
-version = "1.0.0"
-dependencies = [
- "drvabi",
-]
-
-[[package]]
-name = "drv-rtl8125-v1"
-version = "1.0.0"
-dependencies = [
- "drvabi",
-]
-
-[[package]]
-name = "drv-rtl8168-v1"
-version = "1.0.0"
-dependencies = [
- "drvabi",
-]
-
-[[package]]
-name = "drv-rtl8723de-v1"
-version = "1.0.0"
-dependencies = [
- "drvabi",
-]
-
-[[package]]
-name = "drv-rtl8821ce-v1"
-version = "1.0.0"
-dependencies = [
- "drvabi",
-]
-
-[[package]]
-name = "drv-rtl8822be-v1"
-version = "1.0.0"
-dependencies = [
- "drvabi",
-]
-
-[[package]]
-name = "drv-rtl8822ce-v1"
-version = "1.0.0"
-dependencies = [
- "drvabi",
-]
-
-[[package]]
-name = "drv-sound-alc298-v1"
-version = "1.0.0"
-dependencies = [
- "drvabi",
-]
-
-[[package]]
-name = "drv-usbaudio-v1"
-version = "1.0.0"
-dependencies = [
- "drvabi",
-]
-
-[[package]]
 name = "drvabi"
 version = "0.5.8"
 
 [[package]]
 name = "drvmgr"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "drvabi",
  "wifi",
@@ -216,11 +34,11 @@ dependencies = [
 
 [[package]]
 name = "fs"
-version = "0.5.9"
+version = "0.5.10"
 
 [[package]]
 name = "hal"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "drvabi",
 ]
@@ -246,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "io-boot"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "drvabi",
  "drvmgr",
@@ -264,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "io-svc"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "fs",
  "rt-sched",
@@ -272,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "io-usb"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "drvabi",
  "fs",
@@ -294,7 +112,7 @@ checksum = "0ca88d725a0a943b096803bd34e73a4437208b6077654cc4ecb2947a5f91618d"
 
 [[package]]
 name = "msx-audio"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "libm",
  "msx-state",
@@ -303,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "msx-codec"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "msx-simd",
  "msx-types",
@@ -311,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "msx-core"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "msx-audio",
  "msx-codec",
@@ -326,32 +144,32 @@ dependencies = [
 
 [[package]]
 name = "msx-simd"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "msx-types",
 ]
 
 [[package]]
 name = "msx-state"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "msx-types",
 ]
 
 [[package]]
 name = "msx-synth"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "msx-types",
 ]
 
 [[package]]
 name = "msx-types"
-version = "0.5.9"
+version = "0.5.10"
 
 [[package]]
 name = "msx-video"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "msx-state",
  "msx-types",
@@ -365,7 +183,7 @@ checksum = "63fa2238e662d3d3c1a71168b3278f23422cf9bf76f6943ee6b1c2581d74eb5c"
 
 [[package]]
 name = "net"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "msx-core",
  "smoltcp",
@@ -373,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "nic-pci"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "drvabi",
  "hal",
@@ -382,14 +200,14 @@ dependencies = [
 
 [[package]]
 name = "rt-sched"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "hal",
 ]
 
 [[package]]
 name = "shell"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "drvabi",
  "drvmgr",
@@ -426,11 +244,11 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "usb-host"
-version = "0.5.9"
+version = "0.5.10"
 
 [[package]]
 name = "wifi"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "net",
 ]

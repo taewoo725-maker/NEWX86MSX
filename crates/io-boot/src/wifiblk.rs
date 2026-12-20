@@ -92,6 +92,11 @@ pub fn wifi_block_result() -> (Option<usize>, Option<Verdict>, u8) {
     (used, v, ((r >> 16) & 3) as u8)
 }
 
+/// 셸이 묻는다 (기록을 건드리지 않음): 쓰는 후보 번호 (블록을 안 쓰면 `None`)
+pub fn wifi_block_used() -> Option<usize> {
+    (RESULT.load(Ordering::Acquire) & 0xFF).checked_sub(1).map(|i| i as usize)
+}
+
 /// 블록 하나의 몸 (켜진 무선 메모리 안에 그대로 — 주소가 안 바뀐다)
 pub(crate) struct Blk {
     pub(crate) dev: BlockDev,
