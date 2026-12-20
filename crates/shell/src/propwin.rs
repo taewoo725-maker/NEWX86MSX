@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-19
+// made in Kim.T.W. 수정일 : 2026-12-20
 //! 속성 창 (F10 → 옵션 → 에뮬레이션·비디오·소리·출력 장치·MIDI, 도구 → 입력 장치, 옵션 → 네트워크) — 9.0.23 `kernel/fe.c` 의 `open_props`·`props_items`·
 //! `props_change` 와 설정 표 `fe_opts[]` 의 속성 창 줄(`prop` 번호) 가운데 R 에 기능이 있는 것만, 9.0.23 탭·줄 차례대로.
 //!
@@ -158,9 +158,12 @@ pub struct Props {
     pub spr_nolimit: bool,
     /// 화면 설정 값 (화면 비율·화면 소스·모니터·조정·효과) — 바꾸면 바로 화면에 반영
     pub vid: crate::fx::Video,
-    /// 지금 기계에 꽂힌 화면 카트리지: Gfx9000(V9990) · V9968 — 화면 소스에는 꽂힌 것만 보임
+    /// 지금 기계에 꽂힌 Gfx9000(V9990) — 화면 소스에는 꽂힌 것만 보임
     pub v9990: bool,
-    pub v9968: bool,
+    /// VDP 종류 설정 (`VdpKind`: 0 자동 · 1 V9968 · 2 기종 VDP) — 바꾸면 기종을 다시 시작
+    pub vdp_kind: u8,
+    /// 기종 원래 VDP (0 TMS9918 · 1 V9938 · 2 V9958 · 3 V9968) — "기종 VDP" 칩에 이름을 보임
+    pub vdp_own: u8,
     /// 소리 탭의 칸들 (부르는 쪽이 [`sndsw::view`] 로 채움)
     pub snd: sndsw::View,
     /// FM 음원 엔진 [MSX-MUSIC, MSX-AUDIO] ([`OPLL_ENGINES`]·[`AUDIO_ENGINES`] 번호)
@@ -310,6 +313,8 @@ enum Row {
     DiskAccel,
     /// 화면 탭: 화면 비율 · 화면 소스 (x::Video)
     VAspect,
+    /// VDP 종류: 자동 · V9968 · 기종 VDP (바꾸면 기종 다시 시작)
+    VVdp,
     VVsrc,
     VdpTiming,
     /// 화면 저장·녹화에 담을 것
@@ -744,9 +749,20 @@ fn vsrc_shown(p: &Props) -> u8 {
     }
 }
 
-/// 본체 VDP 칸의 이름 — V9968 은 본체 VDP 를 갈아 끼우므로 그 자리에 보인다
-fn vdp_label(p: &Props) -> &'static str {
-    if p.v9968 { "V9968" } else { "MSX (VDP)" }
+/// "기종 VDP" 칩의 글: 기종이 쓰는 VDP 이름을 괄호로
+pub(crate) fn vdp_machine_label(own: u8) -> &'static str {
+    let o = usize::from(own.min(3));
+    [
+        l3("기종 VDP (TMS9918)", "Machine VDP (TMS9918)", "機種のVDP (TMS9918)"),
+        l3("기종 VDP (V9938)", "Machine VDP (V9938)", "機種のVDP (V9938)"),
+        l3("기종 VDP (V9958)", "Machine VDP (V9958)", "機種のVDP (V9958)"),
+        l3("기종 VDP (V9968)", "Machine VDP (V9968)", "機種のVDP (V9968)"),
+    ][o]
+}
+
+/// VDP 종류 칩 셋의 글 (자동 · V9968 · 기종 VDP)
+pub(crate) fn vdp_labels(own: u8) -> [&'static str; 3] {
+    [tr(S::VsrcAuto), "V9968", vdp_machine_label(own)]
 }
 
 /// 탭의 줄들 (9.0.23 `props_items` 차례, R 에 없는 줄은 뺌)
@@ -786,7 +802,7 @@ fn rows(t: Tab, p: &Props) -> Rows {
             .for_each(&mut add);
         }
         // 화면에 해당하는 것은 화면 묶음에: 화면 탭 = 화면 출력·조정·VDP, 효과 탭 = 효과·스프라이트
-        self::Tab::Video => [T, VAspect, VVsrc, VdpTiming, ShotArea]
+        self::Tab::Video => [T, VAspect, VVdp, VVsrc, VdpTiming, ShotArea]
             .into_iter()
             .for_each(&mut add),
         self::Tab::Effects => [
@@ -1633,6 +1649,7 @@ impl PropWin {
             HitAct::Video { i, k } => {
                 match rows(self.tab, p).as_slice().get(usize::from(i)) {
                     Some(Row::VAspect) => p.vid.aspect = k.min(2),
+                    Some(Row::VVdp) => p.vdp_kind = k.min(2),
                     Some(Row::VVsrc) => p.vid.vsrc = k.min(vsrc_count(p) - 1),
                     Some(Row::ShotArea) => p.shot_full = k == 0,
                     Some(Row::VMonitor) => p.vid.monitor = k & 3,
@@ -1808,6 +1825,7 @@ impl PropWin {
             Row::BootCtrl => S::PrBootCtrl,
             Row::DiskAccel => S::PrDiskAccel,
             Row::VAspect => S::FxAspect,
+            Row::VVdp => S::VdpKind,
             Row::VVsrc => S::Vsrc,
             Row::VdpTiming => S::PrVdpTiming,
             Row::ShotArea => S::PrVdpTiming, // 위에서 먼저 돌려줌
@@ -2016,10 +2034,11 @@ impl PropWin {
             Row::VAspect => b
                 .write_str(tr([S::FxAspectSq, S::FxAspectTv, S::FxAspectFull]
                     [usize::from(p.vid.aspect.min(2))])),
+            Row::VVdp => b.write_str(vdp_labels(p.vdp_own)[usize::from(p.vdp_kind.min(2))]),
             Row::VVsrc => b.write_str(
                 [
                     tr(S::VsrcAuto),
-                    vdp_label(p),
+                    "MSX (VDP)",
                     "V9990 (Gfx9000)",
                     tr(S::VsrcBlend),
                     tr(S::VsrcSide),
@@ -2747,6 +2766,7 @@ impl PropWin {
                 return PropEvent::MidiFx;
             }
             Row::VAspect => p.vid.aspect = cyc(p.vid.aspect, 3),
+            Row::VVdp => p.vdp_kind = cyc(p.vdp_kind.min(2), 3),
             Row::VVsrc => p.vid.vsrc = cyc(vsrc_shown(p), vsrc_count(p)),
             Row::ShotArea => p.shot_full = !p.shot_full,
             Row::VMonitor => p.vid.monitor = cyc(p.vid.monitor, 4),

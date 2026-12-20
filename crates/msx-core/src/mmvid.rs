@@ -1,6 +1,6 @@
-// made in Kim.T.W. 수정일 : 2026-11-29
+// made in Kim.T.W. 수정일 : 2026-12-20
 //! X86 Multimedia 의 영상 쪽 (9.0.23 `src/mmvid.c`·`mmvid.h`) — I/O 24h~27h. 규격: 쓰기 24h 명령 · 25h 글자 줄 자료 · 26h 인자(차례로), 읽기 24h 상태 · 25h 결과 바이트(차례로) · 26h/27h 위치(1/15초).
-//!   명령 01 IDENT('X','V','D',01h + 능력) 10 LIST 11 OPEN 03 PLAY 04 PAUSE 05 STOP 06 SEEK 07 VOL 08 INFO 09 POS 0D OVL 0E OVLON 30 TEXT, 그리고 USB 직접 접근 20h~29h([`crate::mmusb`]).
+//!   명령 01 IDENT('X','V','D',01h + 능력) 10 LIST 11 OPEN 03 PLAY 04 PAUSE 05 STOP 06 SEEK 07 VOL 08 INFO 09 POS 0D OVL 0E OVLON 30 TEXT, 02 EXTCAP 31 THUMB 32 THUMBGET 33 THUMBABORT([`crate::mmthumb`]), 그리고 USB 직접 접근 20h~29h([`crate::mmusb`]).
 //!
 //! **이 판이 하는 것**: 영상 파일 MV2(SCREEN 2)·MV5/MV8/MVC(SCREEN 5·8·12, 머리 `MMCSD_MV`)를 USB 에서 직접 읽어 VRAM 에 쓰고 소리 칸(MP3 조각)을 소리 쪽 FIFO 에 먹이며 재생·일시정지·찾기·글자 줄(OVL)·파란 표시줄을 낸다.
 //! MP4/MOV/M4V/AVI 는 상자 구조만 읽어(`mp4info`·`avi`) INFO·오류 코드를 주고, 열기는 크기·프로파일·화면 검사까지 9.0.23 과 같이 한 뒤 해독기([`Mp4Engine`], Baseline·Main/High)로 푼다. 해독기가 없는 판(`mp4: None`)은 **오류 5**(해독기 없음).
@@ -10,11 +10,12 @@
 
 use crate::mmbar::{self, BarState};
 use crate::mmplay::Mp4Engine;
+use crate::mmthumb::{self, Thumb};
 use crate::mp4conv::Duo;
 use crate::mmv9::{self, V9Out, V9Prev};
 use crate::v9990::V9990;
 use crate::mmtext::{self, TextFont};
-use crate::mmusb::{DiskFind, MmUsb, UsbHost};
+use crate::mmusb::{DiskFind, MmUsb, UsbHost, ROUTE_VID_DRAW, ROUTE_VID_FEED, usb_route};
 use crate::mp4info::{self, MP4E_NODECODER, MP4E_NOMOOV, MP4E_NONE, MP4E_PROFILE, MP4E_READ, MP4E_SCREEN, MP4E_TOOBIG, Mp4Info, Mp4Read};
 use crate::mvsnd::{FIFO_SIZE, MvSnd};
 use crate::vdp::Vdp;
@@ -37,6 +38,9 @@ const ST_ERR: u8 = 8;
 const ST_LISTEND: u8 = 16;
 const ST_PLAY: u8 = 32;
 const ST_PAUSE: u8 = 64;
+/// 영상 썸네일(31h): bit0 = 요청 처리 중, bit7 = 결과 준비됨 (THUMBGET 으로 읽거나 새 요청·취소가 오면 꺼짐)
+const ST_TBUSY: u8 = 1;
+const ST_TREADY: u8 = 0x80;
 
 /// MSX 디스크 파일을 못 읽음 (경로를 못 받았거나 그런 파일이 없음)
 const MMV_DISKERR: u8 = 8;
@@ -137,6 +141,15 @@ pub struct MmVid {
     buf: [u8; MV2_VID],
     /// 소리 칸 읽기 (MV2 3584, MV5~MVC 4608)
     sbuf: [u8; 4608],
+    /// 기다리지 않는 화면 읽기가 걸려 있는 프레임 번호 ([`NO_FRAME`] = 없음)와 그 프레임에서 이미 받아 `buf` 에 넣은 바이트 수
+    rd_key: u32,
+    rd_done: usize,
+    /// 기다리지 않는 소리 조각 읽기에서 이미 받아 `sbuf` 에 넣은 바이트 수
+    fd_done: usize,
+    /// 진단: 읽기가 아직 안 와서 화면 그리기를 다음 프레임으로 미룬 횟수 / 소리 조각 읽기가 아직이라 이번 프레임 먹이기를 접은 횟수 / 소리가 모자라 화면을 건너뛴 횟수
+    pub late_draws: u32,
+    pub late_feeds: u32,
+    pub sound_first: u32,
     /// MV5~MVC: 화면 번호(0 = MV2), 프레임 크기, 그림 크기, 팔레트·소리 위치, k, 줄 수, 가로
     mv: i32,
     mv_fsz: u32,
@@ -175,6 +188,8 @@ pub struct MmVid {
     v9m: i32,
     v9_first: bool,
     v9prev: V9Prev,
+    /// 영상 썸네일 (02h EXTCAP·31h THUMB·32h THUMBGET·33h THUMBABORT) — 재생 상태와 따로
+    thumb: Thumb,
 }
 
 impl core::fmt::Debug for MmVid {
@@ -197,9 +212,40 @@ fn slen(s: &[u8]) -> usize {
     s.iter().position(|&c| c == 0).unwrap_or(s.len())
 }
 
+/// 걸려 있는 화면 읽기가 없음
+const NO_FRAME: u32 = u32::MAX;
+
 /// 파일 읽기: 성공 `true`
 fn vrd(host: &mut dyn UsbHost, path: &[u8], off: u32, buf: &mut [u8]) -> bool {
     host.read_at(&path[..slen(path)], off, buf)
+}
+
+/// 기다리지 않는 파일 읽기(영상 재생용): 끝났으면 `Some(성공)`, 아직이면 `None` (같은 읽기를 나중에 다시 부름).
+/// 호스트가 기다리지 않는 읽기를 안 하면(`nb_chunk` 0 — 코어 1개의 펌웨어 길 등) 예전처럼 기다리는 읽기로 바로 답한다.
+/// 호스트의 덩어리(`nb_chunk`) 경계를 걸치는 읽기는 **경계에서 둘 이상으로 나눠** 한 조각씩 받는다 — 걸치면 호스트가 기다리는 읽기로 되돌아가기 때문.
+/// `done` = 이미 받아 `buf` 앞에 넣은 바이트 수(부른 쪽이 읽기마다 0 에서 시작해 이 함수가 끝내면 0 으로 되돌림). `which` 0 = 화면 칸, 1 = 소리 조각 칸
+pub(crate) fn vrd_nb(host: &mut dyn UsbHost, which: u8, path: &[u8], off: u32, buf: &mut [u8], done: &mut usize) -> Option<bool> {
+    let p = &path[..slen(path)];
+    let chunk = host.nb_chunk();
+    if chunk == 0 {
+        *done = 0;
+        return Some(host.read_at(p, off, buf));
+    }
+    while *done < buf.len() {
+        let cur = off.wrapping_add(*done as u32);
+        let room = (chunk - cur % chunk) as usize;
+        let n = (buf.len() - *done).min(room);
+        match host.read_vid_nb(which, p, cur, &mut buf[*done..*done + n]) {
+            None => return None,
+            Some(true) => *done += n,
+            Some(false) => {
+                *done = 0;
+                return Some(false);
+            }
+        }
+    }
+    *done = 0;
+    Some(true)
 }
 
 struct FileRd<'a> {
@@ -559,6 +605,12 @@ impl MmVid {
             mi_ok: false,
             buf: [0; MV2_VID],
             sbuf: [0; 4608],
+            rd_key: NO_FRAME,
+            rd_done: 0,
+            fd_done: 0,
+            late_draws: 0,
+            late_feeds: 0,
+            sound_first: 0,
             mv: 0,
             mv_fsz: 0,
             mv_pic: 0,
@@ -590,6 +642,7 @@ impl MmVid {
             v9m: 0,
             v9_first: false,
             v9prev: V9Prev::default(),
+            thumb: Thumb::new(),
         }
     }
 
@@ -628,6 +681,9 @@ impl MmVid {
         self.mi_ok = false;
         self.buf.fill(0);
         self.sbuf.fill(0);
+        self.rd_key = NO_FRAME;
+        self.rd_done = 0;
+        self.fd_done = 0;
         self.mv = 0;
         self.mv_fsz = 0;
         self.mv_pic = 0;
@@ -659,6 +715,7 @@ impl MmVid {
         self.v9m = 0;
         self.v9_first = false;
         self.v9prev = V9Prev::default();
+        self.thumb.reset();
     }
 
     /// 리셋 때 V9990 으로 내보내던 중이면 그 화면을 끈 뒤 [`MmVid::reset`] (9.0.23 `mmvid_reset` 의 `v9_end`)
@@ -732,6 +789,7 @@ impl MmVid {
             0x11 => 12,
             0x06 => 2,
             0x07 | 0x0E => 1,
+            0x31 => 6,
             _ => 0,
         }
     }
@@ -762,15 +820,36 @@ impl MmVid {
     }
 
     // ---- 화면 ----
+    /// 기다리는 그리기 (열기·찾기 때): 읽기가 끝날 때까지 기다린다
     fn draw(&mut self, dev: &mut VidDev<'_, '_>, f: u32) -> bool {
+        self.rd_key = NO_FRAME; // 걸려 있던 기다리지 않는 읽기는 버림
+        self.rd_done = 0;
+        self.draw_try(dev, f, false).unwrap_or(false)
+    }
+
+    /// 프레임 `f` 읽기. `nb` 가 참이면 기다리지 않고 아직 안 왔을 때 `None` (같은 프레임으로 다시 부르면 이어서 받음, 다른 프레임이면 처음부터)
+    fn draw_try(&mut self, dev: &mut VidDev<'_, '_>, f: u32, nb: bool) -> Option<bool> {
         if !dev.avail {
-            return false;
+            return Some(false);
+        }
+        if nb && self.rd_key != f {
+            self.rd_key = f;
+            self.rd_done = 0;
         }
         if self.mv != 0 {
-            return self.mv_draw(dev, f);
+            return self.mv_draw(dev, f, nb);
         }
-        if !vrd(dev.host, &self.path, MV2_HDR.wrapping_add(f.wrapping_mul(MV2_FRAME)), &mut self.buf[..MV2_VID]) {
-            return false;
+        let off = MV2_HDR.wrapping_add(f.wrapping_mul(MV2_FRAME));
+        usb_route(ROUTE_VID_DRAW); // 시험판 길 이름표
+        let r = if nb { vrd_nb(dev.host, 0, &self.path, off, &mut self.buf[..MV2_VID], &mut self.rd_done) } else { Some(vrd(dev.host, &self.path, off, &mut self.buf[..MV2_VID])) };
+        usb_route(0);
+        match r {
+            None => return None,
+            Some(false) => {
+                self.rd_key = NO_FRAME;
+                return Some(false);
+            }
+            Some(true) => self.rd_key = NO_FRAME,
         }
         let vdp = &mut *dev.vdp;
         vram_w(vdp, 0x0000, &self.buf[..6144]);
@@ -787,7 +866,7 @@ impl MmVid {
             vram_w(vdp, 0x2000 + 19 * 256, &self.ov[2048 + 768..2048 + 768 + 1280]);
         }
         self.shown = f as i32;
-        true
+        Some(true)
     }
 
     fn mv_regs(&self, vdp: &mut Vdp<'_>, i: usize) {
@@ -806,13 +885,21 @@ impl MmVid {
         vdp.set_reg(27, 0);
     }
 
-    fn mv_draw(&mut self, dev: &mut VidDev<'_, '_>, f: u32) -> bool {
+    fn mv_draw(&mut self, dev: &mut VidDev<'_, '_>, f: u32, nb: bool) -> Option<bool> {
         let scr = self.mv;
         let h = self.mv_lines;
         let rd_len = if self.mv_pal != 0 { self.mv_pal as usize + 32 } else { self.mv_pic as usize };
         let off = MV2_HDR.wrapping_add(f.wrapping_mul(self.mv_fsz));
-        if !vrd(dev.host, &self.path, off, &mut self.mvf[..rd_len]) {
-            return false;
+        usb_route(ROUTE_VID_DRAW); // 시험판 길 이름표
+        let r = if nb { vrd_nb(dev.host, 0, &self.path, off, &mut self.mvf[..rd_len], &mut self.rd_done) } else { Some(vrd(dev.host, &self.path, off, &mut self.mvf[..rd_len])) };
+        usb_route(0);
+        match r {
+            None => return None,
+            Some(false) => {
+                self.rd_key = NO_FRAME;
+                return Some(false);
+            }
+            Some(true) => self.rd_key = NO_FRAME,
         }
         let pic = self.mv_pic as usize;
         self.img[..pic].copy_from_slice(&self.mvf[..pic]);
@@ -890,7 +977,7 @@ impl MmVid {
             vram_put(dev.vdp, 0, &self.img[..pic]);
         }
         self.shown = f as i32;
-        true
+        Some(true)
     }
 
     // ---- MP4 ----
@@ -1130,16 +1217,23 @@ impl MmVid {
         }
     }
 
-    /// 다음 프레임의 MP3 조각을 소리 FIFO 로
-    fn feed_one(&mut self, dev: &mut VidDev<'_, '_>) -> bool {
+    /// 다음 프레임의 MP3 조각을 소리 FIFO 로. 기다리지 않는다: 읽기가 아직 안 왔으면 `None` (같은 프레임으로 다음에 다시 — 받은 만큼은 이어 받음), 못 읽으면 `Some(false)` + 오류 상태
+    fn feed_one(&mut self, dev: &mut VidDev<'_, '_>) -> Option<bool> {
         if !dev.avail || self.feed >= self.frames {
-            return false;
+            return Some(false);
         }
         let slen_ = (self.mv_fsz - self.mv_snd) as usize; // 소리 칸 길이 (MV2 3584, MV5~MVC 4608)
         let off = MV2_HDR.wrapping_add(self.feed.wrapping_mul(self.mv_fsz)).wrapping_add(self.mv_snd);
-        if !vrd(dev.host, &self.path, off, &mut self.sbuf[..slen_]) {
-            self.status |= ST_ERR;
-            return false;
+        usb_route(ROUTE_VID_FEED); // 시험판 길 이름표
+        let r = vrd_nb(dev.host, 1, &self.path, off, &mut self.sbuf[..slen_], &mut self.fd_done);
+        usb_route(0);
+        match r {
+            None => return None,
+            Some(false) => {
+                self.status |= ST_ERR;
+                return Some(false);
+            }
+            Some(true) => {}
         }
         let mut n = usize::from(self.sbuf[0]) * 32;
         if n > slen_ - 1 {
@@ -1151,7 +1245,7 @@ impl MmVid {
             }
         }
         self.feed += 1;
-        true
+        Some(true)
     }
 
     /// 소리 시계를 그 프레임에서 시작 (멈춘 채)
@@ -1161,6 +1255,7 @@ impl MmVid {
         Self::snd_cmd(dev, 0x04, 0);
         Self::snd_cmd(dev, 0x01, at as u16);
         self.feed = at;
+        self.fd_done = 0; // 걸려 있던 소리 조각 읽기는 버림
         self.snd_started = false;
     }
 
@@ -1244,6 +1339,7 @@ impl MmVid {
         let it = usize::from(self.arg[2]) | usize::from(self.arg[3]) << 8;
         let mut scr = i32::from(self.arg[4]);
         self.status &= !(ST_ERR | ST_END);
+        self.thumb.interrupt(dev.mp4.as_deref_mut()); // 진행 중인 썸네일이 있으면 먼저 버리고 엔진을 되돌림 (`set_raw`·열림이 재생에 섞이지 않게)
         self.au_close(dev);
         if self.mp4 {
             if let Some(e) = dev.mp4.as_deref_mut() {
@@ -1449,6 +1545,7 @@ impl MmVid {
         self.cmd = c;
         self.argn = 0;
         self.txtm = false;
+        self.thumb.end_get();
         if let Some(n) = MmUsb::args(c) {
             // USB 직접 접근 (20h~29h)
             self.usbm = true;
@@ -1460,15 +1557,25 @@ impl MmVid {
         }
         self.usbm = false;
         match c {
-            // IDENT: 'X' 'V' 'D' 01h + 능력 (bit0 USB 직접 접근 20h~29h, bit1 영상 OPEN 을 USB 에서, bit2, bit3 MP4 재생(해독기가 생기면), bit4 USB, bit5 MSX 디스크 파일(가상 하드 폴더 안만), bit6 V9990(없음))
+            // IDENT: 'X' 'V' 'D' 01h + 능력 (bit0 USB 직접 접근 20h~29h, bit1 영상 OPEN 을 USB 에서, bit2, bit3 MP4 재생(해독기가 생기면), bit4 USB, bit5 MSX 디스크 파일(가상 하드 폴더 안만), bit6 V9990(없음), bit7 본체 VDP 가 지금 V9968 (옵션>화면>VDP 종류·기종·MSX1 여부를 반영 — 바꾸면 기종이 재시작되므로 새로 읽게 됨. S#1 은 처음에 V9958 로 읽혀 V9968 을 알 수 없음))
             0x01 => {
                 self.res_clear();
-                let caps = (if dev.avail { 0x03 } else { 0x00 }) | 0x04 | (if self.mp4_caps || dev.mp4.is_some() { 0x08 } else { 0x00 }) | (if dev.avail { 0x10 } else { 0x00 }) | (if dev.host.has_disk() { 0x20 } else { 0x00 }) | (if dev.v9.is_some() { 0x40 } else { 0x00 });
+                let caps = (if dev.avail { 0x03 } else { 0x00 }) | 0x04 | (if self.mp4_caps || dev.mp4.is_some() { 0x08 } else { 0x00 }) | (if dev.avail { 0x10 } else { 0x00 }) | (if dev.host.has_disk() { 0x20 } else { 0x00 }) | (if dev.v9.is_some() { 0x40 } else { 0x00 }) | (if dev.vdp.v9968 { 0x80 } else { 0x00 });
                 for b in [b'X', b'V', b'D', 0x01, caps] {
                     self.res_put(b);
                 }
             }
             0x08 => self.cmd_info(),
+            // EXTCAP: 'E' 'X' 01h + 능력(bit0 썸네일 있음, bit1 느린 길 = 기다리지 않는 읽기가 없어 요청 동안 MSX 가 읽기를 기다림, bit2 대비 자동 조정) + 가로·세로(112·32).
+            // IDENT 와 따로 둔 확장 능력: 02h 를 모르는 옛 판은 앞의 결과가 남을 수 있으므로 서명(`EX`)이 없으면 "없음"으로 본다
+            0x02 => {
+                self.res_clear();
+                let thumb = (self.mp4_caps || dev.mp4.is_some()) && (dev.avail || dev.host.has_disk());
+                let caps = if thumb { mmthumb::CAP_THUMB | mmthumb::CAP_CONTRAST | if dev.host.nb_chunk() == 0 { mmthumb::CAP_SLOW } else { 0 } } else { 0 };
+                for b in [b'E', b'X', mmthumb::EXT_VER, caps, mmthumb::TW as u8, mmthumb::TH as u8] {
+                    self.res_put(b);
+                }
+            }
             // TEXT: 인자(앞머리 5 + 글자)를 다 받으면 그림
             0x30 => {
                 self.txtm = true;
@@ -1521,7 +1628,12 @@ impl MmVid {
                     }
                 }
             }
+            // THUMBGET: 25h 에서 결과 1795 바이트 (코드 1 + 영상 길이 2 + 그림 1792). 읽기가 시작되면 "준비됨" 비트가 꺼진다
+            0x32 => self.thumb.get_begin(),
+            // THUMBABORT: 진행 중인 썸네일을 취소 (엔진 되돌림·바쁨 끔·결과는 "없음/취소됨" 16)
+            0x33 => self.thumb.cancel(dev.mp4.as_deref_mut()),
             0x05 => {
+                self.thumb.interrupt(dev.mp4.as_deref_mut()); // 목록 화면에서 정지가 오면 진행 중인 썸네일도 버림
                 if self.opened {
                     if self.mp4 {
                         self.au_close(dev);
@@ -1592,6 +1704,17 @@ impl MmVid {
                 self.res_put(0);
             }
             0x11 => self.cmd_open(dev),
+            // THUMB: 인자 6바이트(파일 f 2, 항목 it 2, 위치 n/256 1, 플래그 1). 재생 중이면 오류 15 로 거절, 아니면 바로 돌아오고 일은 `tick` 이 한 단계씩
+            0x31 => {
+                let a = [self.arg[0], self.arg[1], self.arg[2], self.arg[3], self.arg[4], self.arg[5]];
+                if self.opened {
+                    self.thumb.reject_playing();
+                } else {
+                    let dn = slen(&self.dpath);
+                    let disk = if self.dpath_ok { Some((self.ddrv, &self.dpath[..dn])) } else { None };
+                    self.thumb.start(dev, disk, &a);
+                }
+            }
             // SEEK: 그 프레임으로, 화면은 바로 바뀜, PLAY/PAUSE 유지
             0x06 => {
                 if self.opened && self.mp4 {
@@ -1648,9 +1771,13 @@ impl MmVid {
                 } else {
                     self.status
                 };
-                ST_OVLOK | (st & (ST_END | ST_ERR | ST_LISTEND)) | if self.playing && !self.paused { ST_PLAY } else { 0 } | if self.paused { ST_PAUSE } else { 0 }
+                let t = self.thumb.status();
+                ST_OVLOK | (st & (ST_END | ST_ERR | ST_LISTEND)) | if self.playing && !self.paused { ST_PLAY } else { 0 } | if self.paused { ST_PAUSE } else { 0 } | (t & (ST_TBUSY | ST_TREADY))
             }
             1 => {
+                if self.thumb.getting() {
+                    return self.thumb.get_byte();
+                }
                 if self.txtm {
                     return if self.txt_pos < self.txt_n {
                         self.txt_pos += 1;
@@ -1737,6 +1864,7 @@ impl MmVid {
     /// 프레임 끝마다: 소리 먹이기·영상 갱신 (9.0.23 `mmvid_tick`)
     pub fn tick(&mut self, dev: &mut VidDev<'_, '_>) {
         if !self.opened {
+            self.thumb.step(dev); // 재생 중이 아닐 때만: 영상 썸네일을 한 단계 (쉬는 중이면 엔진에 남은 것만 되돌림)
             return;
         }
         if self.mp4 {
@@ -1747,13 +1875,19 @@ impl MmVid {
         if pos >= self.frames {
             pos = if self.frames != 0 { self.frames - 1 } else { 0 };
         }
+        let mut feed_late = false;
         if self.playing && !self.paused {
             let mut k = 0;
             while k < FEED_MAX && self.feed < self.frames && self.feed < pos + AHEAD && dev.snd.as_deref().is_some_and(|s| FIFO_SIZE as u32 - 1 - s.fifo_len() > 8192) {
-                if !self.feed_one(dev) {
-                    break;
+                match self.feed_one(dev) {
+                    Some(true) => k += 1,
+                    Some(false) => break,
+                    None => {
+                        feed_late = true; // 아직 안 옴 — 이번엔 접고 다음 프레임에 이어서
+                        self.late_feeds += 1;
+                        break;
+                    }
                 }
-                k += 1;
             }
             self.snd_start_if_ready(dev);
         }
@@ -1761,8 +1895,20 @@ impl MmVid {
             self.shown = -1; // 표시줄에 보이는 것이 바뀜
         }
         let want = if self.playing { pos as i32 } else if self.shown < 0 { 0 } else { self.shown };
-        if want != self.shown && !self.draw(dev, want as u32) {
-            self.status |= ST_ERR;
+        if want == self.shown {
+            self.rd_key = NO_FRAME; // 보일 프레임이 이미 보이는 것이 되었으면(뒤로 찾기 등) 걸려 있던 읽기 표시를 풀어 끝 판정이 미뤄지지 않게
+            self.rd_done = 0;
+        } else {
+            // 소리가 먼저: 소리 조각이 아직 안 왔고 먹여 둔 것도 얼마 안 남았으면 이번엔 화면을 건너뛴다 (읽기 순서를 소리에 양보, 화면은 한두 프레임 낡을 뿐)
+            if feed_late && self.feed < pos + AHEAD / 3 {
+                self.sound_first += 1;
+            } else {
+                match self.draw_try(dev, want as u32, true) {
+                    Some(true) => {}
+                    Some(false) => self.status |= ST_ERR,
+                    None => self.late_draws += 1, // 화면 읽기가 아직 — 다음 프레임에 다시 (그때의 위치 프레임으로)
+                }
+            }
         }
         if self.playing && !self.paused && self.snd_started {
             // 끝: 소리를 다 먹였고 위치가 더 안 감 (끝 프레임들은 소리 길이 0 이라 위치가 끝까지 안 가기도 함)
@@ -1772,7 +1918,8 @@ impl MmVid {
                 self.stall = 0;
                 self.last_pos = pos;
             }
-            if self.feed >= self.frames && (Self::snd_position(dev) + 1 >= self.frames || self.stall >= 20) {
+            // 화면 읽기가 아직 걸려 있으면 끝 프레임을 그릴 때까지 끝내기를 미룸 (바로 읽을 때는 같은 틱에 그리고 끝났음)
+            if self.feed >= self.frames && self.rd_key == NO_FRAME && (Self::snd_position(dev) + 1 >= self.frames || self.stall >= 20) {
                 Self::snd_cmd(dev, 0x04, 0);
                 self.playing = false;
                 self.snd_started = false;

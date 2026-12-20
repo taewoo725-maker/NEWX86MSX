@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-19
+// made in Kim.T.W. 수정일 : 2026-12-20
 // 만든 파일 — rust/tools/lang/mklang.py 가 tools/lang/strings.txt 와 9.0.23 kernel/lang.h·lang2.h 로 만든다. 고치지 말 것.
 // 칸 차례 = 9.0.23 언어 번호 (0 한국어 · 1 영어 · 2 일본어 · 3 독 · 4 프 · 5 스페인 · 6 스웨덴 · 7 러 · 8 포르투갈(브) · 9 에스토니아), 빈 칸 = 영어로.
 
@@ -78,8 +78,6 @@ pub enum S {
     KmNotSent,
     SysTitle,
     SysHelp,
-    SysHelpDiag,
-    SysSave,
     StLoaded,
     StLoadedPart,
     StEmpty,
@@ -255,6 +253,9 @@ pub enum S {
     VsrcAuto,  // 9.0.23 S_VSRC_AUTO
     VsrcBlend,  // 9.0.23 S_VSRC_BLEND
     VsrcSide,  // 9.0.23 S_VSRC_SIDE
+    VdpKind,
+    VdpMachine,
+    VdpRestart,
     MbInputDev,  // 9.0.23 S_INPUT_DEV
     MbHelpMenu,  // 9.0.23 S_HELP_MENU
     MbMSystem,  // 9.0.23 S_M_SYSTEM
@@ -751,6 +752,7 @@ pub enum S {
     NwWiredHint,
     NwSwNow,
     NwNeedCart,
+    NwNetDup,
     NwWifiTitle,
     NwWifiSearching,
     NwWifiSearchingShort,
@@ -1018,7 +1020,7 @@ pub enum S {
     HtTrouble,  // 9.0.23 S_HT_TROUBLE
 }
 
-pub const N: usize = 1005;
+pub const N: usize = 1007;
 
 pub static TAB: [[&str; LANGS]; N] = [
     ["계속", "Resume", "続ける", "", "", "", "", "", "", ""],
@@ -1088,8 +1090,6 @@ pub static TAB: [[&str; LANGS]; N] = [
     ["(안 보냄)", "(not sent)", "(送らない)", "", "", "", "", "", "", ""],
     ["시스템 보기 (진단)", "System view (diagnostics)", "システム表示 (診断)", "", "", "", "", "", "", ""],
     ["Up/Down 줄, Left/Right 쪽 넘기기, Esc 닫기", "Up/Down row, Left/Right page, Esc close", "Up/Down 行、Left/Right ページ、Esc 閉じる", "", "", "", "", "", "", ""],
-    ["Up/Down 줄, Left/Right 쪽 넘기기, 첫 줄에서 Enter = 진단 저장, Esc 닫기", "Up/Down row, Left/Right page, Enter on the first row = save diagnostics, Esc close", "Up/Down 行、Left/Right ページ、先頭行で Enter = 診断を保存、Esc 閉じる", "", "", "", "", "", "", ""],
-    ["진단 저장 (LOG 폴더)", "Save diagnostics (LOG folder)", "診断を保存 (LOG フォルダ)", "", "", "", "", "", "", ""],
     ["불러옴", "Loaded", "読み込みました", "", "", "", "", "", "", ""],
     ["불러옴 (일부 장치는 건너뜀)", "Loaded (some devices skipped)", "読み込みました (一部の装置はそのまま)", "", "", "", "", "", "", ""],
     ["빈 슬롯", "Empty slot", "空きスロット", "", "", "", "", "", "", ""],
@@ -1265,6 +1265,9 @@ pub static TAB: [[&str; LANGS]; N] = [
     ["자동", "Auto", "自動", "", "", "", "", "", "", ""],
     ["겹치기 (V9990 위에 MSX)", "Overlay (V9990 over MSX)", "重ねる (MSXの上にV9990)", "", "", "", "", "", "", ""],
     ["나란히 (MSX · V9990)", "Side by side (MSX · V9990)", "並べる (MSX · V9990)", "", "", "", "", "", "", ""],
+    ["VDP 종류", "VDP type", "VDPの種類", "", "", "", "", "", "", ""],
+    ["기종 VDP", "Machine VDP", "機種のVDP", "", "", "", "", "", "", ""],
+    ["VDP 종류를 바꿨습니다 - 기종을 다시 시작합니다", "VDP type changed - restarting the machine", "VDPの種類を変更しました - マシンを再起動します", "", "", "", "", "", "", ""],
     ["입력장치", "Input Devices", "入力デバイス", "", "", "", "", "", "", ""],
     ["도움말...", "Help...", "ヘルプ...", "", "", "", "", "", "", ""],
     ["시스템", "System", "システム", "", "", "", "", "", "", ""],
@@ -1761,6 +1764,7 @@ pub static TAB: [[&str; LANGS]; N] = [
     ["이 시작에는 유선 드라이버가 없어 다음 시작부터 반영됩니다 (설정에 저장)", "No wired driver in this run - applies from the next start (saved in the settings)", "この起動には有線ドライバーがないため次回起動から反映されます (設定に保存)", "", "", "", "", "", "", ""],
     ["바로 적용했습니다", "Applied now", "すぐに反映しました", "", "", "", "", "", "", ""],
     ["네트워크 카트리지를 꽂을 빈 슬롯이 없습니다", "No free slot for the network cartridge", "ネットワークカートリッジを挿す空きスロットがありません", "", "", "", "", "", "", ""],
+    ["네트워크 카트리지는 하나만 쓸 수 있어 뒤의 것을 뺐습니다", "Only one network cartridge is used - the extra one was removed", "ネットワークカートリッジは1つだけ使うため、余分な方を外しました", "", "", "", "", "", "", ""],
     ["무선 네트워크", "Wireless network", "無線ネットワーク", "", "", "", "", "", "", ""],
     ["무선 네트워크 - 찾는 중... (목록이 채워집니다)", "Wireless networks - searching... (list fills in)", "無線ネットワーク - 検索中... (一覧に追加されます)", "", "", "", "", "", "", ""],
     ["찾는 중...", "Searching...", "検索中...", "", "", "", "", "", "", ""],
@@ -2041,5 +2045,5 @@ pub static HELP_TEXT: [[&str; 2]; HELP_N] = [
     ["- PC 키보드가 그대로 MSX 키보드가 됩니다.\n- 키 하나를 다른 PC 키로 바꾸려면 도구 > 키 편집기에서 MSX 키를 고르고 [Enter], 이어서 쓸 PC 키를 누릅니다. 되돌리기는 [Del] 입니다.\n- 도구 > 입력장치에서 조이스틱 포트 1, 2 에 무엇을 연결할지 정합니다.", "- The PC keyboard simply becomes the MSX keyboard.\n- To change one key to another PC key, choose the MSX key in Tools > Key editor, press [Enter], then press the PC key to use. [Del] restores the default.\n- In Tools > Input devices, choose what is connected to joystick ports 1 and 2."],
     ["- [LCtrl]+[F9] 로 지금 상태를 바로 저장하고, [LAlt]+[F9] 로 불러옵니다. 파일 메뉴에도 있습니다.\n- 저장 파일에는 기계 상태만 들어갑니다. 롬과 디스크 파일은 들어 있지 않으니, 불러올 때는 저장할 때와 같은 기종, 카트리지, 디스크가 필요합니다.", "- [LCtrl]+[F9] saves the current state at once and [LAlt]+[F9] loads it. They are in the File menu too.\n- A saved state holds only the machine state, not the ROM and disk files. To load it you need the same machine, cartridges and disks as when you saved."],
     ["- 도구 > 단축키 편집기에서 단축키를 보고 바꿀 수 있습니다.\n\n# 자주 쓰는 키\n- [F10] 메뉴, [Pause] 일시 정지.\n- [LAlt]+[F2] 하드 리셋, [LCtrl]+[F2] 소프트 리셋.\n- [F6] 카트리지 슬롯 창, [F7] 디스크 창, [F8] 카세트 창.\n- [LCtrl]+[F7] 디스크 A, [LAlt]+[F7] 디스크 B 를 다음 디스크로.\n- [F9] MIDI 전면창, [F11] 파일 관리자.\n- [LShift]+[F12] 누르는 동안 최대 속도, [RShift]+[F12] 보통 속도.\n- [LCtrl]+[F9] 상태 바로 저장, [LAlt]+[F9] 바로 불러오기.\n- [F12] 믹서, [LCtrl]+[F12] MIDI 믹서.\n- [PrtSc] 화면 저장, [LShift]+[PrtSc] 녹화.", "- In Tools > Shortcut editor you can see and change the shortcuts.\n\n# Common keys\n- [F10] menu, [Pause] pause.\n- [LAlt]+[F2] hard reset, [LCtrl]+[F2] soft reset.\n- [F6] cartridge slots, [F7] disks, [F8] cassette.\n- [LCtrl]+[F7] next disk in drive A, [LAlt]+[F7] in drive B.\n- [F9] MIDI front panel, [F11] file manager.\n- Hold [LShift]+[F12] for full speed, [RShift]+[F12] for normal speed.\n- [LCtrl]+[F9] quick save, [LAlt]+[F9] quick load.\n- [F12] mixer, [LCtrl]+[F12] MIDI mixer.\n- [PrtSc] screenshot, [LShift]+[PrtSc] record video."],
-    ["- 소리가 끊기면: 도움말 > 시스템 > 시스템 보기에서 끊긴 횟수를 확인하세요.\n- USB가 안 보이면: 같은 USB 컨트롤러에 다른 USB 장치가 꽂혀 있는지 보세요.\n- 상태를 못 불러오면: 저장했을 때와 같은 기종, 카트리지, 디스크로 켜져 있는지 보세요.\n- 그래도 안 되면: USB의 LOG 폴더 내용을 알려 주세요.", "- Sound breaks up: check the dropout count in Help > System > System view.\n- The USB is not seen: check whether other USB devices are plugged into the same USB controller.\n- A state will not load: check that the same machine, cartridges and disks as when you saved are in place.\n- Still stuck: send the contents of the LOG folder on the USB."],
+    ["- 소리가 끊기면: 도움말 > 시스템 > 시스템 보기에서 끊긴 횟수를 확인하세요.\n- USB가 안 보이면: 같은 USB 컨트롤러에 다른 USB 장치가 꽂혀 있는지 보세요.\n- 상태를 못 불러오면: 저장했을 때와 같은 기종, 카트리지, 디스크로 켜져 있는지 보세요.\n- 그래도 안 되면: 쓰는 PC 이름과 어떤 일이 일어나는지 알려 주세요.", "- Sound breaks up: check the dropout count in Help > System > System view.\n- The USB is not seen: check whether other USB devices are plugged into the same USB controller.\n- A state will not load: check that the same machine, cartridges and disks as when you saved are in place.\n- Still stuck: tell us your PC model and what happens."],
 ];

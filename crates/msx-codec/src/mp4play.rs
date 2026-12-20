@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-07
+// made in Kim.T.W. 수정일 : 2026-12-21
 //! MP4 재생기 (9.0.23 `mp4play.c` 의 영상 쪽): 표 읽기(샘플 크기·위치·시각·키프레임) → H.264 해독([`H264Dec`] 로 부름) → MSX 비트맵([`crate::mp4conv`]).
 //! 열기·찾기·프레임 고르기(1초 넘게 뒤처지면 키프레임으로 건너뜀, 최대 fps 제한)를 9.0.23 과 같은 규칙으로 옮겼다.
 //! H.264 해독기는 이 모듈이 모른다: Baseline 은 `h264bsd` 이식([`H264Dec`] 구현), Main/High 는 OpenH264 이식([`crate::oh264`])을 [`H264Dec`] 의 `open_oh` 계열 메서드로 부른다
@@ -15,6 +15,85 @@ use crate::mp4info::{self, MP4E_NONE, MP4E_PROFILE, MP4E_READ, MP4E_SCREEN, MP4E
 pub const MAXSMP: u32 = 2 << 20;
 /// 고정 표 용량 (샘플 수)
 pub const MAXS: usize = 262_144;
+/// `decode_sample` 이 "읽기가 아직" 으로 돌려주는 값 (`soft_read` 가 켜졌을 때만)
+const SOFT_WAIT: i32 = -2;
+
+/// 읽기 기억의 덩어리 크기·칸 수: 한 덩어리 32 KiB × 64칸 = 2 MiB (= [`MAXSMP`], 샘플 읽기 칸을 열기 동안 빌려 씀)
+pub const MEMO_CHUNK: usize = 32 << 10;
+pub const MEMO_SLOTS: usize = 64;
+
+/// 열기 읽기를 기억하는 표 (썸네일: 기다리지 않는 읽기가 한 번에 안 와서 열기를 처음부터 다시 부를 때, 이미 받은 덩어리를 다시 안 받게).
+/// 덩어리 번호 `c`(= 파일 위치 / 32 KiB)는 칸 `c % 64` 에 들어가며 `tags[칸] = c + 1` (0 = 빔). 받은 자료는 [`Player::open_memo`] 가 빌려 주는 샘플 읽기 칸에 있다.
+#[derive(Clone, Debug)]
+pub struct Memo {
+    pub tags: [u32; MEMO_SLOTS],
+}
+
+impl Memo {
+    pub const fn new() -> Self {
+        Self { tags: [0; MEMO_SLOTS] }
+    }
+
+    /// 모두 비움 (열기를 마쳤거나 새 요청: 빌린 칸을 해독이 다시 쓰므로)
+    pub fn clear(&mut self) {
+        self.tags = [0; MEMO_SLOTS];
+    }
+}
+
+impl Default for Memo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// `inner` 읽기를 덩어리로 받아 `arena` 에 기억하며 답하는 읽기 (결과 바이트는 `inner` 를 곧장 부를 때와 같다)
+struct MemoRd<'a> {
+    inner: &'a mut dyn Mp4Read,
+    arena: &'a mut [u8],
+    memo: &'a mut Memo,
+    fsize: u32,
+}
+
+impl Mp4Read for MemoRd<'_> {
+    fn read(&mut self, off: u32, buf: &mut [u8]) -> bool {
+        if buf.is_empty() {
+            return true;
+        }
+        let end = u64::from(off) + buf.len() as u64;
+        if end > u64::from(self.fsize) {
+            return false;
+        }
+        if buf.len() > MEMO_CHUNK * (MEMO_SLOTS - 1) {
+            return self.inner.read(off, buf);
+        }
+        let mut pos = u64::from(off);
+        let mut got = 0usize;
+        while pos < end {
+            let c = (pos / MEMO_CHUNK as u64) as u32;
+            let slot = c as usize % MEMO_SLOTS;
+            let base = slot * MEMO_CHUNK;
+            if self.memo.tags[slot] != c + 1 {
+                self.memo.tags[slot] = 0;
+                let cstart = c * MEMO_CHUNK as u32;
+                let clen = (self.fsize - cstart).min(MEMO_CHUNK as u32) as usize;
+                if !self.inner.read(cstart, &mut self.arena[base..base + clen]) {
+                    return false;
+                }
+                self.memo.tags[slot] = c + 1;
+            }
+            let from = (pos % MEMO_CHUNK as u64) as usize;
+            let n = (MEMO_CHUNK - from).min((end - pos) as usize);
+            buf[got..got + n].copy_from_slice(&self.arena[base + from..base + from + n]);
+            got += n;
+            pos += n as u64;
+        }
+        true
+    }
+
+    fn now_ms(&mut self) -> Option<u32> {
+        self.inner.now_ms()
+    }
+}
 
 /// 해독기 한 걸음의 결과 (h264bsd `H264BSD_*` 중 이 모듈이 가리는 것)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,6 +260,10 @@ pub struct Player<'a, D: H264Dec> {
     skip_nonref: bool,
     /// 마지막으로 나온 그림의 샘플 번호 (`P.pic_sample`)
     pic_sample: u32,
+    /// 썸네일(X86MM 31h)용: 샘플 읽기가 안 오면(기다리지 않는 읽기) 그 샘플을 건너뛰지 않고 `frame` 이 거기서 멈춰 다음 부름에 이어 읽음 (기본 꺼짐 — 재생은 읽기 실패 = 끝)
+    soft_read: bool,
+    /// `open_memo` 가 여는 동안만 켬: 열기 끝의 "첫 키프레임을 해독해 보기"를 건너뜀 (해독은 썸네일의 `frame` 몫 — 샘플 읽기 칸을 기억 칸으로 빌려 쓰는 동안 샘플을 읽지 않으려고)
+    light_open: bool,
 }
 
 impl<'a, D: H264Dec> Player<'a, D> {
@@ -219,6 +302,8 @@ impl<'a, D: H264Dec> Player<'a, D> {
             skipped: 0,
             skip_nonref: false,
             pic_sample: 0,
+            soft_read: false,
+            light_open: false,
         }
     }
 
@@ -230,6 +315,11 @@ impl<'a, D: H264Dec> Player<'a, D> {
     /// 참조 안 되는 프레임의 해독 건너뛰기를 켜고 끔 (9.0.23 `mp4p_skip_nonref`, ini `Mp4SkipNonRef`; Main/High 에서만 쓰임)
     pub fn set_skip_nonref(&mut self, on: bool) {
         self.skip_nonref = on;
+    }
+
+    /// 썸네일용 "읽기가 안 오면 멈춰 두기"를 켜고 끔 ([`Player::soft_read`] 필드 설명). 닫아도 안 지워지므로 쓴 쪽이 끝에서 `false` 로 되돌린다
+    pub fn set_soft_read(&mut self, on: bool) {
+        self.soft_read = on;
     }
 
     /// 해독을 건너뛴 프레임 수 (9.0.23 `mp4p_skipped`)
@@ -269,6 +359,57 @@ impl<'a, D: H264Dec> Player<'a, D> {
     pub fn why(&self) -> i32 {
         self.why
     }
+
+    /// 마지막 해독 그림의 밝기 면(Y)만 `w`×`h` 점으로 줄여 `dst`(점마다 1바이트, 줄 우선, `w*h` 바이트 이상)에 쓴다 — 영상 썸네일용(X86MM 31h THUMB). 색 계산·화면 변환은 하지 않는다.
+    /// 줄이기는 칸마다 원본 점들의 평균(상자 필터, 정수). `letterbox` 가 거짓이면 장면 전체를 늘려 채우고, 참이면 점이 가로 16:9 로 보인다고 보고(112×32) 원본 비율을 지켜 가운데에 놓고 남는 위·아래/좌·우는 0(검정).
+    /// 돌려줌: 그림 영역의 줄 범위 `(첫 줄, 끝 줄 다음)` — 레터박스가 아니면 `(0, h)`. 그림이 아직 없으면 `None`
+    pub fn luma_thumb(&self, dst: &mut [u8], w: u32, h: u32, letterbox: bool) -> Option<(u32, u32)> {
+        if !self.yuv_ok || self.cw == 0 || self.ch == 0 || w == 0 || h == 0 || dst.len() < (w * h) as usize {
+            return None;
+        }
+        let yuv: &[u8] = if self.mj { &*self.b.nal } else { self.dec.picture() };
+        let pic = Pic { yuv, mbw: self.mbw, mbh: self.mbh, cw: self.cw, ch: self.ch, cl: self.cl, ct: self.ct };
+        Some(luma_box(&pic, dst, w, h, letterbox))
+    }
+}
+
+/// [`Player::luma_thumb`] 의 몸통 (시험이 가짜 그림으로 직접 부름). `p.cw`·`p.ch` ≥ 1, `dst` ≥ `w*h`
+pub(crate) fn luma_box(p: &Pic<'_>, dst: &mut [u8], w: u32, h: u32, letterbox: bool) -> (u32, u32) {
+    let (sw, sh) = (u64::from(p.cw), u64::from(p.ch));
+    let (mut tw, mut th) = (w, h);
+    if letterbox {
+        // 점 가로세로비를 보정한 16:9 칸에 원본 비율로 맞춤
+        if 9 * sw >= 16 * sh {
+            th = (u64::from(h) * 16 * sh / (9 * sw)) as u32;
+        } else {
+            tw = (u64::from(w) * 9 * sw / (16 * sh)) as u32;
+        }
+        tw = tw.clamp(1, w);
+        th = th.clamp(1, h);
+    }
+    let (ox, oy) = ((w - tw) / 2, (h - th) / 2);
+    dst[..(w * h) as usize].fill(0);
+    let y_len = (p.mbw * p.mbh) as usize;
+    let rows = if letterbox { (oy, oy + th) } else { (0, h) };
+    for y in 0..th {
+        let sy0 = p.ct + (u64::from(y) * sh / u64::from(th)) as u32;
+        let sy1 = (p.ct + (u64::from(y + 1) * sh).div_ceil(u64::from(th)) as u32).clamp(sy0 + 1, p.ct + p.ch);
+        for x in 0..tw {
+            let sx0 = p.cl + (u64::from(x) * sw / u64::from(tw)) as u32;
+            let sx1 = (p.cl + (u64::from(x + 1) * sw).div_ceil(u64::from(tw)) as u32).clamp(sx0 + 1, p.cl + p.cw);
+            let (mut acc, mut n) = (0u32, 0u32);
+            for sy in sy0..sy1.min(p.mbh) {
+                let base = (sy * p.mbw) as usize;
+                let row = p.yuv.get(base + sx0 as usize..base + (sx1.min(p.mbw)) as usize).filter(|_| base < y_len);
+                if let Some(r) = row {
+                    acc += r.iter().map(|&v| u32::from(v)).sum::<u32>();
+                    n += r.len() as u32;
+                }
+            }
+            dst[((oy + y) * w + ox + x) as usize] = if n != 0 { (acc / n) as u8 } else { 0 };
+        }
+    }
+    rows
 }
 
 pub(crate) use rgb32_body::rgb32_pic_par;
@@ -710,8 +851,11 @@ impl<D: H264Dec> Player<'_, D> {
             return 0;
         }
         let off = self.b.off[i as usize];
-        if !self.rdb(off, sz as usize) || !rd.read(off, &mut self.b.sbuf[..sz as usize]) {
+        if !self.rdb(off, sz as usize) {
             return -1;
+        }
+        if !rd.read(off, &mut self.b.sbuf[..sz as usize]) {
+            return if self.soft_read { SOFT_WAIT } else { -1 };
         }
         if self.mj {
             return self.avi_decode(i, sz);
@@ -769,6 +913,23 @@ impl<D: H264Dec> Player<'_, D> {
             self.pic_sample = i;
         }
         i32::from(pic)
+    }
+
+    /// [`Player::open`] 과 같되 읽기를 덩어리째 `memo` 에 기억해, `rd` 가 한 번에 못 주고 `false` 를 돌려줘 열기가 실패해도 **같은 호출을 다시 하면 이미 받은 덩어리는 `rd` 를 안 부르고** 이어진다 (썸네일).
+    /// 기억 자료는 샘플 읽기 칸(`sbuf`)을 열기 동안만 빌려 쓴다 — 그래서 이 열기는 끝의 "첫 키프레임 해독해 보기"를 하지 않는다(해독은 `frame` 몫이며, 이 크기·프로파일 거름은 그때 그림이 안 나오는 것으로 나타남). 칸이 [`MAXSMP`] 보다 작으면 기억 없이 그냥 연다. 열기가 끝나면(성공이든 실패든 호출 쪽이 정함) `memo.clear()` 해야 한다
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_memo(&mut self, rd: &mut dyn Mp4Read, memo: &mut Memo, fsize: u32, scr: i32, lines: i32, fit: i32, dither: i32, maxfps: i32) -> u8 {
+        // 칸이 작으면 빌리지 않는다 (빌리면 `open` 이 빈 칸으로 해독하다 터짐)
+        if self.b.sbuf.len() < MEMO_CHUNK * MEMO_SLOTS {
+            return self.open(rd, fsize, scr, lines, fit, dither, maxfps);
+        }
+        let arena = core::mem::take(&mut self.b.sbuf);
+        let mut m = MemoRd { inner: rd, arena: &mut *arena, memo, fsize };
+        self.light_open = true;
+        let e = self.open(&mut m, fsize, scr, lines, fit, dither, maxfps);
+        self.light_open = false;
+        self.b.sbuf = arena;
+        e
     }
 
     /// 영상을 연다: `scr` 5·6·7·8·12, `lines` 192/212, `fit` 0 채움·1 비율 유지·2 늘림, `dither` 0~100, `maxfps` 0 = 원본 (9.0.23 `mp4p_open`). 성공 [`MP4E_NONE`]
@@ -874,6 +1035,16 @@ impl<D: H264Dec> Player<'_, D> {
         }
         self.open = true;
         self.cur = 0;
+        if self.light_open {
+            self.have_pic = false;
+            self.lag_ms = 0;
+            self.dropped = 0;
+            self.skipped = 0;
+            self.later_in_window = false;
+            self.shown_ms = 0;
+            self.ended = false;
+            return MP4E_NONE;
+        }
         // 첫 키프레임을 해독해 보아 이 프로파일(CABAC 등)을 거른다
         let r = self.decode_sample(rd, 0);
         if self.oh {
@@ -960,6 +1131,13 @@ impl<D: H264Dec> Player<'_, D> {
         self.mj = true;
         self.open = true;
         self.cur = 0;
+        if self.light_open {
+            self.have_pic = false;
+            self.dropped = 0;
+            self.shown_ms = 0;
+            self.ended = false;
+            return MP4E_NONE;
+        }
         let mut r = self.decode_sample(rd, 0);
         let mut k = 1;
         while r <= 0 && k < self.n && k < 8 {
@@ -1061,6 +1239,9 @@ impl<D: H264Dec> Player<'_, D> {
             // 이 샘플이 이번 호출의 마지막이 아니면 건너뛸 수 있음
             self.later_in_window = self.cur + 1 < self.n && self.b.dts[self.cur as usize + 1] <= t_ms.wrapping_add(self.lag_ms);
             let r = self.decode_sample(rd, self.cur);
+            if r == SOFT_WAIT {
+                return 0; // 썸네일: 이 샘플의 읽기가 아직 — `cur`·이미 나온 그림(`have_pic`)을 그대로 두고 바로 돌아가 다음 부름에 이어서 (그래야 바로 읽을 때와 같은 그림이 나옴)
+            }
             self.cur += 1;
             if r < 0 {
                 self.ended = true;

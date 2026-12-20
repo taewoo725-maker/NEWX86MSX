@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-19
+// made in Kim.T.W. 수정일 : 2026-12-20
 //! 설정 파일: USB 루트의 `x86msx.ini` (9.0.23 과 같은 파일) — 시험용 표식 파일(`MACHINE.TXT`·`USBIO.TXT`·`DISKWRITE.TXT`·`MOUSE.TXT`)을 대신한다.
 //!
 //! 꼴은 9.0.23 `x86msx.ini` 와 같다(`fe.c ini_parse_lines`): `키=값` 한 줄에 하나, `;` 로 시작하면 주석, `[구역]` 줄은 무시,
@@ -268,8 +268,9 @@ pub struct Settings {
     /// `Cart<n>Special=` (n = 1~8) 값 그대로 (특수 카트리지 표 `msx_core::spcat` 로 꽂는 일반 종류 — RAM·MegaRAM·FM-PAC·PAC·SCC·SCC-I·Ese·MFR·플래시·MSX-DOS2·IDE·FS-CA1 …. 위의 장치별 필드가 따로 다루는 번호도 같이 들어 있음).
     /// 9.0.23 처럼 읽기만 하고 쓰지 않는다: 부팅 때 0 으로 비우고 기종별 기록(`Env<n>` 의 special)에서만 다시 꽂는다 ([`Settings::apply_env`])
     pub cart_special: [Option<u8>; crate::envrec::SLOTS],
-    /// V9968 (MSX2++ VDP) 로 본체 VDP 를 바꿈 — 내장형이라 슬롯을 안 씀 (9.0.23 `Cart<n>Special=171`(종류 71) 을 읽으면 켜짐, P5)
-    pub v9968: Option<bool>,
+    /// VDP 종류 (`VdpKind=`, 0 자동 · 1 V9968 · 2 기종 VDP — 옵션>화면, x86msx.ini 전체 공통, 없으면 0). 자동 = 기종 VDP 가 TMS 계열이면 원래대로, 아니면 V9968.
+    /// 옛 V9968 카트리지(종류 71, `Cart<n>Special=171`)는 없어졌고 그 값은 읽어도 무시한다
+    pub vdp_kind: Option<u8>,
     /// FM Towns 음원 (YM2612 + RF5C68, MSX 포트 18h~1Dh) — 9.0.23 설정 키 `SwFMTowns` (0 따름·1 끔·2 켬, 켬일 때만 장치가 붙음). 슬롯 안 씀
     pub fm_towns: Option<u8>,
     /// 소리 탭의 장치 스위치 (9.0.23 `snd_sw_ovr`: 0 따름·1 끔·2 켬) — 키 [`SW_KEYS`], 차례 = `msx::SndDev::ALL`
@@ -456,8 +457,8 @@ pub struct Settings {
 // `spcat::setting_of_kind`(9.0.23 `sp_code`: 0 → 64, 1 → 65, 그 밖 100 + kind)로 쓰고 `spcat::kind_from_setting`(9.0.23 `special_kind`)로 읽는다.
 /// Sunrise GFX9000 (V9990) — 설정 값 158
 pub const GFX9000_KIND: i32 = 58;
-/// V9968 롬팩 (우리는 슬롯 없이 내장형) — 설정 값 171
-pub const V9968_KIND: i32 = 71;
+/// 없앤 V9968 롬팩(종류 71, 설정 값 171) — 이제 무시한다 ([`Settings::apply_special`] 이 칸 값을 저장하지 않음)
+const OLD_V9968_SETTING: i64 = 171;
 /// SuperSoniqs Makoto (YM2608) — 설정 값 176
 pub const MAKOTO_KIND: i32 = 76;
 /// Dual MSX PSG — 설정 값 175
@@ -503,26 +504,35 @@ pub const fn special_code(kind: i32) -> u8 {
 /// 시작 때 네트워크 카트리지를 어떻게 켤지 ([`Settings::net_plan`] — 9.0.23 `fe_net.inc` 의 유선/무선 카트리지·스위치 규칙)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NetPlan {
-    /// 유선 X86Ethernet([`NET_ETH_KIND`])가 꽂힌 슬롯 (마스터님 결정 2026-11-28 2-4: 유선·무선을 두 슬롯에 함께 꽂을 수 있음 — 슬롯 어디든)
-    pub wired_slot: Option<usize>,
-    /// 무선 x86wifi([`NET_WIFI_KIND`])가 꽂힌 슬롯
-    pub wifi_slot: Option<usize>,
+    /// 합친 네트워크 카트리지("X86 네트워크")가 꽂힌 슬롯 — **한 슬롯뿐** (2026-12-20 마스터님 결정: 유선 159·무선 168 을 한 카트리지로 합침, 슬롯 어디든).
+    /// 설정에 159·168 이 둘 다 있으면 먼저 나온 슬롯 하나만 쓰고 나머지는 비운다 ([`NetPlan::dropped`])
+    pub slot: Option<usize>,
+    /// 설정에서 읽은 값의 종류 ([`NET_ETH_KIND`] 또는 [`NET_WIFI_KIND`]) — 동작은 가르지 않고, 다시 쓸 때 읽은 값 그대로 쓰려고 기억함 (`slot` 이 없으면 뜻 없음)
+    pub kind: i32,
     /// 유선·무선 스위치 (9.0.23 `net_wired_on`·`net_wifi_on`)
     pub wired_on: bool,
     pub wifi_on: bool,
-    /// 예전 판 설정(X86Network 하나로 유선·무선 겸용, 무선만 켬)이라 유선 카트리지를 x86wifi 로 바꿨음 — 설정을 다시 저장해야 함
-    pub migrated: bool,
+    /// 설정에 네트워크 카트리지가 둘 이상이라 뒤의 것을 비웠음 (부팅 로그에 알림 한 줄)
+    pub dropped: bool,
+    /// 슬롯마다 설정에 적힌 네트워크 값의 종류(59·68, 없으면 −1) — 첫 슬롯이 이미 롬으로 막혔을 때 다음 슬롯으로 넘어가려고 ([`NetPlan::insert_slot`])
+    pub cand: [i16; crate::envrec::SLOTS],
 }
 
 impl NetPlan {
-    /// 네트워크 카트리지가 하나라도 꽂히는가
+    /// 네트워크 카트리지가 꽂히는가
     pub fn any(&self) -> bool {
-        self.wired_slot.is_some() || self.wifi_slot.is_some()
+        self.slot.is_some()
     }
 
-    /// 네트워크를 돌리는가 (9.0.23 `fe_net_cart_present`: 그 카트리지가 있고 그 쪽 스위치가 켜져 있을 때). 실제로 켜지는지는 거기에 그 드라이버가 동작하는지까지 더해 정한다 (`cartctl::net_on_slot`)
+    /// 실제로 꽂을 슬롯: 설정의 네트워크 슬롯 가운데 **꽂을 수 있는 첫 것** (슬롯 A 에 이미 롬을 골랐으면(`rom_in_a`) A 는 건너뛰고 다음 슬롯, 점검 2026-12-20).
+    /// 돌려준 슬롯의 종류는 `cand[슬롯]`
+    pub fn insert_slot(&self, rom_in_a: bool) -> Option<usize> {
+        (0..self.cand.len()).find(|&n| self.cand[n] >= 0 && !(n == 0 && rom_in_a))
+    }
+
+    /// 네트워크를 돌리는가 (카트리지가 있고 어느 스위치든 켜져 있을 때). 실제로 켜지는지는 거기에 그 드라이버가 동작하는지까지 더해 정한다 (`cartctl::net_boot_mode`)
     pub fn active(&self) -> bool {
-        (self.wired_slot.is_some() && self.wired_on) || (self.wifi_slot.is_some() && self.wifi_on)
+        self.slot.is_some() && (self.wired_on || self.wifi_on)
     }
 
     /// 시작 때 네트워크 호스트(드라이버)를 켤 것인가: **늘 켠다** (마스터님 결정 2026-11-29 — 스위치와 상관없이 IO 코어 시작 때 랜카드(유선·무선)가 있으면 미리 켜서,
@@ -535,20 +545,6 @@ impl NetPlan {
     pub fn wifi_wanted(&self) -> bool {
         true
     }
-
-    /// 9.0.23 `net_tick` 첫 틱의 옮기기: 유선 카트리지만 있고 무선만 켜져 있으며 무선 어댑터가 있으면 그 카트리지를 x86wifi 로 바꾼다
-    pub fn migrate(mut self, has_wifi: bool) -> Self {
-        if self.may_migrate() && has_wifi {
-            self.wifi_slot = self.wired_slot.take();
-            self.migrated = true;
-        }
-        self
-    }
-
-    /// 옮기기 후보인가 ([`NetPlan::migrate`] 가 어댑터만 있으면 바꿈) — 무선 펌웨어를 읽어 볼지 정할 때
-    pub fn may_migrate(&self) -> bool {
-        self.wired_slot.is_some() && self.wifi_slot.is_none() && self.wifi_on && !self.wired_on
-    }
 }
 
 /// 설정 값 → 종류 (9.0.23 `special_kind`, 숫자가 아니면 `None`, 꽂지 않는 값은 `Some(-1)`)
@@ -559,13 +555,12 @@ fn special_kind_of(x: Option<i64>) -> Option<i32> {
 impl Settings {
     /// 슬롯 `n` 의 특수 카트리지 설정 값을 읽어 넣는다 (`Cart<n+1>Special=` 한 줄과 같은 효과 — 장치별 필드가 슬롯 A(`n` = 0)·슬롯 B(1)의 값을 따라 바뀜)
     pub fn apply_special(&mut self, n: usize, v: Option<i64>) {
+        // 없앤 V9968 롬팩(171, 옛 R 판 71)은 칸에 저장하지 않는다 — 한 번 읽고 다시 쓰면 그 줄이 사라진다
+        let v = v.filter(|&x| x != OLD_V9968_SETTING && x != 71);
         if let Some(c) = self.cart_special.get_mut(n) {
             *c = v.and_then(|x| u8::try_from(x).ok());
         }
         let k = special_kind_of(v);
-        if k == Some(V9968_KIND) {
-            self.v9968 = Some(true);
-        }
         match n {
             0 => {
                 self.makoto = k.map(|k| k == MAKOTO_KIND);
@@ -633,7 +628,7 @@ impl Settings {
             })
     }
 
-    /// 특수 카트리지 값을 모두 비운다 (9.0.23 `env_apply` 가 `cart_special[n] = 0` 으로 비우는 것 — `v9968` 은 그대로)
+    /// 특수 카트리지 값을 모두 비운다 (9.0.23 `env_apply` 가 `cart_special[n] = 0` 으로 비우는 것)
     pub fn clear_specials(&mut self) {
         self.cart_special = [None; crate::envrec::SLOTS];
         (
@@ -1031,7 +1026,7 @@ impl Settings {
             slot_expand: None,
             exp: crate::expkeep::ExpKeep::new(),
             cart_special: [None; crate::envrec::SLOTS],
-            v9968: None,
+            vdp_kind: None,
             fm_towns: None,
             snd_sw: [None; 6],
             snd_env: [SndEnv::EMPTY; SND_ENV_N],
@@ -1361,20 +1356,26 @@ impl Settings {
     /// (예전의 "무선이 기본"·"무선 드라이버가 서면 자동 켜짐"·예전 R 판의 `NetWifi=1`·`DRV\ATH10K.INI` 전원 켬 규칙은 없앴다). 사용자가 켜고 끌 때마다 설정에 적히고 다음 시작에 그대로 복원된다.
     /// `NetWifi`(연결 방식)만으로는 카트리지를 꽂거나 무선을 켜지 않는다.
     pub fn net_plan(&self) -> NetPlan {
-        // 슬롯 어디든(Env 기록의 8 칸) 유선 159·무선 168 을 찾는다 — 종류마다 하나 (먼저 나온 슬롯)
-        let slot_of = |want: i32| {
-            (0..self.cart_special.len()).find(|&n| {
-                self.cart_special[n]
-                    .is_some_and(|v| msx_core::spcat::kind_from_setting(i32::from(v)) == want)
-            })
-        };
-        let (wired_slot, wifi_slot) = (slot_of(NET_ETH_KIND), slot_of(NET_WIFI_KIND));
+        // 슬롯 어디든(Env 기록의 8 칸) 유선 159·무선 168 중 먼저 나온 슬롯 하나가 합친 카트리지 (2026-12-20). 값은 동작을 가르지 않고 다시 쓸 때만 그대로 둔다
+        let mut it = (0..self.cart_special.len()).filter_map(|n| {
+            let k = self.cart_special[n].map(|v| msx_core::spcat::kind_from_setting(i32::from(v)))?;
+            (k == NET_ETH_KIND || k == NET_WIFI_KIND).then_some((n, k))
+        });
+        let first = it.next();
+        let mut cand = [-1i16; crate::envrec::SLOTS];
+        for n in 0..self.cart_special.len().min(cand.len()) {
+            let k = self.cart_special[n].map(|v| msx_core::spcat::kind_from_setting(i32::from(v)));
+            if let Some(k) = k.filter(|&k| k == NET_ETH_KIND || k == NET_WIFI_KIND) {
+                cand[n] = k as i16;
+            }
+        }
         NetPlan {
-            wired_slot,
-            wifi_slot,
+            cand,
+            slot: first.map(|(n, _)| n),
+            kind: first.map_or(NET_ETH_KIND, |(_, k)| k),
             wired_on: self.net_wired_on == Some(true),
             wifi_on: self.net_wifi_on == Some(true),
-            migrated: false,
+            dropped: it.next().is_some(),
         }
     }
 
@@ -1686,6 +1687,7 @@ impl Settings {
                         .unwrap_or(0) as u8,
                 )
             }
+            "VdpKind" => s.vdp_kind = int(v).map(|x| if (0..=2).contains(&x) { x as u8 } else { 0 }),
             "AudioOut" => {
                 s.audio_out = int(v).map(|x| if (0..=4).contains(&x) { x as u8 } else { 0 }) // 4 = USB 소리 장치 (R)
             }
@@ -1992,6 +1994,9 @@ impl Settings {
         }
         if let Some(f) = self.font.ini_value() {
             w.s("Font=")?.s(f)?.s("\r\n")?;
+        }
+        if let Some(k) = self.vdp_kind {
+            w.s("VdpKind=")?.num(k)?.s("\r\n")?;
         }
         if let Some(a) = self.audio_out {
             w.s("AudioOut=")?.num(a)?.s("\r\n")?;

@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-07
+// made in Kim.T.W. 수정일 : 2026-12-20
 //! 상태 파일의 껍데기 덩이 `RFHD` (S2d-2) — 9.0.23 `FEHD`(기종·매체 경로를 맨 앞에)와 같은 자리, 내용은 `키=값` 줄.
 //! 기계 상태(`msx_core::state`)는 디스크 이미지·롬 내용을 담지 않으므로, 불러오기 전에 **같은 기종·같은 매체**인지 이것으로 본다.
 //! 파일은 9.0.23 처럼 부팅 USB `States\stateNNNN.sta`(저장할 때마다 아직 없는 가장 작은 번호), 빠른 저장은 `States\quicksave.sta`. 불러오기 창은 [`StList`] — 새것부터, 날짜와 기종 이름.
@@ -253,7 +253,7 @@ pub struct Media {
     hard: Text,
     /// 카세트 파일 (9.0.23 `tape_path`, 꽂혀 있을 때만)
     tape: Text,
-    /// 본체 VDP 가 V9968 (내장형 — 슬롯 안 씀, P5)
+    /// 저장 때 본체 VDP 가 V9968 이었다 (옵션>화면>VDP 종류 설정 — 슬롯 칸이 아님). 불러올 때 이 파일에 맞춰 VDP 종류를 바꾼 뒤 읽는다 (바꿀 수 없으면 거절)
     pub v9968: bool,
     /// FM Towns 음원이 켜져 있음 (슬롯 안 씀, F3)
     pub fmtown: bool,
@@ -500,7 +500,18 @@ impl Media {
                 _ => {}
             }
         }
-        m
+        m.forget_old_v9968()
+    }
+
+    /// 없앤 V9968 롬팩(종류 71 = 설정 값 171)이 든 슬롯 칸은 비운 것으로 본다 — 옛 상태 파일의 171 이 "쓰인 칸"으로 읽혀 같은 기종 판정·다시 꽂기를 틀어지게 하지 않도록 (2026-12-20).
+    /// V9968 은 이제 옵션>화면>VDP 종류 설정이라 슬롯 칸이 아니다
+    fn forget_old_v9968(mut self) -> Self {
+        for s in &mut self.special {
+            if *s == 171 {
+                *s = 0;
+            }
+        }
+        self
     }
 
     /// 9.0.23 `.sta` 의 `FEHD` 덩이 (`StHeader` — 뒤가 모자란 옛 파일은 0 으로 읽음, 9.0.23 `memset`·`memcpy(h, hp, hl)` 처럼). `ver` 는 0 으로 둔다.
@@ -540,7 +551,7 @@ impl Media {
         m.hard.set(text(HPATH, PATH));
         m.speed = int(SPEED).clamp(0, 65_535) as u16;
         m.speed_max = int(SPEED + 4) != 0;
-        m
+        m.forget_old_v9968()
     }
 
     /// 지금 기계(`self`)를 파일 머리(`f`)와 같게 하려면 다시 꽂을 것 (9.0.23 `state_load_from` 의 "매체를 저장 때와 같게").
@@ -560,7 +571,7 @@ impl Media {
         if f.ver == 1
             || !machine
             || !path_eq(self.hard.as_str(), f.hard.as_str())
-            || (f.ver > 1 && (self.v9968 != f.v9968 || self.fmtown != f.fmtown))
+            || (f.ver > 1 && self.fmtown != f.fmtown)
         {
             return None;
         }
@@ -595,6 +606,21 @@ impl Media {
         ];
         p.tape = !path_eq(self.tape.as_str(), f.tape.as_str());
         Some(p)
+    }
+
+    /// 상태 불러오기 앞 검사 (기계를 바꾸지 않음, 2026-12-20): 파일 머리 `f` 를 읽을 수 있는가.
+    /// `can_set` = 파일의 VDP 종류로 바꿀 수 있음(`msx::can_set_vdp_v9968`). `Some(true)` = VDP 종류를 바꾼 뒤 읽어야 함, `Some(false)` = 바꿀 것 없이 읽음, `None` = 거절.
+    /// 거절될 파일이 실행 중인 VDP 를 초기화하지 않도록, VDP 를 바꾸기 **전에** 이것으로 기종·매체까지 검사한다.
+    pub fn load_plan(&self, f: &Media, can_set: bool) -> Option<bool> {
+        let mut want = *self;
+        let change = f.ver > 1 && f.v9968 != self.v9968;
+        if change {
+            if !can_set {
+                return None;
+            }
+            want.v9968 = f.v9968;
+        }
+        want.same(f).then_some(change)
     }
 
     /// 지금 기계(`self`)와 파일 머리(`f`)가 같은 기종·매체인가 (경로는 [`path_eq`]). 판 1 파일은 그 판에 있던 칸만 본다.

@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-19
+// made in Kim.T.W. 수정일 : 2026-12-20
 //! 네트워크 카트리지 롬(INIT)의 부팅 중 기다리기 — 9.0.23 `kernel\fe_net.inc` `net_bootwait`·`net_boottext`·`net_bootsetup` 의 차례를 그대로 옮긴 것.
 //!
 //! 롬(`assets\net\unapi.asm` `BW_ASK`)은 부팅 중에 "계속 기다릴까?"(`CMD_BOOT_WAIT`)를 거듭 묻는다. 답의 비트 0 = 더 기다림, 비트 1 = 무선(x86wifi)
@@ -19,12 +19,51 @@ pub const BW_TEXT_MS: u64 = 1800;
 /// (마스터님 2026-12-18: "최소한 1초... 무선이 1초 후에 잡히면 바로 넘어가야" → 2026-12-19: 2초로 늘림)
 pub const BW_MIN_SHOW_MS: u64 = 2000;
 
+/// 합친 네트워크 카트리지("X86 네트워크")가 이 PC·스위치 상태에서 하는 일 (`docs/네트워크_카트리지_통합_설계_20261220.md` 3-2)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetBootMode {
+    /// 꺼짐: 슬롯에서 숨김 (유선·무선 칩이 모두 없거나, 쓸 수 있는 쪽의 스위치가 꺼져 있음)
+    Off,
+    /// 유선: 켜짐, 안내 화면 없음, 부팅 때 기다리지 않음
+    Wired,
+    /// 무선 안내: 켜짐, 부팅 안내 화면 + F2 3 초 + 주소 받을 때까지 기다림
+    WifiGuide,
+    /// 꺼진 무선 안내: 통신 없이 안내 화면 + F2 만 (무선 칩은 있으나 스위치가 꺼졌고 유선은 없음)
+    OfflineGuide,
+}
+
+/// 합친 카트리지의 동작을 **칩 있음·스위치**만으로 정하는 순수 함수 (기다림·잠금 없음 — 프레임마다·물음마다 불러도 됨).
+/// 유선 링크가 올라왔는지는 쓰지 않는다(첫 물음 때는 모름). `chip_*` = 이 PC 에 그 랜카드 드라이버가 섰음, `*_on` = 사용자 스위치
+pub const fn net_boot_mode(chip_wired: bool, chip_wifi: bool, wired_on: bool, wifi_on: bool) -> NetBootMode {
+    if !chip_wired && !chip_wifi {
+        NetBootMode::Off // 설계 결정 5: 열 수 있는 설정이 없으니 숨김
+    } else if chip_wifi && wifi_on {
+        NetBootMode::WifiGuide // 무선만, 또는 둘 다 + 무선 켬
+    } else if chip_wifi && !(chip_wired && wired_on) {
+        NetBootMode::OfflineGuide // 무선 꺼짐 + 쓸 유선도 없음(칩이 없거나 유선 스위치도 꺼짐): F2 로 켤 수 있게 안내 (점검 2026-12-20)
+    } else if chip_wired && wired_on {
+        NetBootMode::Wired // 설계 결정 4: 무선이 꺼졌어도 유선이 있으면 안내 없이 유선만
+    } else {
+        NetBootMode::Off
+    }
+}
+
+/// 롬에 무선 안내 화면을 그리게 답하는가 (`BwIn::wifi_cart` 로 가는 값) — `WifiGuide` 일 때만
+pub const fn mode_guides(m: NetBootMode) -> bool {
+    matches!(m, NetBootMode::WifiGuide)
+}
+
+/// 이 PC 에서 무선랜을 쓸 수 없는가 (`BwIn::wifi_unusable`): 안내 중인데 칩이 아직 준비 안 됐으면 "모름"(−1, 롬이 최대 `BW_DECIDE_MS` 기다림), 아니면 0
+pub const fn wifi_unusable_of(guide: bool, has_wifi: bool) -> i8 {
+    if guide && !has_wifi { -1 } else { 0 }
+}
+
 /// 한 번 물을 때 호스트가 주는 것
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BwIn {
     /// 지금 시각 (ms, 늘기만 함)
     pub now: u64,
-    /// 무선(x86wifi) 카트리지가 꽂혀 있음 (9.0.23 `net_kind_slot(1) >= 0`)
+    /// 무선 안내 화면을 그려야 함 (합친 카트리지의 `NetBootMode::WifiGuide`·`OfflineGuide` — 예전에는 무선 x86wifi 카트리지가 꽂힘, 9.0.23 `net_kind_slot(1) >= 0`)
     pub wifi_cart: bool,
     /// 유선·무선 스위치 (9.0.23 `net_wired_on`·`net_wifi_on`)
     pub wired_on: bool,

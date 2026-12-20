@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-19
+// made in Kim.T.W. 수정일 : 2026-12-20
 //! 파일 고르기 창의 새 모양 — 시안 `docs/ui_시안_20261203/Browse.dc.html` 의 치수·색을 그대로 옮긴 것(1280×800 기준 점).
 //! 시안에 없는 지금 항목(`ROMtype` 칸, F2·F3·F4·F5·Ins·Del 키)은 같은 모양으로 남긴다.
 
@@ -3426,7 +3426,7 @@ pub fn toast_kind(s: S) -> ToastKind {
         MbMuted => ToastKind::Muted,
         MbDbFail | St9LoadFail | ExpandFail | MbHdFail | DirMkfail | MbLoadError | MbNoUsb
         | NoMemory => ToastKind::Fail,
-        MbX86midiNoslot | NwNeedCart | MbHdNoFreeSlot | MbHdNoide | ExpandLocked
+        MbX86midiNoslot | NwNeedCart | NwNetDup | MbHdNoFreeSlot | MbHdNoide | ExpandLocked
         | MidiFull | MidiTestNoch | MidiTestNone | UsbPulled | MbSpMissingRom | MbNoTape
         | MbDiskNoNext | MbVhdExclHd | MbVhdNorom | MbMakotoNoRhythm | St9Partial | UeNoRescan
         | MbNotYet | MbDbOnly | MbDbSound => ToastKind::Warn,

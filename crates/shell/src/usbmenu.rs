@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-13
+// made in Kim.T.W. 수정일 : 2026-12-20
 //! 파일 고르기 창 (9.0.23 `open_browser`) 의 UEFI 쪽: 넘겨받은 USB 서비스(또는 펌웨어 볼륨)로 폴더를 읽고 창(`shell::browse`)을 띄워 롬·디스크·카세트·하드·가상 하드 폴더를 고른다.
 //! 창이 떠 있는 동안에도 기계는 계속 돈다(`tick`). 저장소 길(`Vol`)과 설정·진단 저장, 플로피·하드 되쓰기도 여기.
 #![allow(unsafe_code)] // 메인 코어 전용 칸(`MainOnly`): 기다림 우편함·훅(`SYNC`·`HOOK` — 파일 서비스 트레이트 너머로 칸과 `tick` 을 날 포인터로 건넴)과 하드 캐시 둘(`HD`·`HD2`) — `HardDisk` 가 'static 참조로 쥐고 여러 곳에서 버려져 되돌려 받을 길이 필요함(P5 `BlockDev` 와 함께)
@@ -1178,6 +1178,11 @@ fn wait_spin(
     sync_end();
     (got, ran)
 }
+
+/// 목록·파일 읽기가 실패한 자리를 기록에 남긴다 (LOG 파일과, USB 가 죽어 못 쓸 때를 위해 UEFI 변수에도).
+/// `status` = `io_svc::status` 번호, `None` = 부탁을 못 했거나 IO 코어가 답이 없음
+/// 전송 상태 한 줄을 UEFI 변수와 기록에 남긴다 (시험판, 처음 6 번)
+// [시험용 소스] diag 전용 — 제품판·개인판에 들어가면 안 됨
 
 pub(crate) fn read_failed(what: &str, path: &str, status: Option<u8>, present: bool) {
     let code = status.map_or(-1, i32::from);
@@ -2737,6 +2742,12 @@ impl TypeScan {
     }
 }
 
+/// 시험판: ROMtype 알아내기에 실제로 걸린 시간을 기록에 남긴다 — 알아낸 것 16 개마다 한 줄 (조각 수, 합친 시간, 가장 길었던 한 조각)
+// [시험용 소스] diag 전용 — 제품판·개인판에 들어가면 안 됨
+
+/// 시험판: ROMtype 한 조각 안에서 20 ms 넘게 걸린 부분을 기록에 남긴다 (어디서 본체가 멈췄는지)
+// [시험용 소스] diag 전용 — 제품판·개인판에 들어가면 안 됨
+
 fn slow_part(_what: &str, _t0: u64, _tsc_hz: u64) {}
 
 fn scan_note(_ticks: u64, _tsc_hz: u64, _found: bool) {}
@@ -2818,6 +2829,9 @@ fn paint_picker_art(
     let h = shell::browse_ui::draw_art_at(cv, geo.art, &cell, step);
     Some((geo.art.0, geo.art.1, geo.art.0 + geo.art.2, geo.art.1 + h))
 }
+
+/// 시험판: 탐색기를 한 번 그려 화면에 올리는 데 걸린 시간을 기록에 남긴다 — 600 번마다 한 줄 (평균, 가장 길었던 한 번)
+// [시험용 소스] diag 전용 — 제품판·개인판에 들어가면 안 됨
 
 fn paint_note(_ticks: u64, _tsc_hz: u64) {}
 
@@ -5159,7 +5173,8 @@ impl SectorIo for ImgReader {
         let (cache, c, scr) =
             unsafe { (&mut *HD.0.get(), (*self.st).client(), &mut *IMG_SCR.0.get()) };
         let end = hal::time::tsc() + self.tsc_hz * 2;
-        match hd_read_blocking(
+        msx_core::mmusb::usb_route(msx_core::mmusb::ROUTE_IMG_READ); // 시험판 길 이름표
+        let rd = hd_read_blocking(
             cache,
             0,
             c,
@@ -5168,7 +5183,9 @@ impl SectorIo for ImgReader {
             &mut buf[..],
             &mut StaticSinks,
             || hal::time::tsc() > end,
-        ) {
+        );
+        msx_core::mmusb::usb_route(0);
+        match rd {
             Some(Ok(512)) => {
                 msx_core::ide::patch_old_image(lba, buf); // 9.0.23 hd_rd_cb
                 true
@@ -5420,15 +5437,35 @@ static DIAG_BUSY: AtomicBool = AtomicBool::new(false);
 /// 마지막 진단 저장 결과 (`io_svc::status`, 아직 없으면 255)
 static DIAG_LAST: AtomicU8 = AtomicU8::new(255);
 
+/// 진단 글을 기다리지 않고 `LOG/DIAG.TXT` 로 보낸다(**옵트인** `LogDiag=1` 또는 사용자가 고름). 앞 것이 걸려 있거나 넣을 자리가 없으면 `false`. (시험판 전용)
+// [시험용 소스] diag 전용 — 제품판·개인판에 들어가면 안 됨
+
 /// 제품판: 부팅 기록이 없어 늘 `false`
 #[inline(always)]
 fn bootlog_busy() -> bool {
     false
 }
 
+/// 기다려서 쓴 부팅 기록 중 가장 오래 걸린 ms (시험판 전용)
+// [시험용 소스] diag 전용 — 제품판·개인판에 들어가면 안 됨
+
+/// 무선(ath10k) 켜기·스캔·접속 줄(IO 코어가 쌓은 것)을 부팅 기록으로 옮긴다 (시험판 전용)
+// [시험용 소스] diag 전용 — 제품판·개인판에 들어가면 안 됨
+
+/// USB 를 넘겨받은 뒤 부팅 기록을 IO 코어 파일 서비스로 **기다려서** 쓴다 (첫 프레임 전의 단계 뒤·끝낼 때 — 시험판 전용).
+/// 펌웨어 쓰기 길이 없는 동안 쌓인 줄(xHCI·무선·PCI 랜·소리 …)이 파일에 남게 한다. 다른 요청이 걸려 있지 않을 때만 부른다
+/// (기다리는 동안 다른 꼬리표의 완료는 받을 곳이 없다). 넘겨받지 않았으면(`None`) 아무것도 안 한다 — 펌웨어 길은 `bootlog` 가 직접 쓴다.
+// [시험용 소스] diag 전용 — 제품판·개인판에 들어가면 안 됨
+
 /// 제품판: 부팅 기록이 없다
 #[inline(always)]
 pub fn bootlog_save(_st: Option<&mut Storage>, _tsc_hz: u64) {}
+
+/// 실행 중(메인 루프, 몇 초마다): 부팅 기록에 새 줄이 있으면 기다리지 않고 IO 코어로 보낸다. 결과는 [`pump`] 가 받는다 (시험판 전용).
+// [시험용 소스] diag 전용 — 제품판·개인판에 들어가면 안 됨
+
+/// 마지막 진단 저장 결과: `None` = 아직 없음/걸려 있음, `Some(true)` = 됨 (시험판 전용)
+// [시험용 소스] diag 전용 — 제품판·개인판에 들어가면 안 됨
 
 /// 새 저장장치 구조(R4c)의 블록 클라이언트 — IDE(`BlockHdIo`)와 프레임 서비스(`BlockHd`)가 같은 것을 나눠 쓴다(메인 코어 하나, 겹쳐 부르지 않음).
 pub type BlkCell = RefCell<BlkClient>;

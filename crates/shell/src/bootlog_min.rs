@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-18
+// made in Kim.T.W. 수정일 : 2026-12-20
 //! 제품판 부팅 도우미 — 시험판 [`bootlog`](bootlog.rs)(feature `diag`)과 같은 이름의 함수를 가진, 진단이 빠진 판.
 //!
 //! 기억속에규칙 4장: 부팅 단계 기록·진행 화면·패닉 큰 글씨 화면·멈춤 감시 화면·지난 부팅 기록(UEFI 변수)·안전 모드·시험용 후크는
@@ -66,6 +66,10 @@ pub fn diag_fs_busy(_ok: bool) {}
 /// 제품판: 넘겨받은 뒤 이어 쓸 기록 파일이 없다
 #[inline(always)]
 pub fn late_begin() {}
+
+/// 제품판: 기록 머리가 없다
+#[inline(always)]
+pub fn note_no_io_core() {}
 
 /// 제품판: 안전 모드가 없다
 #[inline(always)]

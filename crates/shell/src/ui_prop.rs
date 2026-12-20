@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-19
+// made in Kim.T.W. 수정일 : 2026-12-20
 //! 속성 창의 새 모양 — 시안 `PropsEmu`(에뮬레이션)·`PropsOut`(출력 장치 묶음)·`Sound`(소리 딥스위치)·`MidiTab`(MIDI)·`SubMenus`(풀다운).
 //! 글·줄 차례·키·마우스 동작은 옛 그리기([`PropWin::draw`])와 같고 곁모습만 바꾼다. 1280×800 기준 점([`Scale`]).
 //! 시안에만 있는 것(속도 배수·플래시 카드·다시 찾기·USB 오디오·앱에 없는 음원 스위치·Note On 불)은 넣지 않는다.
@@ -649,7 +649,7 @@ fn look_of<'v>(r: Row, p: &Props, val: &'v str) -> Look<'v> {
         Row::VBlur => Look::Slider(u32::from(p.vid.blur) * 10, val),
         Row::VGlow => Look::Slider(u32::from(p.vid.glow) * 10, val),
         Row::VNoise => Look::Slider(u32::from(p.vid.noise) * 10, val),
-        Row::VAspect | Row::VVsrc | Row::VMonitor | Row::VMonEmu => Look::Choice(val),
+        Row::VAspect | Row::VVdp | Row::VVsrc | Row::VMonitor | Row::VMonEmu => Look::Choice(val),
         Row::VReset
         | Row::Mixer
         | Row::MidiMixer
@@ -849,7 +849,7 @@ impl PropWin {
             Tab::Midi => (1000, 740), // 시안 창 1000 폭, 도식 + 랙 둘이 한눈에 (넷이면 랙 영역이 스크롤)
             Tab::Emu => (900, 600), // 왼쪽 열(기종·슬롯 확장·슬롯 구성·상태 아이콘)이 더 길다 — R800 줄이 늘어도 오른쪽 열이 안 넘음
             Tab::Output => (686, 392),
-            Tab::Video => (653, 536),
+            Tab::Video => (653, 620), // 화면 비율 · VDP 종류 · 화면 소스 · 타이밍 · 저장 범위 (VDP 종류 카드 +84)
             Tab::Effects => (880, 450),
             Tab::Sound => (653, 521), // 가로 3분의 2 (사용자 2026-12-07), MIDI 두 줄을 MIDI 창으로 옮겨 한 줄(27) 줄임
             // 머리·키 줄 108 + 탭 줄(묶음) + 줄 40 씩 (돌아가기 줄은 그리지 않음)
@@ -1687,11 +1687,36 @@ impl PropWin {
             );
         }
         y += p(122);
+        // VDP 종류 (바꾸면 기종을 다시 시작)
+        card(c, y, p(74), Row::VVdp);
+        let labs = super::vdp_labels(x.p.vdp_own);
+        let spans = chip_row(
+            g,
+            c,
+            bx + p(14),
+            y + p(32),
+            &labs,
+            usize::from(x.p.vdp_kind.min(2)),
+            sel(Row::VVdp),
+        );
+        for (k, (sx, sw)) in spans.into_iter().take(labs.len()).enumerate() {
+            hits.add(
+                sx,
+                y + p(32),
+                sw,
+                p(34),
+                HitAct::Video {
+                    i: at(Row::VVdp) as u8,
+                    k: k as u8,
+                },
+            );
+        }
+        y += p(84);
         // 화면 소스
         card(c, y, p(74), Row::VVsrc);
         let labs = [
             tr(S::VsrcAuto),
-            super::vdp_label(x.p),
+            "MSX (VDP)",
             "V9990",
             tr(S::VsrcBlend),
             tr(S::VsrcSide),

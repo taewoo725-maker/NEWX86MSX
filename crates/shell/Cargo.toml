@@ -1,4 +1,4 @@
-# made in Kim.T.W. 수정일 : 2026-12-19
+# made in Kim.T.W. 수정일 : 2026-12-20
 [package]
 name = "shell"
 description = "L5: new shell (S1) — UEFI app x86msx-r: boot, frame pacing, screen layout, input"

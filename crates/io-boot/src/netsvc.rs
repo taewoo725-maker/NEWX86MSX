@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-19
+// made in Kim.T.W. 수정일 : 2026-12-20
 //! 네트워크 서비스 (N3): 랜카드·IP 스택(`net::Net`)은 **IO 코어**가 돌리고(USB 컨트롤러를 IO 코어가 넘겨받았으므로), MSX 쪽(메인 코어)의 `NetHost` 는
 //! 요청을 IO 코어에 보내고 답을 기다리는 대리자([`NetProxy`])다 — 파일 서비스와 같은 생각이지만 호출이 작고 짧아 **칸이 하나인 동기 요청·답**으로 한다.
 //!
@@ -52,8 +52,6 @@ static SWITCHES: AtomicU8 = AtomicU8::new(0);
 static WIFI_OFFS: AtomicU32 = AtomicU32::new(0);
 /// 지금 인터넷 길이 무선인가 (IO 코어가 씀)
 pub(crate) static ROUTE_WIFI: AtomicBool = AtomicBool::new(false);
-/// MSX 에 보이는 네트워크 카트리지가 무선(x86wifi)인가 (9.0.23 `net_kind_slot(1) >= 0`) — 셸이 [`NetProxy::set_cart`] 로 알림
-static CART_WIFI: AtomicBool = AtomicBool::new(false);
 
 /// (유선 스위치, 무선 스위치)
 pub(crate) fn switches() -> (bool, bool) {
@@ -305,6 +303,32 @@ struct Rpc {
 unsafe impl Sync for Rpc {}
 
 static RPC: Rpc = Rpc { state: AtomicU8::new(FREE), call: UnsafeCell::new(Call::new()) };
+
+/// 메인이 보낸 요청이 와서 답을 기다리는 중인가 (읽기만 한다).
+pub(crate) fn pending() -> bool {
+    RPC.state.load(Ordering::Acquire) == REQ
+}
+
+/// 먼저 답해도 되는 요청이 와 있나 (`pending()` 이고 **보내기가 필요 없는** 요청). 보내기가 필요한 요청(DNS 시작·TCP 열기·닫기·보내기·받기·비우기·UDP 보내기·핑 보내기)은
+/// `net` 의 `pump` → 랜카드 `tx` 를 부르는데, 걸음 앞쪽에서는 랜카드 손잡이(`IoNic`)가 아직 널이라 첫 프레임이 버려져 재전송 때까지 늦어지므로
+/// 뒤쪽 `serve`(손잡이를 맞춘 뒤)에 맡긴다 (점검 2026-12-20: `exec` → `net/src/lib.rs` `pump` → `iface.poll` 길을 따라가 확인함).
+/// 상태·조회·무선 제어·설정·`Renew` 만 먼저 답한다. IO 코어에서만 부른다
+pub(crate) fn pending_early() -> bool {
+    if !pending() {
+        return false;
+    }
+    // SAFETY: 상태가 REQ 인 동안 칸은 IO 코어(여기) 것이다.
+    let op = unsafe { (*RPC.call.get()).op };
+    !op_sends(op)
+}
+
+/// 이 요청이 안에서 프레임을 내보내는가 (`net::Net` 의 `pump` 를 부르는 것들)
+const fn op_sends(op: Op) -> bool {
+    matches!(
+        op,
+        Op::DnsStart | Op::TcpOpen | Op::TcpClose | Op::TcpSend | Op::TcpRecv | Op::TcpFlush | Op::UdpSend | Op::EchoSend
+    )
+}
 
 /// IO 코어가 반복마다 부른다: 요청이 와 있으면 처리해서 답한다.
 pub(crate) fn serve(wired: Option<&mut Net<'static>>, wnet: Option<&mut Net<'static>>, route_wifi: bool, wifi: Option<&mut WifiRt>) {
@@ -596,9 +620,11 @@ impl NetProxy {
         Self { ticks_per_ms: ticks_per_us.max(1) * 1000, bw: msx_core::netboot::BootWait::new(), side: SIDE_ROUTE, wired, wifi }
     }
 
-    /// MSX 에 보이는 네트워크 카트리지 종류(무선 x86wifi = `true`) — 부팅 중 롬 기다리기가 본다
-    pub fn set_cart(wifi_cart: bool) {
-        CART_WIFI.store(wifi_cart, Ordering::Relaxed);
+    /// 지금 합친 카트리지가 무선 안내 화면을 그려야 하나 — 칩 있음(시작 때 정해짐)과 스위치(원자 변수)만 읽어 **물음마다** 계산한다.
+    /// 기다림·잠금 없음 (`msx_core::netboot::net_boot_mode`, 설계 3-2)
+    fn wifi_guide(&self) -> bool {
+        let (wired_on, wifi_on) = switches();
+        msx_core::netboot::mode_guides(msx_core::netboot::net_boot_mode(self.wired.is_some(), self.wifi.is_some(), wired_on, wifi_on))
     }
 
     /// 사용자 스위치를 IO 코어에 알린다 (기다리지 않음) — 인터넷은 켜진 쪽 가운데 유선 먼저
@@ -1090,7 +1116,7 @@ impl NetHost for NetProxy {
     /// 이 대리자가 있다는 것은 그 카트리지 쪽(유선 또는 무선) 네트워크가 켜져 있다는 뜻이다 (꺼져 있으면 셸이 호스트를 달지 않음)
     fn boot_wait(&mut self, start: bool) -> i32 {
         let online = NET_STATE.load(Ordering::Relaxed) == NET_UP as u8;
-        let wifi_cart = CART_WIFI.load(Ordering::Relaxed);
+        let wifi_cart = self.wifi_guide();
         let has_wifi = crate::wifisvc::is_active();
         let i = msx_core::netboot::BwIn {
             now: hal::time::tsc() / self.ticks_per_ms,
@@ -1100,7 +1126,8 @@ impl NetHost for NetProxy {
             wait_ms: u64::from(BOOT_WAIT_MS.load(Ordering::Relaxed)),
             online,
             has_wifi,
-            wifi_unusable: i8::from(wifi_cart && !has_wifi),
+            // 칩이 아직 준비 중이면 "모름"(−1) — 롬 기다리기가 최대 8 초(`BW_DECIDE_MS`) 기다린 뒤에 "안 됨"으로 끝냄 (설계 결정 6, 기다리는 쪽은 롬이라 MSX 는 멈추지 않음)
+            wifi_unusable: msx_core::netboot::wifi_unusable_of(wifi_cart, has_wifi),
             ssid_set: SSID_SET.load(Ordering::Relaxed),
             setup_open: BOOT_SETUP.load(Ordering::Relaxed),
         };
@@ -1114,7 +1141,7 @@ impl NetHost for NetProxy {
 
     /// 부팅 중 F2 (9.0.23 `net_bootsetup`): 무선 카트리지면 셸에 무선 네트워크 설정 창을 부탁한다
     fn boot_setup(&mut self) {
-        if self.bw.setup(CART_WIFI.load(Ordering::Relaxed)) {
+        if self.bw.setup(self.wifi_guide()) {
             BOOT_SETUP.store(true, Ordering::Relaxed);
         }
     }

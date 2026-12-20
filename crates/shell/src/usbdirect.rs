@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-09
+// made in Kim.T.W. 수정일 : 2026-12-21
 //! X86 Multimedia 의 USB 직접 접근(`msx_core::mmusb`)과 USB MP3 직접 재생(`mvsnd` 0Ch)이 쓰는 실제 USB: 넘겨받은 부팅 USB 의 **IO 코어 파일 서비스**(`io_svc`)로
 //! 폴더 목록과 파일 읽기를 한다. 부팅 USB **한 개**를 한 드라이브("USB (boot)", 키 `0:`)로 보이고, 루트 = USB 루트, 경로 구분은 `/`.
 //!
@@ -25,48 +25,31 @@ pub static STOLEN_BYTES: AtomicU64 = AtomicU64::new(0);
 /// 요청 하나를 기다리는 최대 시간 (초)
 const WAIT_SECS: u64 = 2;
 
-/// 기다리지 않는 읽기([`UsbHost::read_at_nb`], 가상 하드 볼륨)가 한 번에 앞당겨 읽는 크기
-const AHEAD: usize = 32 << 10;
-
-/// 기다리지 않는 읽기의 칸: 요청은 한 번에 하나. 받은 자료는 다음 요청이 받아질 때까지 그대로 둔다(같은 덩어리 안의 다음 섹터는 바로 답함).
-/// 완료는 누가 큐에서 꺼내든 [`ahead_deliver`] 로 여기에 온다 (`UsbDirect` 자신·`StaticSinks`·`usbmenu::pump`)
-struct Ahead {
-    /// 걸어 둔 요청의 꼬리표 (0 = 없음)와 건 시각(TSC)
-    tag: u32,
-    t0: u64,
-    /// 걸어 둔 요청(또는 받아 둔 자료)의 경로·시작
-    path: [u8; io_svc::PATH_MAX],
-    plen: usize,
-    off: u32,
-    /// 받아 둔 자료 (`have` 바이트, 파일 끝에서 짧음). `failed` = 받아 둔 것이 실패
-    have: usize,
-    failed: bool,
-    buf: [u8; AHEAD],
-}
+use shell::usbahead::{AHEAD, Look, PRE, RING, Seq, Slot};
 
 /// 메인 코어 한 줄기에서만 만지는 칸 (기계가 프레임을 도는 중의 `UsbDirect`, 그 사이의 `pump`)
 struct MainOnly<T>(core::cell::UnsafeCell<T>);
 // SAFETY: 메인 코어 한 줄기에서만 순서대로 쓴다 (위 설명)
 unsafe impl<T> Sync for MainOnly<T> {}
 
-/// 받아 두는 칸 둘: [`VHD`] = 가상 하드 섹터 읽기, [`STREAM`] = 소리 흐름(MP3·WAV·FLAC 직접 재생). 따로 두어 서로 받은 덩어리를 밀어내지 않는다
+/// 받아 두는 칸: 처음 [`RING`] 개([`VHD`]..) = 가상 하드 섹터 읽기(지금 덩어리 + 미리 걸어 둔 다음 덩어리들), [`STREAM`] = 소리 흐름(MP3·WAV·FLAC 직접 재생).
+/// 따로 두어 서로 받은 덩어리를 밀어내지 않는다
 const VHD: usize = 0;
-const STREAM: usize = 1;
+const STREAM: usize = RING;
+/// 영상 재생(X86MV)의 화면 읽기·소리 조각 읽기 칸 — 둘이 서로(그리고 소리 흐름·가상 하드와) 받은 덩어리를 밀어내지 않게 따로 둔다
+const VID_DRAW: usize = RING + 1;
+const VID_FEED: usize = RING + 2;
+/// 칸 수
+const SLOTS: usize = RING + 3;
 
-static AHEAD_BOX: MainOnly<[Ahead; 2]> = MainOnly(core::cell::UnsafeCell::new(
-    [const {
-        Ahead {
-            tag: 0,
-            t0: 0,
-            path: [0; io_svc::PATH_MAX],
-            plen: 0,
-            off: 0,
-            have: 0,
-            failed: false,
-            buf: [0; AHEAD],
-        }
-    }; 2],
-));
+static AHEAD_BOX: MainOnly<[Slot; SLOTS]> = MainOnly(core::cell::UnsafeCell::new([const { Slot::new() }; SLOTS]));
+/// 가상 하드 읽기가 같은 파일을 이어서 읽는지의 기억
+static SEQ_BOX: MainOnly<Seq> = MainOnly(core::cell::UnsafeCell::new(Seq::new()));
+
+fn seq() -> &'static mut Seq {
+    // SAFETY: [`ahead`] 와 같은 약속 (메인 코어 한 줄기)
+    unsafe { &mut *SEQ_BOX.0.get() }
+}
 
 /// 기다리지 않는 쓰기([`UsbHost::write_file_nb`], 가상 하드 되쓰기) 하나: 맡긴 요청과 그 답
 struct WrPend {
@@ -102,22 +85,87 @@ fn fnv(data: &[u8]) -> u64 {
     data.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
-/// 쓰기·지우기를 맡기면 앞당겨 읽어 둔 덩어리는 낡았을 수 있다 — 버리고, 걸어 둔 읽기의 답도 버린다(차례로 처리되니 다음 읽기는 새 내용)
-fn ahead_forget() {
-    for a in aheads().iter_mut() {
-        a.tag = 0;
-        a.have = 0;
-        a.plen = 0;
-        a.failed = false;
+/// 폴더 목록 쪽 기억 (`list_range`): X86MP3·X86MV 가 목록의 파일마다 긴 이름·경로를 물으면(`mmfind::resolve`) 그때마다 폴더를 32 개씩 처음부터 다시 읽어
+/// 메인 코어가 USB 를 기다렸다(2026-12-20 실기 `usb routes: find path n=115 max=244 ms`). 같은 쪽은 [`LS_KEEP_SECS`] 동안 기억해 두었다가 바로 준다.
+const LS_PAGES: usize = 12;
+const LS_PAGE: usize = 32;
+/// 기억이 믿을 수 있는 시간 (초) — 이 앞서 바깥(저장·캡처 등)에서 폴더에 파일이 생겨도 이 시간 뒤엔 다시 읽는다
+const LS_KEEP_SECS: u64 = 60;
+
+struct LsPage {
+    used: bool,
+    plen: usize,
+    path: [u8; io_svc::PATH_MAX],
+    skip: u32,
+    /// 부른 쪽이 받으려던 항목 수 (같은 값일 때만 맞음)
+    want: usize,
+    stored: usize,
+    consumed: u32,
+    at: u64,
+    ents: [UsbEnt; LS_PAGE],
+}
+
+impl LsPage {
+    const fn new() -> Self {
+        Self {
+            used: false,
+            plen: 0,
+            path: [0; io_svc::PATH_MAX],
+            skip: 0,
+            want: 0,
+            stored: 0,
+            consumed: 0,
+            at: 0,
+            ents: [UsbEnt::zero(); LS_PAGE],
+        }
     }
 }
 
-fn aheads() -> &'static mut [Ahead; 2] {
+struct LsMem {
+    pages: [LsPage; LS_PAGES],
+    /// 다음에 덮어쓸 칸 (돌아가며)
+    next: usize,
+}
+
+static LS_BOX: MainOnly<LsMem> = MainOnly(core::cell::UnsafeCell::new(LsMem {
+    pages: [const { LsPage::new() }; LS_PAGES],
+    next: 0,
+}));
+
+fn ls() -> &'static mut LsMem {
+    // SAFETY: [`ahead`] 와 같은 약속 (메인 코어 한 줄기)
+    unsafe { &mut *LS_BOX.0.get() }
+}
+
+/// 쓰기·지우기를 맡기거나 막대가 바뀌면 폴더 목록 기억을 모두 버린다
+fn ls_forget() {
+    for p in ls().pages.iter_mut() {
+        p.used = false;
+    }
+}
+
+/// 쓰기·지우기를 맡기면 앞당겨 읽어 둔 덩어리는 낡았을 수 있다 — 버리고, 걸어 둔 읽기의 답도 버린다(차례로 처리되니 다음 읽기는 새 내용)
+fn ahead_forget() {
+    ls_forget();
+    for a in aheads().iter_mut() {
+        a.forget();
+    }
+}
+
+/// 이 막대 세대에서 받아 둔 칸인가: 바뀌었으면(막대를 바꿔 꽂음) 모든 칸을 비운다
+fn ahead_check_media(gen_now: u32) {
+    static GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    if GEN.swap(gen_now, core::sync::atomic::Ordering::Relaxed) != gen_now {
+        ahead_forget();
+    }
+}
+
+fn aheads() -> &'static mut [Slot; SLOTS] {
     // SAFETY: `MainOnly` 의 약속 — 메인 코어 한 줄기에서, 이 함수가 준 참조를 쥔 채로 다시 부르지 않는다
     unsafe { &mut *AHEAD_BOX.0.get() }
 }
 
-fn ahead(slot: usize) -> &'static mut Ahead {
+fn ahead(slot: usize) -> &'static mut Slot {
     &mut aheads()[slot]
 }
 
@@ -132,16 +180,8 @@ pub fn ahead_deliver(d: &io_svc::Done, data: &[u8]) {
     let Some(a) = aheads().iter_mut().find(|a| a.tag != 0 && a.tag == d.tag) else {
         return;
     };
-    a.tag = 0;
-    let n = (d.value as usize).min(AHEAD).min(data.len());
-    if d.status == io_svc::status::OK {
-        a.buf[..n].copy_from_slice(&data[..n]);
-        a.have = n;
-        a.failed = false;
-    } else {
-        a.have = 0;
-        a.failed = true;
-    }
+    // BUSY = IO 코어의 읽기 결과 칸(`RD_BUFS` 3개)이 모자라 못 받음 — 실패가 아니라 다시 걸기 (칸 4개라 동시에 4개가 걸리면 생김)
+    a.deliver(d.status == io_svc::status::OK, d.status == io_svc::status::BUSY, d.value as usize, data);
 }
 
 pub struct UsbDirect {
@@ -309,42 +349,15 @@ impl UsbHost for UsbDirect {
     }
 
     fn list_range(&mut self, dir: &[u8], skip: u32, out: &mut [UsbEnt]) -> Option<(usize, u32)> {
-        let mut pb = [0u8; io_svc::PATH_MAX];
-        let path = Self::svc_path(dir, &mut pb)?;
-        let (mut stored, mut consumed) = (0usize, 0u32);
-        loop {
-            let d = self.call(|c, tag| c.list(tag, path, skip + consumed));
-            let Some(d) = d.filter(|d| d.status == io_svc::status::OK) else {
-                return if consumed > 0 {
-                    Some((stored, consumed))
-                } else {
-                    None
-                };
-            };
-            let (count, more, used) = d.list_info();
-            let mut seen = 0u32;
-            for e in dirent::entries(&self.scratch[..used.min(CH)]) {
-                if stored >= out.len() {
-                    break;
-                }
-                seen += 1;
-                if e.name.len() >= NAME_LEN {
-                    continue; // 이름이 우리 상자보다 김 — 뺌
-                }
-                if out[stored].set(
-                    e.name,
-                    e.kind == Kind::Dir,
-                    e.size.min(u64::from(u32::MAX)) as u32,
-                ) {
-                    stored += 1;
-                }
-            }
-            consumed += seen;
-            if stored >= out.len() || !more || count == 0 {
-                break;
-            }
-        }
-        Some((stored, consumed))
+        msx_core::mmusb::usb_route(msx_core::mmusb::ROUTE_FIND); // 시험판 길 이름표
+        let r = self.list_range_inner(dir, skip, out);
+        msx_core::mmusb::usb_route(0);
+        r
+    }
+
+    /// 영상 재생의 기다리지 않는 읽기: `which` 0 = 화면 칸, 그 밖 = 소리 조각 칸
+    fn read_vid_nb(&mut self, which: u8, path: &[u8], off: u32, buf: &mut [u8]) -> Option<bool> {
+        self.nb_read(if which == 0 { VID_DRAW } else { VID_FEED }, path, off, buf)
     }
 
     /// 기다리지 않는 읽기 (가상 하드 칸)
@@ -546,8 +559,101 @@ impl UsbHost for UsbDirect {
 }
 
 impl UsbDirect {
+    fn list_range_inner(&mut self, dir: &[u8], skip: u32, out: &mut [UsbEnt]) -> Option<(usize, u32)> {
+        let mut pb = [0u8; io_svc::PATH_MAX];
+        let path = Self::svc_path(dir, &mut pb)?;
+        // 같은 쪽을 최근에 읽었으면 USB 를 부르지 않고 기억에서 바로 (막대가 바뀌었거나 빠졌으면 먼저 버림)
+        let cacheable = out.len() <= LS_PAGE;
+        if cacheable {
+            ahead_check_media(self.storage().media_gen());
+            let now = hal::time::tsc();
+            let keep = self.tsc_hz.saturating_mul(LS_KEEP_SECS);
+            if let Some(p) = ls().pages.iter().find(|p| {
+                p.used
+                    && p.skip == skip
+                    && p.want == out.len()
+                    && p.path[..p.plen] == *path.as_bytes()
+                    && now.wrapping_sub(p.at) < keep
+            }) {
+                out[..p.stored].copy_from_slice(&p.ents[..p.stored]);
+                return Some((p.stored, p.consumed));
+            }
+        }
+        let r = self.list_range_call(path, skip, out);
+        if cacheable
+            && let Some((stored, consumed)) = r
+            && path.len() <= io_svc::PATH_MAX
+        {
+            let m = ls();
+            let i = m.next;
+            m.next = (i + 1) % LS_PAGES;
+            let p = &mut m.pages[i];
+            p.used = true;
+            p.plen = path.len();
+            p.path[..path.len()].copy_from_slice(path.as_bytes());
+            p.skip = skip;
+            p.want = out.len();
+            p.stored = stored;
+            p.consumed = consumed;
+            p.at = hal::time::tsc();
+            p.ents[..stored].copy_from_slice(&out[..stored]);
+        }
+        r
+    }
+
+    /// 실제로 IO 코어에 폴더 목록을 청해 한 쪽을 받는다
+    fn list_range_call(&mut self, path: &str, skip: u32, out: &mut [UsbEnt]) -> Option<(usize, u32)> {
+        let (mut stored, mut consumed) = (0usize, 0u32);
+        loop {
+            let d = self.call(|c, tag| c.list(tag, path, skip + consumed));
+            let Some(d) = d.filter(|d| d.status == io_svc::status::OK) else {
+                return if consumed > 0 {
+                    Some((stored, consumed))
+                } else {
+                    None
+                };
+            };
+            let (count, more, used) = d.list_info();
+            let mut seen = 0u32;
+            for e in dirent::entries(&self.scratch[..used.min(CH)]) {
+                if stored >= out.len() {
+                    break;
+                }
+                seen += 1;
+                if e.name.len() >= NAME_LEN {
+                    continue; // 이름이 우리 상자보다 김 — 뺌
+                }
+                if out[stored].set(
+                    e.name,
+                    e.kind == Kind::Dir,
+                    e.size.min(u64::from(u32::MAX)) as u32,
+                ) {
+                    stored += 1;
+                }
+            }
+            consumed += seen;
+            if stored >= out.len() || !more || count == 0 {
+                break;
+            }
+        }
+        Some((stored, consumed))
+    }
+
     /// 기다리지 않는 읽기: 칸 `slot` 에 받아 둔 덩어리에 있으면 바로, 없으면 [`AHEAD`] 바이트 덩어리를 IO 코어에 걸고 `None` (MSX 는 디스크 바쁨으로 보고 다시 물음)
     fn nb_read(&mut self, slot: usize, path: &[u8], off: u32, buf: &mut [u8]) -> Option<bool> {
+        let media = self.storage().media_gen();
+        ahead_check_media(media);
+        let r = self.nb_read_inner(slot, path, off, buf);
+        // 같은 읽기가 계속 `None`(대기열 가득·읽기 결과 칸 부족)이면 [`WAIT_SECS`] 뒤 실패로 끝낸다 — 영상이 오류 없이 영원히 서지 않게
+        let hz = self.tsc_hz.max(1);
+        if ahead(slot).stalled(r.is_none(), off, hal::time::tsc(), hz, hz * WAIT_SECS) {
+            self.timeouts += 1;
+            return Some(false);
+        }
+        r
+    }
+
+    fn nb_read_inner(&mut self, slot: usize, path: &[u8], off: u32, buf: &mut [u8]) -> Option<bool> {
         if buf.is_empty() {
             return Some(true);
         }
@@ -559,9 +665,9 @@ impl UsbDirect {
             return Some(false);
         };
         let pbytes = p.as_bytes();
-        let end = u64::from(off) + buf.len() as u64;
-        let same = |a: &Ahead| a.path[..a.plen] == *pbytes;
-        let covers = |a: &Ahead| same(a) && off >= a.off && end <= u64::from(a.off) + a.have as u64;
+        if slot == VHD {
+            return self.vhd_ring(path, p, off, buf);
+        }
         // 걸어 둔 요청이 있으면 큐를 한 번 훑어 받는다 (남의 완료는 임자에게)
         if ahead(slot).tag != 0 {
             let st = self.st;
@@ -574,46 +680,107 @@ impl UsbDirect {
                 }
             }
         }
-        let a = ahead(slot);
-        if covers(a) {
-            let s = (off - a.off) as usize;
-            buf.copy_from_slice(&a.buf[s..s + buf.len()]);
+        let timeout = self.tsc_hz * WAIT_SECS;
+        match ahead(slot).look(pbytes.as_ref(), off, buf, hal::time::tsc(), timeout) {
+            Look::Hit => Some(true),
+            Look::Fail => {
+                self.timeouts += 1;
+                Some(false)
+            }
+            Look::Pending => None,
+            Look::Straddle => Some(UsbHost::read_at(self, path, off, buf)), // 덩어리 경계를 걸치는 읽기(섹터 읽기에는 없음)는 예전처럼
+            Look::Request(start) => {
+                let tag = self.next_tag();
+                match self.storage().client().read(tag, p, u64::from(start), AHEAD) {
+                    Ok(()) => {
+                        self.reqs += 1;
+                        ahead(slot).requested(tag, pbytes, start, hal::time::tsc());
+                        None
+                    }
+                    Err(io_svc::PostError::Busy) => None, // 대기열이 참 — 다음에 (끝없으면 `nb_read` 가 시간으로 끊음)
+                    Err(_) => Some(false),
+                }
+            }
+        }
+    }
+
+    /// 가상 하드 섹터 읽기: 칸 [`RING`] 개 묶음에 지금 덩어리와 다음 덩어리 [`PRE`] 개를 쥔다. MSX 가 같은 파일을 앞으로 이어서 읽으면(`Seq`) 다음 덩어리들을
+    /// 미리 IO 코어에 걸어 두어, 덩어리 경계를 넘을 때 MSX 가 USB 를 기다리지 않게 한다 (2026-12-20 실기: 영상 `LASTXMAS.mv2` 를 하드로 읽다 한 덩어리마다 프레임 8~10 개가 섰음)
+    fn vhd_ring(&mut self, path: &[u8], p: &str, off: u32, buf: &mut [u8]) -> Option<bool> {
+        use shell::usbahead::{path_key, ring_hit, ring_owner, ring_victim};
+        let pbytes = p.as_bytes();
+        // 걸린 요청이 있으면 큐를 훑어 받는다 (남의 완료는 임자에게). 미리 건 덩어리의 완료도 여기서 칸에 들어감
+        if aheads()[..RING].iter().any(|a| a.tag != 0) {
+            let st = self.st;
+            // SAFETY: `storage()` 와 같은 이유
+            let c = unsafe { &mut *st }.client();
+            while let Some(d) = c.poll(self.scratch) {
+                route(&d, self.scratch, &mut StaticSinks);
+                if aheads()[..RING].iter().all(|a| a.tag == 0) {
+                    break;
+                }
+            }
+        }
+        let start = off - off % AHEAD as u32;
+        let key = path_key(pbytes);
+        if ring_hit(&aheads()[..RING], pbytes, off, buf).is_some() {
+            self.vhd_follow(p, key, start);
             return Some(true);
         }
-        if a.tag != 0 {
-            if hal::time::tsc() > a.t0 + self.tsc_hz * WAIT_SECS {
-                a.tag = 0; // 너무 오래 — 포기 (늦은 완료는 버려짐)
-                self.timeouts += 1;
-                return Some(false);
-            }
-            return None;
+        let timeout = self.tsc_hz * WAIT_SECS;
+        if let Some(i) = ring_owner(&aheads()[..RING], pbytes, start) {
+            return match ahead(VHD + i).look(pbytes, off, buf, hal::time::tsc(), timeout) {
+                Look::Hit => {
+                    self.vhd_follow(p, key, start);
+                    Some(true)
+                }
+                Look::Fail => {
+                    self.timeouts += 1;
+                    Some(false)
+                }
+                Look::Pending => None,
+                Look::Straddle => Some(UsbHost::read_at(self, path, off, buf)),
+                Look::Request(s) => self.vhd_post(i, p, s),
+            };
         }
-        // 받아 둔 것이 바로 이 자리의 실패면 실패로 답하고 잊음 (다시 물으면 새로 요청)
-        let start = off - off % AHEAD as u32;
-        if a.failed && same(a) && a.off == start {
-            a.failed = false;
-            a.plen = 0;
-            return Some(false);
-        }
-        if buf.len() > AHEAD || end > u64::from(start) + AHEAD as u64 {
+        if buf.len() > AHEAD || u64::from(off) + buf.len() as u64 > u64::from(start) + AHEAD as u64 {
             return Some(UsbHost::read_at(self, path, off, buf)); // 덩어리 경계를 걸치는 읽기(섹터 읽기에는 없음)는 예전처럼
         }
+        let hi = start.saturating_add((PRE * AHEAD) as u32);
+        let v = ring_victim(&aheads()[..RING], pbytes, start, hi, 0)?; // 쓸 칸이 없으면 기다림 (`nb_read` 가 시간으로 끊음)
+        let r = self.vhd_post(v, p, start);
+        self.vhd_follow(p, key, start);
+        r
+    }
+
+    /// 묶음 칸 `i` 에 덩어리 `start` 의 읽기를 IO 코어에 건다 (걸렸으면 `None` = 아직)
+    fn vhd_post(&mut self, i: usize, p: &str, start: u32) -> Option<bool> {
         let tag = self.next_tag();
         match self.storage().client().read(tag, p, u64::from(start), AHEAD) {
             Ok(()) => {
                 self.reqs += 1;
-                let a = ahead(slot);
-                a.tag = tag;
-                a.t0 = hal::time::tsc();
-                a.path[..pbytes.len()].copy_from_slice(pbytes);
-                a.plen = pbytes.len();
-                a.off = start;
-                a.have = 0;
-                a.failed = false;
+                ahead(VHD + i).requested(tag, p.as_bytes(), start, hal::time::tsc());
                 None
             }
-            Err(io_svc::PostError::Busy) => None, // 대기열이 참 — 다음에
+            Err(io_svc::PostError::Busy) => None, // 대기열이 참 — 다음에 (끝없으면 `nb_read` 가 시간으로 끊음)
             Err(_) => Some(false),
+        }
+    }
+
+    /// MSX 가 덩어리 `start` 를 읽었다고 기록하고, 같은 파일을 앞으로 이어 읽는 중이면 다음 덩어리 [`PRE`] 개를 미리 건다 (파일 끝에서 잘린 덩어리 뒤는 안 걺)
+    fn vhd_follow(&mut self, p: &str, key: u64, start: u32) {
+        if !seq().note(key, start) {
+            return;
+        }
+        let mut plan = [(0usize, 0u32); PRE];
+        let n = shell::usbahead::plan_ahead(&aheads()[..RING], p.as_bytes(), start, &mut plan);
+        for &(i, s) in &plan[..n] {
+            if self.vhd_post(i, p, s) == Some(false) {
+                break;
+            }
+            if ahead(VHD + i).tag == 0 {
+                break; // 대기열이 참 — 나머지는 다음에
+            }
         }
     }
 

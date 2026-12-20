@@ -72,7 +72,7 @@ PCI 장치가 아닌 것은 PCI ID 칸에 USB·ACPI·SMBIOS 번호를 적었습�
 
 ## 소스에서 만들기
 
-이 저장소는 배포판(0.5.10)의 소스입니다. Rust 도구 모음은 `rust-toolchain.toml` 에 적혀 있습니다.
+이 저장소는 배포판(0.5.11)의 소스입니다. Rust 도구 모음은 `rust-toolchain.toml` 에 적혀 있습니다.
 
 ```
 cargo build --release --target x86_64-unknown-uefi -p shell --offline

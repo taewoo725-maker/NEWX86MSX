@@ -1,10 +1,11 @@
-// made in Kim.T.W. 수정일 : 2026-11-29
+// made in Kim.T.W. 수정일 : 2026-12-20
 //! MP4 재생 엔진 — `mmvid` 가 9.0.23 의 `mp4p_*` 함수들(`mp4play.c`)을 부르던 자리. 영상 해독기(`Player`)와 소리(`Audio`)를 한 상자로 묶어 `Mp4Engine` 으로 빌려 준다.
 //! 파일은 호출마다 `Mp4Read` 로 받는다(USB 호스트가 틱마다 따로 오기 때문).
 
 use crate::mp4audio::{AacDec, Audio};
 use crate::mp4conv::Duo;
 use crate::mp4info::Mp4Read;
+pub use crate::mp4play::Memo;
 use crate::mp4play::{H264Dec, Player};
 use msx_types::Rgb32;
 
@@ -60,6 +61,18 @@ pub trait Mp4Engine: core::fmt::Debug {
     #[allow(clippy::too_many_arguments)]
     fn rgb32_par(&self, dst: &mut [Rgb32], dw: i32, dh: i32, stride: usize, quick: bool, fill: Rgb32, _duo: Option<&dyn Duo>) -> bool {
         self.rgb32(dst, dw, dh, stride, quick, fill)
+    }
+    /// [`Mp4Engine::open`] 과 같되 읽기를 `memo` 에 덩어리째 기억해, `rd` 가 `false`(아직 안 옴)를 돌려줘 실패한 열기를 같은 호출로 다시 해도 받은 덩어리는 다시 안 읽음 (썸네일). 기본: 기억 없이 `open`.
+    /// 열린 뒤·포기할 때 부른 쪽이 `memo.clear()` 해야 한다
+    #[allow(clippy::too_many_arguments)]
+    fn open_memo(&mut self, rd: &mut dyn Mp4Read, _memo: &mut Memo, fsize: u32, scr: i32, lines: i32, fit: i32, dither: i32, maxfps: i32) -> u8 {
+        self.open(rd, fsize, scr, lines, fit, dither, maxfps)
+    }
+    /// 썸네일: `true` 면 `frame` 이 샘플 읽기 실패(아직 안 옴)에서 그 샘플을 버리지 않고 멈춰, 같은 호출을 다시 하면 이어서 읽음. 끝나면 `false` 로 되돌려야 한다 (닫아도 안 지워짐)
+    fn set_soft_read(&mut self, _on: bool) {}
+    /// 마지막 해독 그림의 밝기(Y)만 `w`×`h` 점(점마다 1바이트)으로 줄여 `dst` 에 씀 — 영상 썸네일(X86MM 31h). 돌려줌 = 그림 영역의 줄 범위, 그림이 없거나 지원 안 하면 `None`
+    fn luma_thumb(&self, _dst: &mut [u8], _w: u32, _h: u32, _letterbox: bool) -> Option<(u32, u32)> {
+        None
     }
     fn audio_open(&mut self, rd: &mut dyn Mp4Read) -> bool;
     /// 다음 소리 덩어리: (표본, 프레임 수, 채널 수, 샘플율). 끝이면 `None`
@@ -144,6 +157,22 @@ impl<D: H264Dec, A: AacDec> Mp4Engine for Mp4Play<'_, D, A> {
     }
     fn rgb32_par(&self, dst: &mut [Rgb32], dw: i32, dh: i32, stride: usize, quick: bool, fill: Rgb32, duo: Option<&dyn Duo>) -> bool {
         self.p.rgb32_par(dst, dw, dh, stride, quick, fill, duo)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn open_memo(&mut self, rd: &mut dyn Mp4Read, memo: &mut Memo, fsize: u32, scr: i32, lines: i32, fit: i32, dither: i32, maxfps: i32) -> u8 {
+        self.fsize = fsize;
+        let e = self.p.open_memo(rd, memo, fsize, scr, lines, fit, dither, maxfps);
+        self.opened = e == 0;
+        e
+    }
+    fn set_soft_read(&mut self, on: bool) {
+        self.p.set_soft_read(on);
+    }
+    fn luma_thumb(&self, dst: &mut [u8], w: u32, h: u32, letterbox: bool) -> Option<(u32, u32)> {
+        if !self.opened {
+            return None;
+        }
+        self.p.luma_thumb(dst, w, h, letterbox)
     }
     fn audio_open(&mut self, rd: &mut dyn Mp4Read) -> bool {
         self.au.open(rd, &self.p.mi, self.fsize)

@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-09
+// made in Kim.T.W. 수정일 : 2026-12-20
 //! 진단 글 (S2e-1) — 9.0.23 `LOG\DIAG.TXT`(`fe_sys.inc diag_save_now`)와 같은 꼴: 머리 + `== 구역 ==` 줄들, 줄 끝 CRLF.
 //! R 에 있는 것만 담는다(MIDI·V9968·네트워크·MP 시험 줄은 없음). 같은 글을 F10 "시스템 보기" 창이 화면에 보이고,
 //! 설정 `LogDiag=1`(9.0.23 키)이면 부팅 USB `LOG\DIAG.TXT` 에 쓴다(켠 뒤 10 초·1 분마다·끝낼 때, 창에서 "진단 저장").
@@ -255,7 +255,7 @@ pub fn write(d: &Diag<'_>, w: &mut dyn Write) -> Result {
         w.write_str("  cart B Gfx9000 (V9990)")?;
     }
     if m.v9968 {
-        w.write_str("  built-in VDP V9968 + Geo3D (no slot)")?;
+        w.write_str("  VDP V9968 + Geo3D (VdpKind setting, no slot)")?;
     }
     if m.fmtown {
         w.write_str("  FM Towns (YM2612 + RF5C68, no slot)")?;

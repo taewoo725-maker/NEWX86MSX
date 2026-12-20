@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-14
+// made in Kim.T.W. 수정일 : 2026-12-20
 //! 특수 카트리지 외부장치의 펌웨어 쪽 준비 (3차 B2, 9.0.23 `fe_extdev.inc` 의 `*_insert` 가 하던 메모리·롬 일) —
 //! 칩·웨이브 메모리를 펌웨어 페이지로 잡아 `m.dev` 에 끼우고(처음 한 번, 뒤로는 다시 씀) `shell::cartctl::Specials` 로 꽂는다.
 //! 시작 때(`Cart1Special=`)와 실행 중(특수 카트리지 메뉴)이 같은 길을 쓴다.
@@ -333,26 +333,6 @@ fn finish<'a, 'v, O: IoObserver>(
                     return false;
                 };
                 msx::enable_v9990(m, Some(mem));
-            }
-            true
-        }
-        Dev::V9968 => {
-            // 본체 VDP 를 그 자리에서 바꿈 (`boot_dev_video` 와 같은 일). 이미 V9968 이면 그대로 둠
-            if !m.dev.video.vdp.v9968 {
-                let Some(x) = hal::uefi::alloc_pages(t, msx_core::vdp::VRAM, false) else {
-                    sx.eject(m, n);
-                    return false;
-                };
-                x.fill(0);
-                msx::enable_v9968(m, Some(x));
-            }
-            // Geo3D (74 KiB): 못 잡아도 VDP 는 켜진 채 둠 (Geo3D 만 없음)
-            if m.dev.ext.geo3d.is_none()
-                && let Some(mem) =
-                    hal::uefi::alloc_pages(t, core::mem::size_of::<msx_core::geo3d::Geo3d>(), false)
-            {
-                // 방금 받은 우리 전용 메모리 — 한 번만 놓는다
-                msx::enable_geo3d(m, hal::place::place(mem, msx_core::geo3d::Geo3d::new()).ok());
             }
             true
         }

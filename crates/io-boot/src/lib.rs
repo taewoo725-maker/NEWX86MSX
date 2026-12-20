@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-19
+// made in Kim.T.W. 수정일 : 2026-12-20
 //! 예약 코어 파일 서비스 켜기·끄기 (UEFI): 에뮬 껍데기(S1)와 시험 프로그램이 같이 쓰는 "한 번에 켜는" 묶음.
 //!
 //! [`Storage::start`]:
@@ -355,6 +355,18 @@ impl IoState {
             return;
         }
         let now_ms = hal::time::tsc() / ((*ticks_per_us).max(1) * 1000);
+        // 메인이 보낸 요청이 와 있으면, 아래에서 칩·스택을 돌리는 일(`w.step`·`n.poll`, 한 번에 수 ms) 앞에서 먼저 답한다.
+        // 메인은 그동안 스핀으로 기다리므로(MSX 프레임이 멈춤) 요청 → 답 사이를 한 걸음 몫으로 줄인다. 길은 지난 걸음에 정한 것을 그대로 쓴다.
+        // 단 프레임을 내보내야 하는 요청(보내기·열기 등)은 랜카드 손잡이를 맞춘 뒤의 뒤쪽 `serve` 에 맡긴다 (여기서는 `IoNic` 이 널이라 보내기가 버려짐 — `pending_early`)
+        if netsvc::pending_early() {
+            if let Some(w) = wifi.as_deref_mut() {
+                w.bind_usb(x);
+            }
+            netsvc::serve(net.as_mut(), wnet.as_mut(), *route_wifi, wifi.as_deref_mut());
+            if let Some(w) = wifi.as_deref_mut() {
+                w.unbind_usb();
+            }
+        }
         // SAFETY: `ionic`·`wionic` 은 `start_mode` 가 잡아 둔 서로 다른 메모리의 `IoNic`(없으면 널)이고 IO 코어만 만진다. 포인터는 이 걸음 동안만 맞춰 두고 끝나면 비운다.
         let (mut io, mut wio) = unsafe { (ionic.as_mut(), wionic.as_mut()) };
         let (wired_on, wifi_on) = netsvc::switches();

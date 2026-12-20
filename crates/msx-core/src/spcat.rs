@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-15
+// made in Kim.T.W. 수정일 : 2026-12-20
 //! 특수 카트리지(외부장치) 목록 표 — "카트리지 슬롯 n ▶ 특수 카트리지 삽입" 메뉴에 나오는 RAM·MegaRAM·FM-PAC·PAC·SCC·IDE·SCSI·MFR·플래시 … 고르는 길
 //! (9.0.23 `src/spcat.c`·`spcat.h` — 표 원문은 `tools\spcat_ref\make_spcat_ref.sh` 가 C 에서 뽑아 낸다).
 //!
@@ -77,7 +77,7 @@ pub const SPK_MFRP: u8 = 30;
 pub const SPK_RS232: u8 = 31;
 pub const SPK_MSXMIDI: u8 = 32;
 pub const SPK_MMEDIA: u8 = 33;
-pub const SPK_V9968: u8 = 34;
+// 34 = 옛 V9968 롬팩(종류 71) — 2026-12-20 없앰. V9968 은 옵션>화면>VDP 종류 설정. 다른 번호는 그대로 둔다
 pub const SPK_DUALPSG: u8 = 35;
 pub const SPK_MAKOTO: u8 = 36;
 pub const SPK_NOT_YET: u8 = 37;
@@ -125,7 +125,7 @@ pub const GROUPS: [SpGroup; 20] = [
     SpGroup { id: SPG_VIDEO, parent: SPG_ROOT, name: "Video", pos: 40, sep_after: false },
     SpGroup { id: SPG_IFACE, parent: SPG_ROOT, name: "Interface", pos: 50, sep_after: true },
 ];
-pub const CATALOG: [SpCart; 78] = [
+pub const CATALOG: [SpCart; 77] = [
     SpCart { kind: 75, group: SPG_AUDIO, pos: 0, sep_after: false, name: "Dual MSX PSG", how: SPK_DUALPSG, arg: 0, files: "", romtypes: "" },
     SpCart { kind: 76, group: SPG_AUDIO, pos: 14, sep_after: false, name: "SuperSoniqs Makoto (YM2608)", how: SPK_MAKOTO, arg: 0, files: "", romtypes: "" },
     SpCart { kind: 14, group: SPG_AUDIO, pos: 1, sep_after: true, name: "Joyrex PSG", how: SPK_JOYREX, arg: 0, files: "", romtypes: "" },
@@ -138,7 +138,6 @@ pub const CATALOG: [SpCart; 78] = [
     SpCart { kind: 66, group: SPG_IFACE, pos: 2, sep_after: false, name: "MSX-MIDI Interface", how: SPK_MSXMIDI, arg: 0, files: "", romtypes: "" },
     SpCart { kind: 67, group: SPG_X86, pos: 1, sep_after: false, name: "X86 MIDI", how: SPK_MSXMIDI, arg: 0, files: "Shared Roms\\X86-MIDI.rom", romtypes: "" },
     SpCart { kind: 70, group: SPG_X86, pos: 0, sep_after: false, name: "X86 Multimedia", how: SPK_MMEDIA, arg: 0, files: "Shared Roms\\X86-Multimedia.rom", romtypes: "" },
-    SpCart { kind: 71, group: SPG_VIDEO, pos: 0, sep_after: false, name: "V9968 (MSX2++ VDP)", how: SPK_V9968, arg: 0, files: "", romtypes: "" },
     SpCart { kind: 4, group: SPG_ROOT, pos: 61, sep_after: false, name: "MSX-DOS2", how: SPK_DOS2, arg: 0, files: "Shared Roms\\MSXDOS2.ROM|Shared Roms\\MSXDOS22.ROM|Shared Roms\\MSXDOS21.ROM|Shared Roms\\DOS22ASCII.ROM|Shared Roms\\ascii_msxdos22.rom|MSX2 - MSX-DOS2\\MSXDOS22.ROM|MSX2+ - MSX-DOS2\\MSXDOS22.ROM", romtypes: "MSXDOS2" },
     SpCart { kind: 58, group: SPG_VIDEO, pos: 1, sep_after: false, name: "Sunrise GFX9000 (V9990)", how: SPK_V9990, arg: 0, files: "", romtypes: "" },
     SpCart { kind: VIDEO9000_KIND, group: SPG_VIDEO, pos: 2, sep_after: false, name: "Sunrise Video9000 (V9990)", how: SPK_V9990, arg: 0, files: "", romtypes: "" },
@@ -202,8 +201,8 @@ pub const CATALOG: [SpCart; 78] = [
     SpCart { kind: 34, group: SPG_AUDIO, pos: 11, sep_after: true, name: "MoonSound", how: SPK_MOON, arg: 0, files: "", romtypes: "" },
     SpCart { kind: 47, group: SPG_AUDIO, pos: 12, sep_after: false, name: "Yamaha SFG-01", how: SPK_SFG, arg: 0, files: "Shared Roms\\SFG01.ROM|Shared Roms\\sfg01.rom|Shared Roms\\yamaha_sfg-01.rom", romtypes: "" },
     SpCart { kind: 48, group: SPG_AUDIO, pos: 13, sep_after: false, name: "Yamaha SFG-05", how: SPK_SFG, arg: 0, files: "Shared Roms\\SFG05.rom|Shared Roms\\sfg05.rom|Shared Roms\\yamaha_sfg-05.rom", romtypes: "" },
-    SpCart { kind: 59, group: SPG_X86, pos: 3, sep_after: false, name: "X86Ethernet", how: SPK_NET, arg: 0, files: "Shared Roms\\X86-Network.rom|Shared Roms\\UNAPI.ROM|Shared Roms\\unapi.rom|Shared Roms\\X86MSX_UNAPI.ROM", romtypes: "" },
-    SpCart { kind: 68, group: SPG_X86, pos: 4, sep_after: false, name: "x86wifi", how: SPK_NET, arg: 0, files: "Shared Roms\\X86-Network.rom|Shared Roms\\UNAPI.ROM|Shared Roms\\unapi.rom|Shared Roms\\X86MSX_UNAPI.ROM", romtypes: "" },
+    SpCart { kind: 59, group: SPG_X86, pos: 3, sep_after: false, name: "X86 Network", how: SPK_NET, arg: 0, files: "Shared Roms\\X86-Network.rom|Shared Roms\\UNAPI.ROM|Shared Roms\\unapi.rom|Shared Roms\\X86MSX_UNAPI.ROM", romtypes: "" },
+    SpCart { kind: 68, group: SPG_NET, pos: 4, sep_after: false, name: "X86 Network", how: SPK_NET, arg: 0, files: "Shared Roms\\X86-Network.rom|Shared Roms\\UNAPI.ROM|Shared Roms\\unapi.rom|Shared Roms\\X86MSX_UNAPI.ROM", romtypes: "" },
 ];
 
 /// i 번째 줄

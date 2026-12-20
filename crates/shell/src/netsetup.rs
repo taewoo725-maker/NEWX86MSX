@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-18
+// made in Kim.T.W. 수정일 : 2026-12-20
 //! 부팅 안내 화면에서 F2 로 들어가는 **MSX 글자 화면 설정** (마스터님 2026-12-08: F10 의 무선 창과 따로).
 //! 화면은 SCREEN 0 (설정은 40 칸, 부팅 안내는 MSX2 부터 80 칸) 이고 글자는 MSX 글꼴에 있는 영어만. 롬은 받은 글자를 찍고 키만 보내며(`netcard::SetupTerm`),
 //! 내용·동작은 모두 여기서 한다. 화면은 바뀐 줄만 다시 보낸다(VT52 `ESC Y`·`ESC K`).
@@ -679,7 +679,7 @@ impl NetSetup {
         let width = if self.wide { COLS } else { NARROW };
         // 알림 줄의 막대: 좁은 화면은 한 줄에 들어가게 짧게
         let bar_w: u32 = if self.wide { 24 } else { 16 };
-        put(g, 0, 1, "x86wifi  Wi-Fi CARTRIDGE");
+        put(g, 0, 1, "X86 Network  Wi-Fi");
         g[1][..width].fill(b'=');
         for (y, name) in ["Wi-Fi", "Network", "Status", "IP", "Clock"]
             .iter()
@@ -768,7 +768,7 @@ impl NetSetup {
 
     /// 첫 화면
     fn compose_menu(&mut self, g: &mut [[u8; COLS]; ROWS], ntp: &NtpRun) {
-        head(g, "x86wifi NETWORK SETUP");
+        head(g, "X86 Network SETUP");
         put(g, 2, 1, "Status");
         put(g, 2, 9, self.status_text());
         put(g, 3, 1, "IP");

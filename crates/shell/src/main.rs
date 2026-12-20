@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-19
+// made in Kim.T.W. 수정일 : 2026-12-21
 //! X86MSX R 새 껍데기 — UEFI 앱 `x86msx-r` (S1a: 화면).
 //!
 //! 9.0.23 `uefi/main.c` `efi_main` 과 같은 순서: 감시 타이머 끔 → TSC 보정 → 기종 롬 읽기(부팅 볼륨
@@ -1295,6 +1295,8 @@ struct App<'a> {
     grow_mem: Option<&'static mut [u8]>,
     /// USB 늘리기가 끝나 PC 를 다시 시작해야 함 (닫힌 뒤 메인 고리가 처리)
     grow_reboot: bool,
+    /// 이번 부팅이 쓴 VDP 종류 설정 (`VdpKind`) — 설정이 이것과 달라지면 옵션 창을 닫을 때 기종을 다시 시작 (2026-12-20)
+    vdp_boot: u8,
     /// 고칠 수 있게 읽어 둔 게임 DB (`msxromdb.xml`, 길이) — 처음 고치거나 창을 열 때
     gamedb: Option<(&'static mut [u8], usize)>,
     /// 자동으로 더한 게임이 있어 `gamedb` 를 USB 에 써야 함 (걸린 저장이 없을 때 [`App::db_flush`])
@@ -2044,6 +2046,7 @@ impl<'a> App<'a> {
             copy_area: None,
             grow_mem: None,
             grow_reboot: false,
+            vdp_boot: 0, // `main_loop` 이 부팅 설정 값으로 채움
             gamedb: None,
             gamedb_dirty: false,
             rom_done: None,
@@ -5340,13 +5343,9 @@ impl App<'_> {
             master: self.audio.mixer.master,
             slot_ok: core::array::from_fn(|n| shell::cartctl::slot_available(&self.m, n)),
             sp_kinds: kinds,
-            net_wired: self.menu.wired_card
-                && kinds
-                    .iter()
-                    .any(|&k| i32::from(k) == shell::cartctl::NET_WIRED),
-            net_wifi: kinds
-                .iter()
-                .any(|&k| i32::from(k) == shell::cartctl::NET_WIFI),
+            // 합친 카트리지(2026-12-20): 59·68 어느 쪽이든 꽂혀 있으면 줄이 보임 (유선 줄은 유선 랜카드도 있어야, 무선 줄은 칩이 없어도 보임 — 창이 이유를 알려 줌)
+            net_wired: self.menu.wired_card && shell::cartctl::net_cart_slot(&kinds).is_some(),
+            net_wifi: shell::cartctl::net_cart_slot(&kinds).is_some(),
             cart: core::array::from_fn(|n| {
                 self.m.dev.slots.carts[n].as_ref().map(|c| c.mapper.name())
             }),
@@ -7149,18 +7148,9 @@ impl App<'_> {
         // 이쪽 드라이버가 섰거나 아무 드라이버도 없으면 카트리지를 꽂아 둔다 (이쪽만 없으면 창이 "다음 시작부터" 를 알림)
         let mine = if wifi { net_drv.wifi } else { net_drv.wired };
         if on && (mine || net_drv == shell::cartctl::NetDrv::default()) {
-            let want = if wifi {
-                shell::cartctl::NET_WIFI
-            } else {
-                shell::cartctl::NET_WIRED
-            };
-            if !self
-                .cs
-                .specials
-                .present_kinds(&self.m)
-                .iter()
-                .any(|&k| i32::from(k) == want)
-            {
+            // 합친 카트리지: 유선·무선을 가르지 않고 하나만 꽂는다. 새로 꽂을 때 값은 159(9.0.23 에서도 안전한 쪽, 설계 결정 3)
+            let want = shell::cartctl::NET_WIRED;
+            if shell::cartctl::net_cart_slot(&self.cs.specials.present_kinds(&self.m)).is_none() {
                 match shell::cartctl::free_cart_slot(&self.m) {
                     Some(f) => *pending_act = Some(Act::SpecialKind(f as u8, want as u8)),
                     None => self.disp.toast.f(S::NwNeedCart, format_args!("")),
@@ -9436,8 +9426,8 @@ fn state_head(file: &[u8]) -> Option<shell::stfile::Media> {
 
 /// 상태 불러오기: 같은 기종·매체일 때만(기계 상태는 롬·디스크 내용을 담지 않음 — 다른 카트리지·디스크·테이프는 부르기 전에 [`reinsert_media`] 가 다시 꽂음).
 /// 결과 글과, 불러왔으면 파일 머리(속도를 되살릴 것 — 9.0.23 `state_load_from` 끝).
-fn load_state(
-    m: &mut msx_core::machine::Machine<'_, msx::Msx<'_, ()>>,
+fn load_state<'a>(
+    m: &mut msx_core::machine::Machine<'a, msx::Msx<'a, ()>>,
     media: &shell::stfile::Media,
     file: &[u8],
 ) -> (&'static str, Option<shell::stfile::Media>) {
@@ -9448,7 +9438,13 @@ fn load_state(
         return (tr(S::StFailNotR), None);
     };
     let head = shell::stfile::Media::decode(head, ver);
-    if !media.same(&head) {
+    // 저장 때의 VDP 종류(V9968 인가)가 지금과 다르면 파일에 맞춰 바꾼 뒤 읽는다 (설정은 그대로).
+    // 기종·매체 검사를 **먼저** 하고(기계를 건드리지 않음) 통과했을 때만 VDP 를 바꾼다 — 거절될 파일이 실행 중인 VDP 를 초기화하면 안 되므로.
+    // (VDP 를 먼저 바꾸고 실패 때 되돌리는 길은 되돌리기도 `Vdp::reset` 이라 상태를 못 살림 → 미리 검사하는 쪽이 더 안전)
+    let Some(change_vdp) = media.load_plan(&head, msx::can_set_vdp_v9968(m, head.v9968)) else {
+        return (tr(S::StFailMedia), None);
+    };
+    if change_vdp && !msx::set_vdp_v9968(m, head.v9968) {
         return (tr(S::StFailMedia), None);
     }
     match msx_core::state::load_machine(m, file) {
@@ -10290,9 +10286,9 @@ extern "efiapi" fn run(arg: *mut c_void) {
     }
 }
 
+#[inline(always)]
 fn say(t: &BspToken, s: core::fmt::Arguments<'_>) {
-    let mut con = Console::new(t);
-    let _ = con.write_fmt(s);
+    let _ = (t, s);
 }
 
 /// 잘 됐다는 콘솔 글: 시험판에서만 찍는다. 제품판 콘솔에는 실패 글([`say`])만 나온다
@@ -11618,8 +11614,6 @@ struct BootDevices {
     mmedia_cart: bool,
     /// FM Towns 음원 (MSX 포트 18h~1Dh, `SwFMTowns=2`) — 슬롯 안 씀
     fm_towns: bool,
-    /// V9968 (MSX2++ VDP) — 본체 VDP 를 바꿈, 내장형이라 슬롯 안 씀 (`V9968=1`)
-    v9968: bool,
 }
 
 impl BootDevices {
@@ -11635,7 +11629,6 @@ impl BootDevices {
             gfx9000: ini.gfx9000 == Some(true),
             mmedia_cart: ini.mmedia == Some(true),
             fm_towns: ini.fm_towns == Some(2),
-            v9968: ini.v9968 == Some(true),
         }
     }
 }
@@ -11664,8 +11657,8 @@ fn boot_net(t: &BspToken, vol: &Option<BootVol>, ini: &mut Settings, tsc_hz: u64
         .as_ref()
         .and_then(|v| read_drv(t, v, "DRV\\ATH10K.INI", 512))
         .map(|b| shell::wifiwin::parse_ath10k_ini(b));
-    let mut net_plan = ini.net_plan();
-    let wifi_wanted = net_plan.wifi_wanted() || net_plan.may_migrate();
+    let net_plan = ini.net_plan();
+    let wifi_wanted = net_plan.wifi_wanted();
     // 무선 칩 찾기 (PCI 먼저 — 그 칩의 파일만 읽는다). PCI 목록을 못 얻으면 예전처럼 모든 칩 표의 파일을 읽는다
     let ms = |t0: u64| (hal::time::tsc() - t0) / (tsc_hz / 1000).max(1);
     let mut present: Option<io_boot::WifiPresent> = None;
@@ -11830,7 +11823,6 @@ fn boot_net(t: &BspToken, vol: &Option<BootVol>, ini: &mut Settings, tsc_hz: u64
     if wifi_wanted {
         bootlog::diag_note(format_args!("wifi.read: built-in files in {} ms", ms(wifi_read_t0)));
     }
-    net_plan = net_plan.migrate(wifi_files.is_some());
     // 무선 스위치를 부팅 때부터 IO 코어에 (메인 고리가 나중에 같은 값을 다시 넣음) — 칩이 켜지자마자 접속·주소 받기가 시작되게. 유선은 지금처럼 나중에
     io_boot::NetProxy::set_switches(false, net_plan.wifi_on);
     let wifi_files = wifi_files.filter(|_| net_plan.wifi_wanted());
@@ -12284,6 +12276,8 @@ fn boot_machine(
             }
         }
     };
+    let mut spec = spec;
+    spec.vdp_choice = ini.vdp_kind.unwrap_or(0).min(2); // 옵션>화면>VDP 종류 (없으면 자동) — 본체 VDP 종류와 위쪽 VRAM 은 기계를 만들 때 정해짐
     Some(BootMachine {
         name,
         spec,
@@ -14688,7 +14682,8 @@ impl App<'_> {
         let mut pv = shell::propwin::Props {
             vid,
             v9990: self.m.dev.video.v9.is_some(),
-            v9968: self.m.dev.video.vdp.v9968,
+            vdp_kind: self.cur.vdp_kind.unwrap_or(0).min(2),
+            vdp_own: vdp_own_of(&self.m),
             icons: self.disp.icons.mode(),
             r800: false, // props_step 이 기종을 보고 채움 (turbo R 만)
             r800_pct: if self.m.r800_pct == 0 {
@@ -14936,6 +14931,13 @@ impl App<'_> {
                         self.disp.toast.f(S::ExpandLocked, format_args!(""));
                     }
                     pv.slot_expand = fixed;
+                    // VDP 종류: 설정에 넣고 알림 — 옵션 창을 닫으면 기종을 다시 시작 (메인 고리 맨 앞, `App::vdp_boot` 와 다를 때)
+                    if pv.vdp_kind != self.cur.vdp_kind.unwrap_or(0).min(2) {
+                        self.cur.vdp_kind = Some(pv.vdp_kind);
+                        if pv.vdp_kind != self.vdp_boot {
+                            self.disp.toast.f(S::VdpRestart, format_args!(""));
+                        }
+                    }
                     // 다시 시작한 뒤 쓰이는 값은 설정에만 (자동 저장)
                     self.cur.fw_switch = Some(pv.fw_switch);
                     self.cur.shot_full = Some(pv.shot_full);
@@ -15693,14 +15695,13 @@ fn boot_dev_cart_a<'a>(
     }
 }
 
-/// 롬·장치 꽂기 3 — FM Towns 음원·VGM 서비스·V9968·Gfx9000 (슬롯 B 에 Gfx9000 롬)
+/// 롬·장치 꽂기 3 — FM Towns 음원·VGM 서비스·V9968 의 Geo3D·Gfx9000 (슬롯 B 에 Gfx9000 롬)
 fn boot_dev_video(
     t: &BspToken,
     m: &mut BootM<'_>,
     scr: &mut Screen,
     mixer: &mut Mixer,
     fm_towns: bool,
-    v9968: bool,
     gfx9000: bool,
 ) {
     // FM Towns 음원 (YM2612 + RF5C68, MSX 포트 18h~1Dh): 칩 RAM 64 KB 가 든 장치 상태라 따로 잡은 메모리에 만들어 빌려 준다.
@@ -15747,36 +15748,23 @@ fn boot_dev_video(
             format_args!("VGM service: cannot allocate memory - left out\n"),
         );
     }
-    // V9968 (MSX2++ VDP): 본체 VDP 를 그 자리에서 바꿈(위쪽 VRAM 128 KiB 는 따로 잡은 메모리) — 슬롯을 안 써서 Gfx9000 과 같이 켜짐 (9.0.23 `msx_v9968_enable`)
-    if v9968 {
-        if let Some(x) = hal::uefi::alloc_pages(t, msx_core::vdp::VRAM, false) {
-            x.fill(0);
-            msx::enable_v9968(m, Some(x));
+    // V9968 (MSX2++ VDP): 본체 VDP 종류는 기계를 만들 때 정해졌다(옵션>화면>VDP 종류 `VdpKind` — `Spec::vdp_choice`, 위쪽 VRAM 128 KiB 도 그때 같이 잡음).
+    // V9968 로 정해졌으면 Geo3D (3D 기하 코프로세서, 포트 9Dh·9Fh, 74 KiB)도 같이 켠다 — 따로 잡은 메모리에 만들어 빌려 준다
+    if m.dev.video.vdp.v9968 {
+        if let Some(mem) =
+            hal::uefi::alloc_pages(t, core::mem::size_of::<msx_core::geo3d::Geo3d>(), false)
+        {
+            // mem 은 방금 받은 우리 전용 메모리(페이지 정렬, 크기 충분, 부팅 동안 살아 있음) — 한 번만 놓는다
+            msx::enable_geo3d(
+                m,
+                hal::place::place(mem, msx_core::geo3d::Geo3d::new()).ok(),
+            );
             note(
                 t,
-                format_args!("V9968 (MSX2++ VDP): built-in, port 9Ch, 256 KiB VRAM\n"),
+                format_args!("V9968 (MSX2++ VDP): built-in, port 9Ch, 256 KiB VRAM + Geo3D ports 9Dh/9Fh\n"),
             );
-            // Geo3D (V9968 롬팩 안 3D 기하 코프로세서, 포트 9Dh·9Fh): 74 KiB 라 따로 잡은 메모리에 만들어 빌려 준다
-            if let Some(mem) =
-                hal::uefi::alloc_pages(t, core::mem::size_of::<msx_core::geo3d::Geo3d>(), false)
-            {
-                // mem 은 방금 받은 우리 전용 메모리(페이지 정렬, 크기 충분, 부팅 동안 살아 있음) — 한 번만 놓는다
-                msx::enable_geo3d(
-                    m,
-                    hal::place::place(mem, msx_core::geo3d::Geo3d::new()).ok(),
-                );
-                note(
-                    t,
-                    format_args!("Geo3D: built into the V9968 cartridge, ports 9Dh/9Fh\n"),
-                );
-            } else {
-                say(t, format_args!("Geo3D: cannot allocate memory\n"));
-            }
         } else {
-            say(
-                t,
-                format_args!("V9968 (MSX2++ VDP): cannot allocate memory\n"),
-            );
+            say(t, format_args!("Geo3D: cannot allocate memory\n"));
         }
     }
     // Gfx9000 (V9990): 슬롯 B 에 FFh 16 KiB 카트리지 + 포트 60h~6Fh (9.0.23 `v9_cart_insert`). VRAM·출력 버퍼와 화면 그림자는 따로 잡은 메모리
@@ -16057,7 +16045,7 @@ fn mm_attach<'a, O: msx::IoObserver>(
     let up = umem.as_mut_ptr().cast::<msx_core::mmusb::MmUsb>();
     // SAFETY: 위와 같다 — `MmUsb` 도 정수·배열·bool 뿐이라 0 바이트가 유효하다(약 1.1 MB).
     let vp = vmem.as_mut_ptr().cast::<msx_core::mmvid::MmVid>();
-    // SAFETY: 위와 같다 — MmVid 도 정수·배열·bool 뿐이라 0 바이트가 유효하다(약 160 KB, 전원 투입 상태는 enable_mmedia 가 reset 으로 맞춤).
+    // SAFETY: 위와 같다 — MmVid 도 정수·배열·bool 에 시계 값 `Option<u32>` 둘(`mmthumb::Thumb` 의 `t0`·`step_t0`)이 들어 있다 — 0 바이트가 `None` 인 것은 Rust 가 보장하는 배치는 아니나 이 둘은 쓰기 전에 읽지 않고(요청 시작·틱 시작에 먼저 씀) 0 은 어느 쪽이든 유효한 값이라 안전하다(약 167 KB, 전원 투입 상태는 enable_mmedia 가 reset 으로 맞춤).
     #[allow(unsafe_code)]
     // 0 바이트가 유효한 바깥 크레이트 구조체 셋을 0 으로 채운 페이지 그대로 봄 (위 SAFETY — 스택을 지나지 않게)
     msx::enable_mmedia(
@@ -16119,7 +16107,7 @@ fn boot_dev_net<'a>(
         net_drv,
         has_cart,
     } = n;
-    // 네트워크 카트리지 X86Ethernet(유선)·x86wifi(무선) (포트 28h~2Bh): 두 슬롯에 함께 꽂을 수 있다(마스터님 결정 2026-11-28 2-4, 슬롯은 기록한 칸 — 슬롯 A 에 이미 롬을 골랐으면 그 칸은 건너뜀).
+    // 네트워크 카트리지 "X86 네트워크"(유선 X86Ethernet 159 + 무선 x86wifi 168 을 합침, 포트 28h~2Bh): 슬롯 하나만 쓴다(2026-12-20 마스터님 결정, 슬롯은 기록한 칸 — 슬롯 A 에 이미 롬을 골랐으면 그 칸은 건너뜀).
     // 롬은 `Machines\Shared Roms\X86-Network.rom`(16 KiB, 있으면) 아니면 내장 UNAPI 롬(9.0.23 `assets\net\unapi.rom` 과 같음).
     // 통신은 같은 USB 컨트롤러의 USB 랜·PCI 랜(무선이 서면 무선랜, IO 코어)으로. 켜지는 카트리지는 그 드라이버가 동작하는 하나뿐이고(`cartctl::net_on_slot`), 나머지·드라이버가 없을 때는
     // 꺼져 슬롯에서 안 보인다. 무선이 켜진 카트리지면 롬이 부팅 때 안내 화면을 그리고 F2 를 3 초 기다린다(9.0.23 net_bootwait)
@@ -16131,15 +16119,21 @@ fn boot_dev_net<'a>(
             }
             None => (shell::cartctl::NET_ROM, false),
         };
-        for (slot, wifi_cart) in [(net_plan.wired_slot, false), (net_plan.wifi_slot, true)] {
-            let Some(slot) = slot else { continue };
-            let nm = if wifi_cart {
-                "x86wifi network cartridge (ports 28h-2Bh)"
-            } else {
-                "X86Ethernet network cartridge (ports 28h-2Bh)"
-            };
+        if net_plan.dropped {
+            say(
+                t,
+                format_args!(
+                    "X86 Network cartridge: settings list more than one - only the first slot is used\n"
+                ),
+            );
+        }
+        // 합친 카트리지 하나만 꽂는다 (2026-12-20): 설정의 159·168 은 같은 카트리지의 별명이고, 읽은 값은 다시 쓸 때 그대로 둔다
+        // 슬롯 A 에 이미 롬을 골랐으면 A 는 건너뛰고 다음 네트워크 슬롯에 꽂는다 (점검 2026-12-20)
+        let pick = net_plan.insert_slot(has_cart);
+        if let Some(slot) = pick.or(net_plan.slot) {
+            let nm = "network cartridge X86 Network (ports 28h-2Bh)";
             let sl = (b'A' + slot as u8) as char;
-            if slot == 0 && has_cart {
+            if pick.is_none() {
                 say(
                     t,
                     format_args!("{nm}: slot A already has a cartridge - left out\n"),
@@ -16156,14 +16150,7 @@ fn boot_dev_net<'a>(
                         }
                     ),
                 );
-                specials.set(
-                    slot,
-                    Some(if wifi_cart {
-                        settings::NET_WIFI_KIND
-                    } else {
-                        settings::NET_ETH_KIND
-                    }),
-                );
+                specials.set(slot, Some(i32::from(net_plan.cand[slot]))); // 읽은 값(159·168)을 그대로 — 동작은 칩·스위치가 정함
             } else {
                 say(
                     t,
@@ -16176,22 +16163,10 @@ fn boot_dev_net<'a>(
             i32::from(k) == shell::cartctl::NET_WIRED || i32::from(k) == shell::cartctl::NET_WIFI
         }) {
             shell::cartctl::net_resolve(m, &kinds, net_drv, net_plan.wired_on, net_plan.wifi_on);
-            let on_wifi =
-                shell::cartctl::net_on_slot(&kinds, net_drv, net_plan.wired_on, net_plan.wifi_on)
-                    .is_some_and(|s| i32::from(kinds[s]) == shell::cartctl::NET_WIFI);
-            // 보이는 것이 무선 카트리지면(꺼져 있어도) 부팅 중 롬 기다리기는 무선으로 답함
-            let wifi_host = net_drv.wifi
-                && shell::cartctl::net_shown_slot(
-                    &kinds,
-                    net_drv,
-                    net_plan.wired_on,
-                    net_plan.wifi_on,
-                )
-                .0
-                .is_some_and(|s| i32::from(kinds[s]) == shell::cartctl::NET_WIFI);
+            let mode = shell::cartctl::net_boot_mode(net_drv, net_plan.wired_on, net_plan.wifi_on);
+            // 부팅 중 롬 기다리기의 안내 여부는 호스트가 스위치·칩으로 물음마다 정함 (시작 때 한 번 고정하지 않음)
             io_boot::NetProxy::set_switches(net_plan.wired_on, net_plan.wifi_on);
             if let Some(p) = net_proxy.as_mut() {
-                io_boot::NetProxy::set_cart(wifi_host);
                 io_boot::NetProxy::set_ssid_known(cur.net_ssid().is_some());
                 m.dev.set_net_host(Some(p));
             } else {
@@ -16210,14 +16185,17 @@ fn boot_dev_net<'a>(
                     format_args!(
                         "network cartridge on: slot {} ({})\n",
                         (b'A' + s as u8) as char,
-                        if on_wifi { "x86wifi" } else { "X86Ethernet" }
+                        if mode == shell::cartctl::NetBootMode::WifiGuide {
+                            "wifi guide"
+                        } else {
+                            "wired"
+                        }
                     ),
                 );
             }
         }
     } else if let Some(p) = net_proxy.as_mut() {
         // 네트워크 카트리지 없이 시작 (스위치만 켜져 있음): 실행 중에 꽂는 카트리지가 쓰도록 호스트를 미리 붙여 둔다 (호스트는 IO 코어 시작 때만 켤 수 있음)
-        io_boot::NetProxy::set_cart(false);
         io_boot::NetProxy::set_switches(net_plan.wired_on, net_plan.wifi_on);
         io_boot::NetProxy::set_ssid_known(cur.net_ssid().is_some());
         m.dev.set_net_host(Some(p));
@@ -16884,7 +16862,7 @@ fn boot_special_carts<'a>(
     tsc_hz: u64,
     m: &mut msx_core::machine::Machine<'a, msx::Msx<'a, ()>>,
     specials: &mut shell::cartctl::Specials<'a>,
-    ini: &Settings,
+    (ini, machine_id): (&Settings, &str), // 설정과 기종 이름 (X86 Multimedia 복원의 내장 롬 가림용)
     usbio: &mut Option<io_boot::Storage>,
     fwv: &mut Option<&'static mut fwvol::FwVols>,
 ) {
@@ -16925,10 +16903,39 @@ fn boot_special_carts<'a>(
                         }
                     }
                 }
-                let rom = rom_buf
-                    .as_deref()
-                    .filter(|_| rom_n > 0)
-                    .map(|b| &b[..rom_n]);
+                // X86 Multimedia 가 슬롯 A 가 아닌 곳에 꽂혀 있던 기록(기종 상태 저장 2 는 슬롯마다 기억): 실행 중 꽂기(`main_loop` 의 `SPK_MMEDIA`)와 같이
+                // 소리·USB·영상 장치를 처음 한 번 달고, 롬은 `Machines\Shared Roms\X86-Multimedia.rom`(있으면) 또는 내장본으로 준다 (`needs_rom` 이 false 라 위에서는 안 읽음)
+                let mm = sp.how == msx_core::spcat::SPK_MMEDIA;
+                let mm_img;
+                if mm {
+                    let mut mm_file = hal::uefi::alloc_pages(t, SLOT_A_SPECIAL_ROM, false);
+                    let mm_n = mm_file.as_deref_mut().and_then(|b| {
+                        usbmenu::read_path(
+                            &mut *v,
+                            tsc_hz,
+                            &mut *scr,
+                            "\\Machines\\Shared Roms\\X86-Multimedia.rom",
+                            b,
+                        )
+                    });
+                    mm_img = mm_rom_image(
+                        mm_file.as_deref().filter(|_| mm_n.is_some()),
+                        machine_id,
+                    );
+                    if m.dev.ext.mm.mvs.is_none() {
+                        let _ = mm_attach(t, m, ini);
+                    }
+                } else {
+                    mm_img = [0xFF; SLOT_A_SPECIAL_ROM];
+                }
+                let rom = if mm {
+                    Some(&mm_img[..])
+                } else {
+                    rom_buf
+                        .as_deref()
+                        .filter(|_| rom_n > 0)
+                        .map(|b| &b[..rom_n])
+                };
                 // 외부장치(MSX-AUDIO·FS-CA1·MoonSound·Joyrex·Makoto·MSX-MIDI·SFG·디스크 인터페이스 …)도 같은 길 — 칩 메모리는 `extdev` 가 잡음
                 match extdev::insert(t, m, specials, n, sp, rom, Some(&mut *v), tsc_hz) {
                     Ok(ins) => {
@@ -17410,8 +17417,18 @@ struct BootCur<'a> {
     ath_ini: &'a Option<shell::wifiwin::Ath10kIni>,
     prn: &'a Prn,
     gfx9000: bool,
-    v9968: bool,
     fm_towns: bool,
+}
+
+/// 기종 원래 VDP (0 TMS9918 · 1 V9938 · 2 V9958 · 3 V9968) — 옵션>화면 VDP 종류 줄이 "기종 VDP" 칩에 이름으로 보임
+fn vdp_own_of<O: msx::IoObserver>(m: &msx_core::machine::Machine<'_, msx::Msx<'_, O>>) -> u8 {
+    use msx_core::vdp::VdpKind as K;
+    match m.dev.video.vdp_base {
+        K::Tms9918 => 0,
+        K::V9938 => 1,
+        K::V9958 => 2,
+        K::V9968 => 3,
+    }
 }
 
 /// 지금 설정 (자동 저장·창의 "설정 저장"이 통째로 씀)을 읽은 설정에서 시작해 부팅에서 정해진 값으로 덮어 만든다 (`main_loop` 앞쪽을 옮긴 것).
@@ -17440,7 +17457,6 @@ fn boot_cur(c: BootCur<'_>) -> Settings {
         ath_ini,
         prn,
         gfx9000,
-        v9968,
         fm_towns,
     } = c;
     // 지금 설정 (자동 저장·창의 "설정 저장"이 통째로 씀). 3차 A: 읽은 설정에서 시작한다 — 아래에서 따로 정하지 않는 키
@@ -17467,9 +17483,9 @@ fn boot_cur(c: BootCur<'_>) -> Settings {
     cur.scsi = (ini.scsi.is_some() || scsi.is_some()).then(|| scsi.unwrap_or(0));
     // 네트워크 카트리지 종류·스위치 (옮긴 것이면 x86wifi 168 로 — 9.0.23 은 settings_changed 로 다음 저장 때 씀)
     cur.net = (ini.net.is_some() || net_cart).then_some(
-        match (net_cart, net_plan.wired_slot, net_plan.wifi_slot) {
-            (true, Some(0), _) => settings::NET_ETH_KIND as u8,
-            (true, _, Some(0)) => settings::NET_WIFI_KIND as u8,
+        // 합친 카트리지: 읽은 값(159 또는 168)을 그대로 되씀
+        match (net_cart, net_plan.slot) {
+            (true, Some(0)) => net_plan.kind as u8,
             _ => 0,
         },
     );
@@ -17524,7 +17540,6 @@ fn boot_cur(c: BootCur<'_>) -> Settings {
     cur.mp4_fast = ini.mp4_fast;
     cur.mp4_skip_nonref = ini.mp4_skip_nonref;
     cur.gfx9000 = (ini.gfx9000.is_some() || gfx9000).then_some(gfx9000);
-    cur.v9968 = (ini.v9968.is_some() || v9968).then_some(v9968);
     cur.fm_towns = ini.fm_towns.or(fm_towns.then_some(2));
     cur.key_remap = ini.key_remap;
     cur.shortcuts = ini.shortcuts;
@@ -17583,10 +17598,9 @@ fn boot_cart_need(n: BootNeed<'_>) -> usize {
             0
         }
         + if net_cart {
-            [net_plan.wired_slot, net_plan.wifi_slot]
+            net_plan
+                .insert_slot(cart.is_some())
                 .into_iter()
-                .flatten()
-                .filter(|&s| !(s == 0 && cart.is_some()))
                 .count()
                 * msx::cart_bytes(Mapper::Net, SLOT_A_SPECIAL_ROM)
         } else {
@@ -17684,6 +17698,9 @@ struct Carry {
     fwv: Option<&'static mut fwvol::FwVols>,
     /// 기종을 바꿔도 이어 쓰는 MIDI 음원
     midi: Option<MidiCarry>,
+    /// 같은 기종 다시 시작(VDP 종류 바꿈)이면 참: 기종이 바뀐 것이 아니라서 `hd` 의 하드 이미지(마스터·슬레이브)를 이어 켬
+    same: bool,
+    hd: [shell::envrec::CStr<{ shell::envrec::HD_PATH }>; 2],
 }
 
 /// 켜서 끝낼 때까지 한 번. 기종을 바꾸려고 나왔으면 `true`
@@ -17702,7 +17719,9 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
         return false;
     };
     // 메뉴에서 다른 기종을 골라 다시 켠 것이면 기종별 기록 적용 때 이전 기종의 가상 하드·하드 이미지를 이어받지 않는다 (9.0.23 `env_apply` 의 `changed`)
-    let machine_changed = carry.machine.is_some();
+    let same_restart = core::mem::take(&mut carry.same);
+    let keep_hd = core::mem::take(&mut carry.hd);
+    let machine_changed = shell::envrec::EnvStore::machine_changed(carry.machine.is_some(), same_restart);
     if let Some(n) = carry.machine.take() {
         ini.set_machine(n); // 설정을 못 썼어도(읽기 전용 USB) 고른 기종으로
     }
@@ -17724,7 +17743,11 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
         name,
         machine_changed,
         spec.prof.trpause,
-        ["", ""],
+        if same_restart {
+            [keep_hd[0].as_str(), keep_hd[1].as_str()]
+        } else {
+            ["", ""]
+        },
     );
     // 시험용 카트리지 (시험판 전용, 읽기만): CART1.ROM(매퍼 자동 판별) → 없으면 SOUNDTEST.ROM(Konami SCC)
     let cart_buf = hal::uefi::alloc_pages(t, CART_MAX, false).unwrap_or_default();
@@ -17783,7 +17806,6 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
         gfx9000,
         mmedia_cart,
         fm_towns,
-        v9968,
     } = dv;
     // 소프트웨어 MIDI 음원 방식 (9.0.23 MidiSynth: 0 끔 · 1 FM · 2 SoundFont · 3 MT-32/CM-32L · 4 SC-55) 과 필요한 롬·SoundFont
     // 키가 없으면 9.0.23 처럼 SoundFont(`midi_synth = GM_SF2`) — SoundFont 가 없으면 음원이 FM 으로 내려감(`midi_synth_apply`·`Gm5::set_mode`)
@@ -17936,6 +17958,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
     // 키보드(PS/2·펌웨어 USB)도 여기서 먼저 시작한다(아래 키보드 단계에서 다시 시작하지 않음).
     let mut pre_ps2: Option<hal::uefi::ps2::Ps2Info> = carry.ps2;
     if usbio.is_none() {
+        bootlog::note_no_io_core(); // 기록 머리에 "끝낼 때만 저장" 한 줄 (시험판 전용, 제품판은 빈 함수)
         // 펌웨어 USB 로 계속하는 길의 단계 (1번 노트북 12/18 기록: usbio.done → mp 사이 7.5 초가 이 구간 — 어디서 걸리는지 보려고)
         bootlog::diag_stage("fw.connect");
         if !early_connect {
@@ -18049,7 +18072,6 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
         ath_ini: &ath_ini,
         prn: &prn,
         gfx9000,
-        v9968,
         fm_towns,
     });
     let mut wifi_cut_at = 0u64; // 꺼진 무선 끊기를 1 초에 한 번만 (TSC)
@@ -18151,7 +18173,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
     );
     boot_dev_audio(t, &mut m, &spec, &ini, music, &mut moon_rom);
     boot_dev_cart_a(&mut m, t, &mut cur, cart, cart_buf);
-    boot_dev_video(t, &mut m, &mut scr, &mut mixer, fm_towns, v9968, gfx9000);
+    boot_dev_video(t, &mut m, &mut scr, &mut mixer, fm_towns, gfx9000);
     boot_dev_slot_a(
         t,
         &mut m,
@@ -18383,7 +18405,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
         tsc_hz,
         &mut m,
         &mut specials,
-        &ini,
+        (&ini, spec.prof.id),
         &mut usbio,
         &mut link.fwv,
     ); // 특수 카트리지 표의 일반 종류 꽂기
@@ -18530,6 +18552,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
     let mut hd_ask: Option<(usize, u64, u8, [u8; io_svc::PATH_MAX])> = None; // 하드 이미지를 이을 카트리지를 고르는 창(15)을 열 일: (경로 길이, 크기, 이미지 안 NEXTOR.SYS 버전, 경로)
     let mut reboot_after = false; // "PC 재부팅" 확인에서 예 — 끝낼 때와 같은 정리를 한 뒤 PC 를 다시 시작 (9.0.23 `A_REBOOT_NOW`)
     let mut switch_to: Option<&'static str> = None; // 기종 고르기 창에서 고른 기종 — 끝낼 때와 같은 정리를 한 뒤 그 기종으로 다시 켬
+    let mut same_restart = false; // 위 다시 켜기가 '같은 기종 다시 시작'(VDP 종류 바꿈)이면 참 — 기종이 바뀐 것이 아니므로 하드 이미지를 이어 감
     let mut mach_store: Option<&'static mut [shell::machwin::Entry]> = None; // 기종 고르기 창의 목록 자리 (처음 열 때 한 번 잡음)
     let mut font_cache = usbart::FontCache::default(); // 언어 창에서 고른 글꼴 (한 번 읽은 것은 다시 안 읽음)
     // ---- 메뉴 막대·실행 단축키 (UI-1): 속도·CTRL 리셋·알림·PC 포인터·녹음 녹화
@@ -18579,6 +18602,11 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
         midi_spare,
     });
     app.menu.wired_card = net_drv.wired;
+    // 알림은 프로그램이 도는 동안 한 번만 (기종을 바꿔 `main_loop` 가 다시 들어와도 되풀이하지 않음)
+    static NET_DUP_SHOWN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if net_plan.dropped && !NET_DUP_SHOWN.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        app.disp.toast.f(S::NwNetDup, format_args!("")); // 옛 설정에 네트워크 카트리지가 둘 이상이라 첫 슬롯만 꽂았음 (부팅 로그에도 한 줄)
+    }
     if let Some((b, kind)) = midi_pruned {
         let name = if kind == msx_core::mididev::MDK_GS {
             shell::propwin::GS_MODELS.iter().find(|m| Some(m.1) == app.cur.sc55_set).map_or("SC-55", |m| m.0)
@@ -18608,8 +18636,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                     || dual_psg
                     || hbi55
                     || rs232
-                    || (net_cart
-                        && (net_plan.wired_slot == Some(0) || net_plan.wifi_slot == Some(0)))
+                    || (net_cart && net_plan.slot == Some(0))
                     || mmedia_cart
                     || (vhd_cart.is_some() && ini.vhd_cart_slot() == 0)
                     || scsi.is_some(),
@@ -18846,6 +18873,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
     let mut cart_seen: [Option<i32>; msx::CART_SLOTS] =
         core::array::from_fn(|n| app.cs.specials.kind(n));
     let mut off_noticed = 0u32;
+    app.vdp_boot = app.cur.vdp_kind.unwrap_or(0).min(2); // 이번 부팅이 쓴 VDP 종류
     loop {
         // 방식에 따라 이 바퀴를 어떻게 돌지: 끝내는 중이면 나가고, 앞 바퀴의 메뉴·창 표시가 `continue` 로 남았으면 기계 방식으로 되돌림
         if app.misc.mode == Mode::Quit {
@@ -18903,6 +18931,10 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
         }
         // 네트워크 카트리지 켜짐 규칙 (마스터님 결정 2026-11-28 2-4): 꽂고 빼고 상태를 불러온 뒤에도 그 드라이버가 동작하는 카트리지 하나만 켜 둔다 (이미 맞으면 아무 일 없음)
         {
+            // 합친 카트리지는 한 슬롯뿐 (2026-12-20): 옛 상태 파일 등으로 둘 이상이 들어오면 뒤의 것을 빼고 알림
+            if app.cs.specials.net_dedupe(&mut app.m) > 0 {
+                app.disp.toast.f(S::NwNetDup, format_args!(""));
+            }
             let kinds = app.cs.specials.present_kinds(&app.m);
             shell::cartctl::net_resolve(
                 &mut app.m,
@@ -19250,6 +19282,9 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                             Err(e) => return e,
                         };
                         if let Some(h) = state_head(&buf[..size])
+                            && (h.ver <= 1
+                                || h.v9968 == media.v9968
+                                || msx::can_set_vdp_v9968(&app.m, h.v9968))
                             && let Some(plan) = media.reinsert_plan(&h)
                             && plan != shell::stfile::Reinsert::default()
                         {
@@ -19655,6 +19690,20 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                     },
                 )
             };
+        }
+        // 옵션>화면>VDP 종류를 바꾸고 옵션 창을 닫음: 칩 종류·위쪽 VRAM·포트가 기계를 만들 때 정해지므로, 기종을 다시 시작해 새 종류로 켠다 (기종 바꾸기와 같은 길, 설정은 그 길이 저장)
+        // 이 바퀴에 끝내기·PC 재시작 동작이 걸려 있으면 그쪽이 이긴다 (끝내기를 눌렀는데 재시작이 되지 않게)
+        if app.cur.vdp_kind.unwrap_or(0).min(2) != app.vdp_boot
+            && !matches!(run, Some(Act::Exit | Act::Reboot))
+        {
+            app.exit_silence(&mut usbio);
+            if app.audio.midi_out.rec_pending() {
+                midi_rec_save!();
+            }
+            switch_to = Some(name);
+            same_restart = true; // 같은 기종 다시 시작 — 하드 이미지를 그대로 이어 켬
+            app.misc.mode = Mode::Quit;
+            continue;
         }
         if app.audio.midi_out.flush_due && run.is_none() {
             midi_rec_save!(); // 가득 찼거나 5 초 조용함 (9.0.23 `midi_frame`)
@@ -22354,6 +22403,11 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
     if let Some(n) = switch_to {
         carry.midi = Some(app.midi_carry());
         carry.machine = Some(n);
+        carry.same = same_restart;
+        if same_restart {
+            carry.hd[0].set(media.hard().as_bytes());
+            carry.hd[1].set(hd2_cur.as_str().as_bytes());
+        }
         carry.fwv = app.link.fwv.take();
         let Disp {
             vsync,
@@ -22399,3 +22453,6 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     bootlog::panic_report(info)
 }
 
+// [시험용 소스] diag 전용 — 제품판·개인판에 들어가면 안 됨
+
+// [시험용 소스] diag 전용 — 제품판·개인판에 들어가면 안 됨

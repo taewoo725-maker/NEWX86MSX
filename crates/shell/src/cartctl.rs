@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-16
+// made in Kim.T.W. 수정일 : 2026-12-20
 //! 실행 중 카트리지 넣기·빼기 (빠진 기능 M-6, 9.0.23 `fe.c` `cart_insert_file`·`special_apply`·`cart_remove`·`fe_extdev.inc` 의 기계 쪽).
 //! 메뉴(파일 고르기·특수 카트리지 목록 `msx_core::spcat`)는 UI 가 그리고, 여기 `pub fn` 들을 부른다. 파일 읽기(롬·zip·DB)는 부르는 쪽 몫:
 //! 롬 파일을 읽어 `insert_rom` 에 주거나(zip 이면 `msx_core::zipx::extract` 로 먼저 풀 것), 특수 카트리지는 `insert_special` 에 (롬이 필요한 종류는 `rom_candidates` 의 경로를 읽어) 준다.
@@ -14,7 +14,8 @@
 //!
 //! 아직 실행 중에 못 꽂는 종류(`InsertError::Unsupported`): 외장 매퍼 RAM(MAPRAM 5~9)·V9990(58)·
 //! Nowind(표에 자리만) — 시작 때 설정(`Cart1Special=` 등)으로 되는 것은 `main.rs` 의 시작 길이 맡는다.
-//! V9968(71)·Gfx9000(58)은 실행 중에 슬롯에 빈 16 KiB 카트리지를 꽂아 보이게 하고, 장치(본체 VDP 교체 + Geo3D / V9990 칩)는 껍데기 `extdev` 가 켠다 (빼면 원래대로).
+//! Gfx9000(58)은 실행 중에 슬롯에 빈 16 KiB 카트리지를 꽂아 보이게 하고, 장치(V9990 칩)는 껍데기 `extdev` 가 켠다 (빼면 원래대로).
+//! V9968 롬팩(71)은 2026-12-20 없앴다 — 본체 VDP 종류는 옵션>화면>VDP 종류 설정(`VdpKind`)이 부팅 때 정한다.
 
 use crate::cartdb::{self, Choice};
 use msx_core::cart::Mapper;
@@ -71,8 +72,6 @@ pub enum Dev {
     Vhd,
     /// Gfx9000(V9990): VRAM·출력 버퍼를 잡아 `msx::enable_v9990` (9.0.23 `v9_cart_insert`)
     V9990,
-    /// V9968 롬팩: 위쪽 VRAM 128 KiB 와 Geo3D 를 잡아 `msx::enable_v9968`·`enable_geo3d`
-    V9968,
 }
 
 /// 슬롯 `n` 이 쓸 수 있는가 (기종 배치에 있음)
@@ -344,7 +343,6 @@ pub fn insert_special<'a, O: IoObserver>(
         spcat::SPK_MSXMIDI if sp.kind == 67 => (Mapper::Plain, Fill::Slice(need_rom()?), false),
         spcat::SPK_AUDIO
         | spcat::SPK_V9990
-        | spcat::SPK_V9968
         | spcat::SPK_JOYREX
         | spcat::SPK_DUALPSG
         | spcat::SPK_MAKOTO
@@ -419,7 +417,6 @@ pub fn insert_special<'a, O: IoObserver>(
         }
         spcat::SPK_MAKOTO => dev = Dev::Makoto,
         spcat::SPK_V9990 => dev = Dev::V9990,
-        spcat::SPK_V9968 => dev = Dev::V9968,
         spcat::SPK_NET => dev = Dev::Net,
         spcat::SPK_VHD | spcat::SPK_VHD3 => {
             m.dev.media.vhd.v3 = sp.how == spcat::SPK_VHD3; // 2.x 판과 3.0 판은 드라이버가 다름 (하이퍼콜 규격)
@@ -445,11 +442,13 @@ pub fn free_cart_slot<O: IoObserver>(m: &Machine<'_, Msx<'_, O>>) -> Option<usiz
 /// 9.0.23 `x86_cart_in_other_slot`(8.0.187): X86MSX 묶음(`SPG_X86`) 카트리지는 한 종류가 한 슬롯에만 — 다른 슬롯에 같은 종류가 꽂혀 있으면 `true`
 /// (메뉴의 그 줄은 흐리게, 꽂기는 거절). `kinds[i]` = 슬롯 i 에 꽂힌 특수 카트리지 종류(없으면 −1, [`Specials::present_kinds`])
 pub fn x86_in_other_slot(kinds: &[i16], slot: usize, kind: i32) -> bool {
-    spcat::by_kind(kind).is_some_and(|sd| sd.group == spcat::SPG_X86)
-        && kinds
-            .iter()
-            .enumerate()
-            .any(|(n, &k)| n != slot && i32::from(k) == kind)
+    // 합친 네트워크 카트리지(2026-12-20): 59 와 68 은 같은 카트리지라 서로 다른 슬롯에 있어도 "같은 종류"
+    let net = |k: i32| k == NET_WIRED || k == NET_WIFI;
+    spcat::by_kind(kind).is_some_and(|sd| sd.group == spcat::SPG_X86 || net(kind))
+        && kinds.iter().enumerate().any(|(n, &k)| {
+            let k = i32::from(k);
+            n != slot && (k == kind || (net(kind) && net(k)))
+        })
 }
 
 /// 유선 X86Ethernet 의 종류 번호 (설정 값 159)
@@ -479,25 +478,42 @@ pub struct NetDrv {
     pub wifi: bool,
 }
 
-/// 켜질 네트워크 카트리지의 슬롯 (마스터님 결정 2026-11-29): 켜짐은 **사용자가 켠 스위치**(`wired_on`·`wifi_on` — 유선 창 맨 위 줄·무선 창 F2, 설정 `NetWiredOn`·`NetWifiOn`)
-/// **그리고 그 드라이버가 동작할 때**뿐이다. MSX 에 보이는 네트워크 카트리지는 하나라서 둘 다 켜졌으면 무선(부팅 안내 화면이 있는 쪽)이고,
+pub use msx_core::netboot::NetBootMode;
+
+/// 합친 네트워크 카트리지("X86 네트워크")의 동작 — 칩 있음·스위치만으로 정함 (설계 3-2, 순수 함수는 `msx_core::netboot::net_boot_mode`)
+pub fn net_boot_mode(drv: NetDrv, wired_on: bool, wifi_on: bool) -> NetBootMode {
+    msx_core::netboot::net_boot_mode(drv.wired, drv.wifi, wired_on, wifi_on)
+}
+
+/// 합친 네트워크 카트리지("X86 네트워크")가 꽂힌 슬롯 — 종류 59·68 어느 쪽이든 같은 카트리지이고, 둘이 있으면 먼저 나온 슬롯 하나
+pub fn net_cart_slot(kinds: &[i16]) -> Option<usize> {
+    kinds
+        .iter()
+        .position(|&x| i32::from(x) == NET_WIRED || i32::from(x) == NET_WIFI)
+}
+
+/// 켜질 네트워크 카트리지의 슬롯 (2026-12-20 합침): 카트리지 하나가 **칩 있음·스위치**로 정해지는 동작([`net_boot_mode`])이 `Wired`·`WifiGuide` 일 때만 켜진다.
+/// 스위치는 사용자가 켠 것(`wired_on`·`wifi_on` — 유선 창 맨 위 줄·무선 창 F2, 설정 `NetWiredOn`·`NetWifiOn`).
 /// 인터넷이 어느 랜카드로 나가는지는 카트리지와 상관없이 IO 코어가 정한다 (유선 먼저 — `net::use_wifi`).
 /// `kinds[i]` = 슬롯 i 에 꽂힌 특수 카트리지 종류 ([`Specials::present_kinds`])
 pub fn net_on_slot(kinds: &[i16], drv: NetDrv, wired_on: bool, wifi_on: bool) -> Option<usize> {
-    let find = |k: i32| kinds.iter().position(|&x| i32::from(x) == k);
-    find(NET_WIFI)
-        .filter(|_| drv.wifi && wifi_on)
-        .or_else(|| find(NET_WIRED).filter(|_| drv.wired && wired_on))
+    match net_boot_mode(drv, wired_on, wifi_on) {
+        NetBootMode::Wired | NetBootMode::WifiGuide => net_cart_slot(kinds),
+        NetBootMode::OfflineGuide | NetBootMode::Off => None,
+    }
 }
 
-/// 슬롯에 보일 네트워크 카트리지: 켜질 것([`net_on_slot`])이 없으면 꽂힌 무선 카트리지 — 꺼져 있어도 롬이 부팅 안내 화면을 그린다
-/// (마스터님 2026-12-08). 돌려줌 = (슬롯, 꺼진 무선인가)
+/// 슬롯에 보일 네트워크 카트리지: 켜질 것([`net_on_slot`])이 없어도 `OfflineGuide`(무선 칩만 있고 꺼짐)면 롬이 부팅 안내 화면을 그린다
+/// (마스터님 2026-12-08). `Off`(칩이 둘 다 없음 등)는 숨김 (설계 결정 5). 돌려줌 = (슬롯, 꺼진 무선 안내인가)
 pub fn net_shown_slot(kinds: &[i16], drv: NetDrv, wired_on: bool, wifi_on: bool) -> (Option<usize>, bool) {
-    if let Some(s) = net_on_slot(kinds, drv, wired_on, wifi_on) {
-        return (Some(s), false);
+    match net_boot_mode(drv, wired_on, wifi_on) {
+        NetBootMode::Wired | NetBootMode::WifiGuide => (net_cart_slot(kinds), false),
+        NetBootMode::OfflineGuide => {
+            let s = net_cart_slot(kinds);
+            (s, s.is_some())
+        }
+        NetBootMode::Off => (None, false),
     }
-    let w = kinds.iter().position(|&x| i32::from(x) == NET_WIFI);
-    (w, w.is_some())
 }
 
 /// 켜짐 규칙대로 기계의 네트워크 카트리지를 맞춘다 (이미 맞으면 아무 일 없음 — 프레임마다 불러도 됨). 꽂고 빼고 상태를 불러온 뒤에도 이것으로 다시 정한다.
@@ -670,10 +686,6 @@ impl<'a> Specials<'a> {
                 self.last[g] = -1;
             }
         }
-        if k == 71 {
-            msx::enable_v9968(m, None); // V9968 빼기: 본체 원래 VDP 로
-            msx::enable_geo3d(m, None);
-        }
         if k == 58 || k == i32::from(spcat::VIDEO9000_KIND) {
             msx::enable_v9990(m, None); // Gfx9000·Video9000 빼기: 칩을 끄고 포트 60h~6Fh 를 I/O 사슬에서 뺌
         }
@@ -682,6 +694,24 @@ impl<'a> Specials<'a> {
             *g = None;
         }
         msx::eject_cart(m, n)
+    }
+
+    /// 합친 네트워크 카트리지는 한 슬롯뿐 (2026-12-20): 네트워크 카트리지(`Mapper::Net`)가 둘 이상이면 첫 번째만 두고 뒤의 것을 뺀다.
+    /// 옛 상태 파일·옛 설정이 두 슬롯에 꽂았던 것을 불러왔을 때를 위한 정리. 뺀 개수. 프레임마다 불러도 되게 슬롯 몇 칸만 본다
+    pub fn net_dedupe<O: IoObserver>(&mut self, m: &mut Machine<'a, Msx<'a, O>>) -> usize {
+        let is_net = |m: &Machine<'a, Msx<'a, O>>, s: usize| {
+            m.dev.slots.carts[s].as_ref().is_some_and(|c| c.mapper == Mapper::Net)
+        };
+        let Some(first) = (0..msx::CART_SLOTS).find(|&s| is_net(m, s)) else {
+            return 0;
+        };
+        let mut n = 0;
+        for s in first + 1..msx::CART_SLOTS {
+            if is_net(m, s) && self.eject(m, s) {
+                n += 1;
+            }
+        }
+        n
     }
 
     /// 특수 카트리지를 꽂는다 (9.0.23 `special_apply`): 같은 것이 이미 있으면 [`InsertError::Same`], 아니면 옛 카트리지를 빼고(장치 정리 포함) [`insert_special`]

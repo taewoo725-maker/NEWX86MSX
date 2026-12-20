@@ -1,4 +1,4 @@
-# made in Kim.T.W. 수정일 : 2026-12-20
+# made in Kim.T.W. 수정일 : 2026-12-21
 [workspace]
 resolver = "3"
 members = [
@@ -28,7 +28,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.10"
+version = "0.5.11"
 edition = "2024"
 license = "GPL-3.0-or-later"
 

@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-09
+// made in Kim.T.W. 수정일 : 2026-12-20
 //! X86 Multimedia 의 USB 직접 접근 (9.0.23 `src/mmusb.c`·`mmusb.h`, 읽기 전용): 영상 포트 24h~27h 의 명령 20h~29h.
 //! USB 를 MSX-DOS 드라이브로 붙이지 않고, MSX 쪽 재생기(X86MP3·X86MV)가 카트리지에게 "USB 목록 → 폴더 목록 → 파일 열기·읽기"를 시킨다.
 //! 명령은 24h 에 쓰고, 인자는 26h 로 차례로(작은 바이트부터), 결과는 25h 에서 차례로 읽는다 ([`crate::mmvid`] 가 포트를 맡고 이 모듈을 부른다).
@@ -24,6 +24,37 @@ pub const MMU_ERR: u8 = 8;
 pub const MMU_LEND: u8 = 16;
 /// 한 폴더에서 다루는 항목 수 최대
 pub const MAXE: usize = 4096;
+
+/// USB 를 기다리는 길 이름표 (시험판 `usb-route` 에서만 값을 남김 — 어느 길이 얼마나 기다리는지 로그에 길별로 세려고)
+pub const ROUTE_LIST: u8 = 1;
+pub const ROUTE_READ: u8 = 2;
+pub const ROUTE_VID_DRAW: u8 = 3;
+pub const ROUTE_VID_FEED: u8 = 4;
+pub const ROUTE_MP3_OPEN: u8 = 5;
+pub const ROUTE_IMG_READ: u8 = 6;
+pub const ROUTE_FIND: u8 = 7;
+pub const ROUTE_THUMB: u8 = 8;
+/// 가상 하드 읽기 (진단판 측정): 받아 둔 덩어리에서 바로 답한 횟수 / MSX 가 기다린 횟수와 시간
+pub const ROUTE_HD_HIT: u8 = 9;
+pub const ROUTE_HD_STALL: u8 = 10;
+/// 이름표 개수 (0 = 이름 없는 길 포함)
+pub const ROUTE_COUNT: usize = 11;
+
+#[cfg(feature = "usb-route")]
+static ROUTE_NOW: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// 지금부터 USB 를 부르는 길 이름표를 붙인다 (0 = 떼기). 제품판에서는 아무것도 안 함
+#[inline(always)]
+pub fn usb_route(_r: u8) {
+    #[cfg(feature = "usb-route")]
+    ROUTE_NOW.store(_r, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// 지금 붙은 길 이름표 (시험판 전용)
+#[cfg(feature = "usb-route")]
+pub fn usb_route_now() -> u8 {
+    ROUTE_NOW.load(core::sync::atomic::Ordering::Relaxed)
+}
 /// 이름 상자 크기(끝 NUL 포함) — 9.0.23 은 384 였으나 우리는 255 바이트 + NUL 로 줄여 4096 개가 약 1.1 MB
 pub const NAME_LEN: usize = 256;
 const RES_MAX: usize = 1100;
@@ -97,6 +128,11 @@ pub trait UsbHost {
     /// 읽기는 [`UsbHost::nb_chunk`] 경계를 넘지 않아야 바로 답을 받는다. 기본은 기다리는 `read_at`
     fn read_stream_nb(&mut self, path: &[u8], off: u32, buf: &mut [u8]) -> Option<bool> {
         Some(self.read_at(path, off, buf))
+    }
+    /// 영상 재생(X86MV)이 쓰는 기다리지 않는 읽기 — [`UsbHost::read_stream_nb`] 와 같은데 받아 두는 칸이 따로다 (`which` 0 = 화면 읽기, 1 = 소리 조각 읽기. 서로·소리 흐름·가상 하드와 덩어리를 밀어내지 않음).
+    /// 읽기는 [`UsbHost::nb_chunk`] 경계를 넘지 않아야 바로 답을 받는다. 기본은 [`UsbHost::read_stream_nb`] (= 기다리는 `read_at`)
+    fn read_vid_nb(&mut self, _which: u8, path: &[u8], off: u32, buf: &mut [u8]) -> Option<bool> {
+        self.read_stream_nb(path, off, buf)
     }
     /// 기다리지 않는 읽기가 한 번에 받아 두는 덩어리 크기 (0 = 기다리지 않는 읽기 없음 — 모두 기다리는 읽기)
     fn nb_chunk(&self) -> u32 {
@@ -511,7 +547,9 @@ impl MmUsb {
         } else {
             self.rvalid = false;
             let dir = self.path;
+            usb_route(ROUTE_LIST);
             let r = host.list(&dir[..slen(&dir)], &mut self.ents);
+            usb_route(0);
             if r < 0 {
                 return false;
             }
@@ -720,7 +758,10 @@ impl MmUsb {
                         n = n.min(self.fsize - self.fpos);
                         let mut tmp = [0u8; 1024];
                         let p = self.fpath;
-                        if !host.read_at(&p[..slen(&p)], self.fpos, &mut tmp[..n as usize]) {
+                        usb_route(ROUTE_READ);
+                        let rd_ok = host.read_at(&p[..slen(&p)], self.fpos, &mut tmp[..n as usize]);
+                        usb_route(0);
+                        if !rd_ok {
                             st |= MMU_ERR;
                         } else {
                             for &b in &tmp[..n as usize] {

@@ -1,4 +1,4 @@
-# made in Kim.T.W. 수정일 : 2026-12-13
+# made in Kim.T.W. 수정일 : 2026-12-20
 [package]
 name = "msx-core"
 description = "L3: MSX machine core (pure computation, knows no threads, firmware or OS)"
@@ -9,6 +9,7 @@ license.workspace = true
 [features]
 default = ["sc8850"]
 sc8850 = ["msx-synth/sc8850"]
+usb-route = []
 
 [dependencies]
 msx-types = { path = "../msx-types" }

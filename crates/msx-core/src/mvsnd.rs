@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-09
+// made in Kim.T.W. 수정일 : 2026-12-20
 //! X86 Multimedia 카트리지의 소리 쪽 (9.0.23 `src/mvsnd.c`·`mvsnd.h`, `MAPPER_MMEDIA`) — 메모리 창 없음, I/O 2Ch~2Fh.
 //!
 //! MSX 쪽 재생기(X86MV 의 MV2 등)가 MP3 바이트를 2Dh 로 흘려 보내면 이 장치가 해독해 믹서의 `MMX` 채널로 낸다.
@@ -1351,7 +1351,12 @@ impl MvSnd {
             // OPEN_USB_MP3: 열기 실패면 멈춘 상태 + 정보 0
             0x0C => {
                 if let Some(f) = f
-                    && !self.open_mp3_file(f)
+                    && {
+                        crate::mmusb::usb_route(crate::mmusb::ROUTE_MP3_OPEN); // 시험판 길 이름표
+                        let ok = self.open_mp3_file(f);
+                        crate::mmusb::usb_route(0);
+                        !ok
+                    }
                 {
                     self.stream_clear();
                     self.src = 0;

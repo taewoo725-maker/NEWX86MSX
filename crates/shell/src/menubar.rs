@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-12
+// made in Kim.T.W. 수정일 : 2026-12-20
 //! 메뉴 막대(파일·실행·옵션·도구·도움말) — 9.0.23 `kernel/fe.c` 의 `m_file`·`m_run`·`m_options`·`m_tools`·`m_help`·`m_media`·`m_cart1~8`·`m_diska/b`·
 //! `m_tape`·`m_hd`·`m_prn`·`m_system`·특수 카트리지 메뉴(`sp_menu`, `msx_core::spcat` 표)의 구조와 키·마우스 조작.
 //!
@@ -484,10 +484,16 @@ fn special_items(slot: u8, g: u8, out: &mut [Item; MAX_ITEMS]) -> usize {
             out[n] = Item::Sub(Label::Text(name), Menu::Special(slot, grp - 1));
             n += 1;
         } else if let Some(c) = spcat::at(usize::from(idx)) {
-            out[n] = if c.kind < 0 || c.how == spcat::SPK_NOT_YET {
-                Item::Info(Label::Text(c.name), Info::Blank)
+            // 합친 네트워크 카트리지(59)는 화면 이름을 언어에 맞춰 (카탈로그 이름은 영어 한 줄뿐이라 여기서 고름)
+            let name = if c.kind == 59 {
+                crate::browse_ui::pick("X86 네트워크", "X86 Network", "X86 ネットワーク")
             } else {
-                Item::Act(Label::Text(c.name), Act::SpecialKind(slot, c.kind as u8))
+                c.name
+            };
+            out[n] = if c.kind < 0 || c.how == spcat::SPK_NOT_YET {
+                Item::Info(Label::Text(name), Info::Blank)
+            } else {
+                Item::Act(Label::Text(name), Act::SpecialKind(slot, c.kind as u8))
             };
             n += 1;
         }

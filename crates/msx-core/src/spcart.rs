@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-09
+// made in Kim.T.W. 수정일 : 2026-12-20
 //! 특수 카트리지 객체 — 카트리지 슬롯(`Msx::carts`)에 롬으로 꽂지 않고 껍데기 설정(`Cart1Special`)으로 켜는 카트리지 중
 //! 자기 음원 칩을 가진 것: Joyrex PSG(특수 카트리지 14, SN76489)·Dual MSX PSG(특수 카트리지 75)와 Makoto(SuperSoniqs YM2608).
 //! 롬 카트리지 안 칩 묶음 [`Sfg`](Yamaha SFG-01·05)도 여기 두고, 그 카트리지의 [`crate::cart::Cart::sfg`] 로 들어간다.
@@ -158,8 +158,8 @@ impl Default for Mmedia<'_> {
 
 /// X86MSX 네트워크 카트리지(`Mapper::Net`)의 자리 — [`crate::msx::Ext::net`]: 명령 틀(`card`, 상태 저장 "NET " 덩이 `net`)과
 /// 실제 통신을 맡는 호스트(`host`, 바깥 트레이트 객체 `&'a mut` — 그래서 수명 없는 `Cart` 가 아니라 이 자리). 꽂으면 새 카드(리셋), 뽑으면 리셋.
-/// 포트(28h~2Bh)가 고정이라 카드는 하나지만, 유선 X86Ethernet·무선 x86wifi 는 두 슬롯에 함께 꽂을 수 있고(마스터님 결정 2026-11-28) 그 가운데
-/// **켜진 카트리지 하나**(`on`)만 카드를 쓴다 — 꺼진 카트리지는 슬롯에서 보이지 않는다([`crate::msx::net_select`]).
+/// 포트(28h~2Bh)가 고정이라 카드는 하나이고, 유선·무선을 합친 "X86 Network" 카트리지도 한 슬롯뿐이다(마스터님 결정 2026-12-20, 11/28 의 두 슬롯 허용은 폐기).
+/// 옛 상태 파일 등으로 둘이 들어와도 **켜진 카트리지 하나**(`on`)만 카드를 쓴다 — 꺼진 카트리지는 슬롯에서 보이지 않는다([`crate::msx::net_select`]).
 #[derive(Debug, Default)]
 pub struct Network<'a> {
     pub card: crate::netcard::NetCard,

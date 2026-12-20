@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-11-29
+// made in Kim.T.W. 수정일 : 2026-12-20
 //! X86 Multimedia 가 MSX 디스크의 파일을 드라이브 글자로 여는 길 (9.0.23 `fe_vhd.inc` 의 `vhd_dfind`·`vhd_dread`, `mmvid_set_disk(&vhd_mmdisk)`).
 //! MSX 쪽 재생기가 SETPATH(2Ah)로 "C:\VIDEO\A.MV5" 를 보내고 OPEN(P0P1 = FFFDh)을 하면, 지금 Nextor 가 보는 드라이브 문자 표(`Vhd::lay_lookup`)로
 //! 그 글자가 어느 장치인지 알아낸다:
@@ -220,6 +220,22 @@ impl UsbHost for DiskHost<'_> {
     }
     fn list_range(&mut self, dir: &[u8], skip: u32, out: &mut [UsbEnt]) -> Option<(usize, u32)> {
         self.inner.list_range(dir, skip, out)
+    }
+    // 기다리지 않는 읽기는 호스트가 받으면 그대로 넘긴다 (이미지 안 파일 `01h` 는 늘 기다리는 읽기)
+    fn read_stream_nb(&mut self, path: &[u8], off: u32, buf: &mut [u8]) -> Option<bool> {
+        if path.first() == Some(&1) {
+            return Some(self.read_img(off, buf));
+        }
+        self.inner.read_stream_nb(path, off, buf)
+    }
+    fn read_vid_nb(&mut self, which: u8, path: &[u8], off: u32, buf: &mut [u8]) -> Option<bool> {
+        if path.first() == Some(&1) {
+            return Some(self.read_img(off, buf));
+        }
+        self.inner.read_vid_nb(which, path, off, buf)
+    }
+    fn nb_chunk(&self) -> u32 {
+        self.inner.nb_chunk()
     }
     fn sep(&self) -> u8 {
         self.inner.sep()

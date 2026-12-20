@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-17
+// made in Kim.T.W. 수정일 : 2026-12-20
 //! MSX 기계 (단계 2b + S1c + D1 + D2). 정답지: 9.0.23 `msx.c` 의 `msx_setup`(+ `regions.inc` 의 `rg_rom`·`rg_ram`·`rg_mapram`)·
 //! `msx_exp_layout`(카트리지 슬롯 배치)·`reset_common`·`msx_reset`·`mapper_map`, I/O `ior_*`/`iow_*`(VDP·RTC·시스템 ID·PSG·PPI·매퍼),
 //! `sync_int`, 줄 고리의 VDP 걸이, `msx_run_frame` 의 소리 섞기, 카트리지(`msx_insert_cart`·`memdev.inc` 의 SCC·쓰기 걸이),
@@ -498,7 +498,7 @@ pub struct Msx<'a, O: IoObserver = ()> {
 #[derive(Debug)]
 pub struct Video<'a> {
     pub vdp: Vdp<'a>,
-    /// 기종 설정이 정한 VDP 종류 — V9968 롬팩을 빼면 이 종류로 돌아감 (9.0.23 `prof_vdp_kind(m->prof.vdp)`)
+    /// 기종 설정이 정한 원래 VDP 종류 (9.0.23 `prof_vdp_kind(m->prof.vdp)`) — 본체 VDP 는 VDP 종류 설정에 따라 다를 수 있다 ([`resolve_vdp_kind`])
     pub vdp_base: VdpKind,
     /// Gfx9000 (V9990) — 없으면 None (9.0.23 `m->v9`, 메모리는 [`enable_v9990`] 으로)
     pub v9: Option<V9990<'a>>,
@@ -6517,6 +6517,24 @@ pub struct Spec<'p> {
     pub disk: Option<(i32, u8, u8)>,
     /// 필요한 영역 블록 수 (카트리지 롬 빼고)
     pub blocks: usize,
+    /// 옵션>화면>VDP 종류 설정 (0 자동 · 1 V9968 · 2 기종 VDP — [`resolve_vdp_kind`]). 이 라이브러리의 기본은 2(기종 그대로 — 시험·헤드리스 도구용),
+    /// 껍데기가 설정 `VdpKind` 값(기본 0 자동)으로 바꾼 뒤 [`build`] 를 부른다
+    pub vdp_choice: u8,
+}
+
+/// VDP 종류 설정 값: 2 = 기종 VDP ([`Spec::vdp_choice`] 의 기본)
+pub const VDP_CHOICE_MACHINE: u8 = 2;
+
+/// 기종 설정의 VDP 이름 `machine_vdp` 와 VDP 종류 설정 `choice` 로 본체 VDP 를 정한다 (마스터님 2026-12-20):
+/// 0 자동 = 기종 VDP 가 TMS 계열이면 원래 TMS9918, 아니면 V9968 · 1 = 늘 V9968 (MSX1 도) · 2 = 기종 원래 VDP. 범위 밖은 자동
+pub fn resolve_vdp_kind(machine_vdp: &str, choice: u8) -> VdpKind {
+    let own = VdpKind::from_name(machine_vdp);
+    match choice {
+        1 => VdpKind::V9968,
+        2 => own,
+        _ if own == VdpKind::Tms9918 => own,
+        _ => VdpKind::V9968,
+    }
 }
 
 fn basename(path: &str) -> &str {
@@ -6741,7 +6759,7 @@ impl<'p> Spec<'p> {
             };
             next += b;
         }
-        Ok(Self { prof, roms, place, missing, n_missing, skipped, n_skipped, mapper, disk, blocks: usize::from(next) })
+        Ok(Self { prof, roms, place, missing, n_missing, skipped, n_skipped, mapper, disk, blocks: usize::from(next), vdp_choice: VDP_CHOICE_MACHINE })
     }
 
     /// 없어서 뺀 롬 이름
@@ -6757,9 +6775,14 @@ impl<'p> Spec<'p> {
         (self.blocks + cart_bytes.div_ceil(8192)) * BLOCK + crate::vdp::MEM_BYTES + self.vdp_x_bytes()
     }
 
-    /// 기종의 VDP 가 V9968 이면 위쪽 VRAM 128 KiB (끝의 VDP 큰 버퍼 바로 앞), 아니면 0
+    /// 본체 VDP 종류 — 기종 VDP 이름과 VDP 종류 설정(`vdp_choice`)으로 정해진다 ([`resolve_vdp_kind`])
+    pub fn vdp_kind(&self) -> VdpKind {
+        resolve_vdp_kind(self.prof.vdp, self.vdp_choice)
+    }
+
+    /// VDP 가 V9968 로 정해지면 위쪽 VRAM 128 KiB (끝의 VDP 큰 버퍼 바로 앞), 아니면 0 — MSX1·기종 VDP 선택에서는 잡지 않는다
     fn vdp_x_bytes(&self) -> usize {
-        if VdpKind::from_name(self.prof.vdp) == VdpKind::V9968 { crate::vdp::VRAM } else { 0 }
+        if self.vdp_kind() == VdpKind::V9968 { crate::vdp::VRAM } else { 0 }
     }
 }
 
@@ -6958,7 +6981,8 @@ pub fn build<'a, O: IoObserver>(spec: &Spec<'_>, arena: &'a mut [u8], obs: O) ->
     for ps in 0..4 {
         mem.subslotted[ps] = prof.subslotted[ps] != 0;
     }
-    let mut dev = Msx::new(obs, VdpKind::from_name(prof.vdp), vdp_mem);
+    let mut dev = Msx::new(obs, spec.vdp_kind(), vdp_mem);
+    dev.video.vdp_base = VdpKind::from_name(prof.vdp); // 기종 원래 VDP (상태 불러오기가 V9968 을 벗을 때 돌아갈 종류)
     if xb != 0 {
         vdp_x.fill(0);
         dev.video.vdp.vram_x = vdp_x;
@@ -7213,7 +7237,7 @@ pub fn attach_moonsound<'a, O: IoObserver>(m: &mut Machine<'a, Msx<'a, O>>, n: u
 }
 
 /// 한 대만 되는 롬 카트리지(X86 Multimedia — 포트 고정)가 슬롯 `n` 이 아닌 곳에 이미 있는가 (그러면 `mapper` 를 `n` 에 못 꽂음).
-/// X86 Network 는 유선 X86Ethernet·무선 x86wifi 각 한 대(종류마다 하나는 `cartctl` 의 `x86_in_other_slot` 이 막음)라 여기서는 막지 않는다 — [`net_select`]
+/// X86 Network 는 유선 59·무선 68 을 합친 카트리지 한 대(`cartctl` 의 `x86_in_other_slot` 이 59·68 을 같은 종류로 보고 막음)라 여기서는 막지 않는다 — [`net_select`]
 pub fn one_only_busy<O: IoObserver>(m: &Msx<'_, O>, n: usize, mapper: Mapper) -> bool {
     mapper == Mapper::Mmedia && m.slots.carts.iter().enumerate().any(|(i, c)| i != n && c.as_ref().is_some_and(|c| c.mapper == mapper))
 }
@@ -7617,10 +7641,31 @@ pub fn enable_geo3d<'a, O: IoObserver>(m: &mut Machine<'a, Msx<'a, O>>, mem: Opt
 
 /// V9968(MSX2++ VDP)을 켜거나(`vram_x` = 위쪽 VRAM 128 KiB [`crate::vdp::VRAM`] 바이트) 끈다(`None` → 기종 원래 VDP 종류) — 9.0.23 `msx_v9968_enable`:
 /// 본체 VDP 를 그 자리에서 바꾸고(VRAM 내용·줄 수는 두고 칩만 리셋) 포트 9Ch 를 I/O 사슬에 넣는다. 카트리지 슬롯은 쓰지 않는다(내장형).
+/// (부팅 때 VDP 종류는 [`resolve_vdp_kind`] 로 정해지고 [`build`] 가 처음부터 맞춰 만든다 — 이 함수는 시험·헤드리스 도구·[`set_vdp_v9968`] 용)
 pub fn enable_v9968<'a, O: IoObserver>(m: &mut Machine<'a, Msx<'a, O>>, vram_x: Option<&'a mut [u8]>) {
     let kind = if vram_x.is_some() { VdpKind::V9968 } else { m.dev.video.vdp_base };
     m.dev.video.vdp.set_kind(kind, vram_x);
     m.io.invalidate();
+}
+
+/// [`set_vdp_v9968`] 로 바꿀 수 있는가 (바꾸지는 않음) — 이미 그 종류이거나, V9968 로 바꾸려면 위쪽 VRAM 128 KiB 가 잡혀 있어야 한다
+pub fn can_set_vdp_v9968<O: IoObserver>(m: &Machine<'_, Msx<'_, O>>, on: bool) -> bool {
+    m.dev.video.vdp.v9968 == on || !on || m.dev.video.vdp.vram_x.len() >= crate::vdp::VRAM
+}
+
+/// 상태 불러오기용: 본체 VDP 를 V9968(`on`) 또는 기종 원래 VDP 로 그 자리에서 바꾼다 (설정은 그대로). 이미 그 종류면 아무것도 안 함(`true`).
+/// V9968 로 바꾸려는데 위쪽 VRAM 128 KiB 가 안 잡혀 있으면(부팅 때 V9968 이 아니었음) 바꿀 수 없어 `false`
+pub fn set_vdp_v9968<'a, O: IoObserver>(m: &mut Machine<'a, Msx<'a, O>>, on: bool) -> bool {
+    if m.dev.video.vdp.v9968 == on {
+        return true;
+    }
+    if on && m.dev.video.vdp.vram_x.len() < crate::vdp::VRAM {
+        return false;
+    }
+    let kind = if on { VdpKind::V9968 } else { m.dev.video.vdp_base };
+    m.dev.video.vdp.set_kind(kind, None);
+    m.io.invalidate();
+    true
 }
 
 /// Gfx9000(V9990)을 켜거나(`mem` = [`crate::v9990::MEM_BYTES`] 이상) 끈다(`None`) — 9.0.23 `msx_v9990_enable`:
@@ -7689,8 +7734,8 @@ fn insert_cart_src<O: IoObserver>(m: &mut Machine<'_, Msx<'_, O>>, n: usize, len
     m.dev.update_ide_compat();
     m.mem.hide_fdc = m.dev.vhd_on(); // 가상 디스크가 플로피도 맡음 → 기종 디스크 롬의 "AB" 머리를 숨김 (9.0.23 vhd_hide_fdc)
     if mapper == Mapper::Net {
-        // 네트워크 카트리지: 꽂으면 새 카드 (명령 틀은 그 카트리지 자리 — 2026-11-28). 이미 켜진 다른 네트워크 카트리지가 있으면 이것은 꺼진 채로
-        // (유선·무선 한 번에 하나만 켬 — 셸이 [`net_select`] 로 다시 정함), 없으면 이것을 켠다
+        // 네트워크 카트리지: 꽂으면 새 카드 (명령 틀은 그 카트리지 자리 — 2026-11-28). 합친 카트리지는 한 슬롯뿐이지만(2026-12-20),
+        // 이미 켜진 다른 네트워크 카트리지가 있으면 이것은 꺼진 채로 (셸이 [`net_select`] 로 다시 정함), 없으면 이것을 켠다
         m.dev.ext.net.card.reset();
         if net_on_slot(&m.dev).is_none() {
             m.dev.ext.net.on = Some(n as u8);

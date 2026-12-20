@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-02
+// made in Kim.T.W. 수정일 : 2026-12-20
 //! 기종별 설정 (대조 점검 3번 — 9.0.23 `fe.c` "기종별 실행 환경": `Env`·`env_find`·`env_save_current`·`env_apply`·`env_parse`·`envv_parse`·`cmos_parse`·`cmos_capture`).
 //!
 //! 기종마다 슬롯 확장·MSX 마우스 포트·마우스 반전·수동 잠금·특수 카트리지(슬롯 8 칸)·하드 디스크 이미지 둘·가상 하드(폴더 6 칸 + 용량·형식)·
@@ -666,6 +666,11 @@ impl EnvStore {
     }
 
     // ---- 적용
+
+    /// `Plan` 에 넘길 `changed` 값 (2026-12-20): 다른 기종을 골라 다시 켠 것(`has_machine`)만 참. 같은 기종 다시 시작(VDP 종류 바꿈, `same_restart`)은 거짓이라 하드 이미지·가상 하드가 이어짐
+    pub fn machine_changed(has_machine: bool, same_restart: bool) -> bool {
+        has_machine && !same_restart
+    }
 
     /// 9.0.23 `env_apply` 가 하려는 일 (부팅·기종 바꾸기 때). `changed` = 이번이 다른 기종으로 바꾼 것(같은 기종 다시 켜기·부팅은 거짓),
     /// `trpause` = 기종에 turbo R 일시정지 장치가 있음(기록이 없으면 MSX-View 가 마우스를 쓰므로 포트 1), `keep` = 지금 꽂힌 하드 이미지(마스터, 슬레이브)
