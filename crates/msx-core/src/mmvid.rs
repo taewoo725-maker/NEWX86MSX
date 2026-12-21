@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-20
+// made in Kim.T.W. 수정일 : 2026-12-21
 //! X86 Multimedia 의 영상 쪽 (9.0.23 `src/mmvid.c`·`mmvid.h`) — I/O 24h~27h. 규격: 쓰기 24h 명령 · 25h 글자 줄 자료 · 26h 인자(차례로), 읽기 24h 상태 · 25h 결과 바이트(차례로) · 26h/27h 위치(1/15초).
 //!   명령 01 IDENT('X','V','D',01h + 능력) 10 LIST 11 OPEN 03 PLAY 04 PAUSE 05 STOP 06 SEEK 07 VOL 08 INFO 09 POS 0D OVL 0E OVLON 30 TEXT, 02 EXTCAP 31 THUMB 32 THUMBGET 33 THUMBABORT([`crate::mmthumb`]), 그리고 USB 직접 접근 20h~29h([`crate::mmusb`]).
 //!
@@ -550,7 +550,7 @@ fn screen2(vdp: &mut Vdp<'_>) {
 }
 
 /// MV 머리의 형식 글자. 보통 0x11 ("MMCSD_MV" 뒤 공백 8칸 + "v2.00"). 공백 8칸이 없는 파일은 "v2.00"이 0x08부터라 글자가 0x09
-fn mv_header_letter(h: &[u8]) -> u8 {
+pub(crate) fn mv_header_letter(h: &[u8]) -> u8 {
     if h[0x11] != 0 { h[0x11] } else { h[0x09] }
 }
 
@@ -716,6 +716,31 @@ impl MmVid {
         self.v9_first = false;
         self.v9prev = V9Prev::default();
         self.thumb.reset();
+    }
+
+    /// 썸네일 결과 캐시 자리를 단다 (`None`·빈 조각 = 캐시·앞서 만들기 꺼짐). 호출 쪽이 0 으로 채운 메모리를 따로 잡아 줌 — 못 잡았으면 안 부르면 됨
+    pub fn set_thumb_cache(&mut self, mem: Option<&'static mut [crate::mmthumbcache::ThumbEnt]>) {
+        self.thumb.set_cache(mem);
+    }
+
+    /// 썸네일 캐시를 전부 무효로 (가상 하드 마운트·내림, 하드 카드 바꿈)
+    pub fn thumb_cache_clear(&mut self) {
+        self.thumb.cache_clear();
+    }
+
+    /// 가상 하드에 MSX 가 쓴 섹터 수의 합(되풀이 감김)을 알림 — 바뀌면 디스크 파일이 바뀌었을 수 있으니 썸네일 캐시를 비움 (`tick` 직전에 부름)
+    pub fn note_vhd_write(&mut self, seq: u32) {
+        self.thumb.note_vhd_write(seq);
+    }
+
+    /// 썸네일 캐시의 (든 개수, 칸 수) — 시험용
+    pub fn thumb_cache_used(&self) -> (usize, usize) {
+        self.thumb.cache_used()
+    }
+
+    /// 썸네일을 앞서 만드는 중이거나 이어서 할 것이 있나 — 시험용
+    pub fn thumb_prefetching(&self) -> bool {
+        self.thumb.prefetching()
     }
 
     /// 리셋 때 V9990 으로 내보내던 중이면 그 화면을 끈 뒤 [`MmVid::reset`] (9.0.23 `mmvid_reset` 의 `v9_end`)
@@ -1557,10 +1582,10 @@ impl MmVid {
         }
         self.usbm = false;
         match c {
-            // IDENT: 'X' 'V' 'D' 01h + 능력 (bit0 USB 직접 접근 20h~29h, bit1 영상 OPEN 을 USB 에서, bit2, bit3 MP4 재생(해독기가 생기면), bit4 USB, bit5 MSX 디스크 파일(가상 하드 폴더 안만), bit6 V9990(없음), bit7 본체 VDP 가 지금 V9968 (옵션>화면>VDP 종류·기종·MSX1 여부를 반영 — 바꾸면 기종이 재시작되므로 새로 읽게 됨. S#1 은 처음에 V9958 로 읽혀 V9968 을 알 수 없음))
+            // IDENT: 'X' 'V' 'D' 01h + 능력 (bit0 USB 직접 접근 20h~29h, bit1 영상 OPEN 을 USB 에서, bit2 TEXT 30h 글자 그리기(글꼴이 끼워져 있을 때만), bit3 MP4 재생(해독기가 생기면), bit4 USB, bit5 MSX 디스크 파일(가상 하드 폴더 안만), bit6 V9990(없음), bit7 본체 VDP 가 지금 V9968 (옵션>화면>VDP 종류·기종·MSX1 여부를 반영 — 바꾸면 기종이 재시작되므로 새로 읽게 됨. S#1 은 처음에 V9958 로 읽혀 V9968 을 알 수 없음))
             0x01 => {
                 self.res_clear();
-                let caps = (if dev.avail { 0x03 } else { 0x00 }) | 0x04 | (if self.mp4_caps || dev.mp4.is_some() { 0x08 } else { 0x00 }) | (if dev.avail { 0x10 } else { 0x00 }) | (if dev.host.has_disk() { 0x20 } else { 0x00 }) | (if dev.v9.is_some() { 0x40 } else { 0x00 }) | (if dev.vdp.v9968 { 0x80 } else { 0x00 });
+                let caps = (if dev.avail { 0x03 } else { 0x00 }) | (if dev.text.is_some() { 0x04 } else { 0x00 }) | (if self.mp4_caps || dev.mp4.is_some() { 0x08 } else { 0x00 }) | (if dev.avail { 0x10 } else { 0x00 }) | (if dev.host.has_disk() { 0x20 } else { 0x00 }) | (if dev.v9.is_some() { 0x40 } else { 0x00 }) | (if dev.vdp.v9968 { 0x80 } else { 0x00 });
                 for b in [b'X', b'V', b'D', 0x01, caps] {
                     self.res_put(b);
                 }
@@ -1570,8 +1595,10 @@ impl MmVid {
             // IDENT 와 따로 둔 확장 능력: 02h 를 모르는 옛 판은 앞의 결과가 남을 수 있으므로 서명(`EX`)이 없으면 "없음"으로 본다
             0x02 => {
                 self.res_clear();
-                let thumb = (self.mp4_caps || dev.mp4.is_some()) && (dev.avail || dev.host.has_disk());
-                let caps = if thumb { mmthumb::CAP_THUMB | mmthumb::CAP_CONTRAST | if dev.host.nb_chunk() == 0 { mmthumb::CAP_SLOW } else { 0 } } else { 0 };
+                let io = dev.avail || dev.host.has_disk();
+                let mp4_thumb = (self.mp4_caps || dev.mp4.is_some()) && io;
+                // MV 형식(MV2~MVC) 썸네일은 해독기 없이 되므로 읽을 길만 있으면 켠다 (bit3)
+                let caps = if io { (if mp4_thumb { mmthumb::CAP_THUMB } else { 0 }) | mmthumb::CAP_MV | mmthumb::CAP_CONTRAST | if dev.host.nb_chunk() == 0 { mmthumb::CAP_SLOW } else { 0 } } else { 0 };
                 for b in [b'E', b'X', mmthumb::EXT_VER, caps, mmthumb::TW as u8, mmthumb::TH as u8] {
                     self.res_put(b);
                 }
@@ -1864,7 +1891,7 @@ impl MmVid {
     /// 프레임 끝마다: 소리 먹이기·영상 갱신 (9.0.23 `mmvid_tick`)
     pub fn tick(&mut self, dev: &mut VidDev<'_, '_>) {
         if !self.opened {
-            self.thumb.step(dev); // 재생 중이 아닐 때만: 영상 썸네일을 한 단계 (쉬는 중이면 엔진에 남은 것만 되돌림)
+            self.thumb.step(dev, &mut self.mvf); // 재생 중이 아닐 때만: 영상 썸네일을 한 단계 (쉬는 중이면 엔진에 남은 것만 되돌림)
             return;
         }
         if self.mp4 {

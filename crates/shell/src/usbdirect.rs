@@ -257,8 +257,9 @@ impl UsbDirect {
         let st = self.st;
         // SAFETY: `storage()` 와 같은 이유. (`scratch` 와 겹치지 않게 필드를 따로 빌림)
         let c = unsafe { &mut *st }.client();
+        // USB 메모리가 빠졌다고 IO 코어가 알리면 남은 시간을 기다리지 않는다 (뽑힌 뒤 최대 `secs` 초 멈춤을 줄임)
         let d = wait_done(c, self.scratch, tag, &mut StaticSinks, || {
-            hal::time::tsc() > end
+            hal::time::tsc() > end || io_boot::stick_out()
         });
         if d.is_none() {
             self.timeouts += 1;

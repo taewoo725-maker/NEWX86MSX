@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-20
+// made in Kim.T.W. 수정일 : 2026-12-21
 //! L3 MSX 에뮬 코어 — 순수 계산. 스레드·펌웨어·OS를 모른다 (기획안 §2-2, §8-4).
 //!
 //! - [`z80`] — Z80/R800 CPU (단계 1, 정답지 = 9.0.23 `src/z80.c`)
@@ -50,6 +50,7 @@ pub mod imgfat;
 pub mod mmdisk;
 pub mod mmusb;
 pub mod mmthumb;
+pub mod mmthumbcache;
 pub mod mmvid;
 pub mod mmv9;
 pub mod mmbar;

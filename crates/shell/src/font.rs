@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-07
+// made in Kim.T.W. 수정일 : 2026-12-21
 //! 화면 글꼴 — 9.0.23 `kernel/font_data.c` 의 내장 `font_small`(Galmuri11, SIL OFL — `data/LICENSE-Galmuri-OFL.txt`).
 //! 1비트 점글꼴: 줄 높이 16, 기준선 14, 글자 3358개(라틴·한글·가나 등). 데이터는 `tools/fontgen/mkfont.py` 가 C 표에서 뽑는다.
 //!
@@ -46,6 +46,54 @@ pub static SMALL: Font = Font {
     aa: false,
     hd: None,
     swap: true,
+};
+
+/// X86 Multimedia TEXT(30h) 용 1비트 점글꼴 — 글자표·비트맵을 그대로 읽는다(USB 글꼴로 바뀌지 않음).
+/// 9.0.23 `font_t9`(Galmuri9, 줄 높이 10, 20503자). C 처럼 큰 글꼴은 끼우지 않는다(`mmtext_font_big` 을 끼우는 곳이 없음).
+pub struct TextTable {
+    tab: &'static [u8],
+    bits: &'static [u8],
+    height: i32,
+}
+
+impl msx_core::mmtext::TextFont for TextTable {
+    fn height(&self) -> i32 {
+        self.height
+    }
+    fn aa(&self) -> bool {
+        false
+    }
+    fn glyph(&self, cp: u32) -> Option<msx_core::mmtext::Glyph> {
+        let (mut lo, mut hi) = (0isize, (self.tab.len() / REC) as isize - 1);
+        while lo <= hi {
+            let mid = (lo + hi) / 2;
+            let r = &self.tab[mid as usize * REC..mid as usize * REC + REC];
+            let c = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
+            if c == cp {
+                return Some(msx_core::mmtext::Glyph {
+                    off: u32::from_le_bytes([r[4], r[5], r[6], r[7]]),
+                    adv: r[8],
+                    bpr: r[9],
+                });
+            }
+            if c < cp {
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        None
+    }
+    fn bits(&self) -> &[u8] {
+        self.bits
+    }
+}
+
+/// TEXT 작은 글꼴 (`font_t9`, Galmuri9)
+pub static TEXT_SMALL: TextTable = TextTable {
+    tab: include_bytes!("../data/font_t9.tab"),
+    bits: include_bytes!("../data/font_t9.bits"),
+    height: 10,
 };
 
 /// USB 에서 읽은 글꼴 (없으면 내장)

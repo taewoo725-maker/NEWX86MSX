@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-07
+// made in Kim.T.W. 수정일 : 2026-12-21
 //! xHCI 오류 복구·포트 열거 규칙 — 레지스터·메모리를 만지지 않는 **판단 부분**(실기 넘겨받기 개선, `docs\베어메탈_xHCI_USB_심층_20261127.md` §9-5).
 //!
 //! `io-usb` 의 컨트롤러 코드는 UEFI 에서만 빌드되므로, 거기서 쓰는 순서·판단을 여기에 두고 가짜 컨트롤러로 호스트에서 시험한다.
@@ -288,4 +288,61 @@ pub fn intel_port_switch_needed(vendor: u16, subsys: u32, has_intel_ehci: bool) 
 
 /// Intel 포트 전환 레지스터 위치(PCI 설정 공간): 읽는 쪽(능력) → 쓰는 쪽(켜기). 순서대로 (USB3PRM→USB3_PSSEN, USB2PRM→XUSB2PR).
 pub const INTEL_PORT_SWITCH: [(u32, u32); 2] = [(0xDC, 0xD8), (0xD4, 0xD0)];
+
+/// 전송을 기다리는 동안 루트 포트를 들여다보는 간격(µs)
+pub const GONE_POLL_US: u64 = 10_000;
+/// 연결이 이만큼 이어서 안 보이면 장치가 빠진 것으로 본다(µs). USB3 링크 복구 같은 잠깐의 끊김은 넘기려는 여유
+pub const GONE_CONFIRM_US: u64 = 50_000;
+
+/// PORTSC `sc` 가 "장치를 뽑아서 연결이 없는 포트" 의 모습인가 — 빠짐 판정의 **유일한** 기준(`GoneWatch::feed`·`still_gone` 이 같이 쓴다).
+///
+/// 진짜 뽑으면 CCS=0, PR=0, PLS=RxDetect(5) 가 된다 (xHCI §4.19.1 Disconnected 상태 — USB2·USB3 포트 모두 같다).
+/// PLS 별 판정(xHCI §5.4.8 표):
+/// - RxDetect(5): 빠짐 후보 (CCS=0 일 때만).
+/// - Inactive(6)·Compliance(10)·TestMode(11)·Disabled(4)·U3(3)·Polling(7)·Recovery(8)·HotReset(9)·U0(0) 등 나머지: 빠짐으로 보지 않는다.
+///   링크 오류(Inactive)·시험·Disabled 는 장치가 붙어 있는데 링크만 죽은 경우가 있어, 빠짐으로 확정하면 5 초 뒤 하던 포트 웜리셋
+///   복구(`reset_recovery`)를 건너뛰게 된다. 놓치면 5 초 경로로 돌아갈 뿐이라 데이터에는 더 안전하다.
+/// - 리셋 중(PR=1)이나 MMIO 읽기 실패(전부 1)도 빠짐이 아니다.
+pub fn port_absent(sc: u32) -> bool {
+    sc != u32::MAX && sc & 1 == 0 && sc & (1 << 4) == 0 && portsc_pls(sc) == pls::RX_DETECT
+}
+
+/// 전송을 기다리는 동안 그 장치가 달린 루트 포트에서 연결이 사라졌는지 지켜본다 (장치를 뽑으면 컨트롤러가 걸린 전송을
+/// 끝내 주지 않는 일이 있어, 그냥 두면 전송 시간 한도(5 s)를 다 기다린다 — 2026-12-21 실기).
+/// 판정은 [`port_absent`] 가 `GONE_CONFIRM_US` 이어서 참일 때만 확정이다.
+/// 지켜보는 포트는 **루트 포트**다(허브 뒤 장치도 `d.port` 는 그 허브가 달린 루트 포트). 허브 뒤 장치만 뽑으면 루트 포트의
+/// CCS 는 1 로 남아 이 감지는 일어나지 않고 기존 5 초 경로로 간다 (허브째 뽑으면 빠르게 잡힌다).
+#[derive(Debug, Clone, Copy)]
+pub struct GoneWatch {
+    absent_since: Option<u64>,
+    next_poll: u64,
+}
+
+impl GoneWatch {
+    pub fn new(now_us: u64) -> Self {
+        Self { absent_since: None, next_poll: now_us + GONE_POLL_US }
+    }
+
+    /// 지금 PORTSC 를 읽어 [`Self::feed`] 에 줄 때가 됐는가
+    pub fn due(&self, now_us: u64) -> bool {
+        now_us >= self.next_poll
+    }
+
+    /// PORTSC `sc` 를 보고 "빠졌다"가 **확정**이면 `true`. 읽기 실패(전부 1)는 판단하지 않는다.
+    pub fn feed(&mut self, now_us: u64, sc: u32) -> bool {
+        self.next_poll = now_us + GONE_POLL_US;
+        if !port_absent(sc) {
+            self.absent_since = None;
+            return false;
+        }
+        let t0 = *self.absent_since.get_or_insert(now_us);
+        now_us.saturating_sub(t0) >= GONE_CONFIRM_US
+    }
+}
+
+/// 이미 빠진 것으로 알려진 포트에 새 전송을 걸지 않는다: `sc` 가 아직도 [`port_absent`] 이면 `true`(바로 실패시킨다).
+/// 아니면 `false` — 호출 쪽이 "빠짐" 표시를 지우고 평소처럼 보낸다(다시 꽂았을 때 스스로 풀리게).
+pub fn still_gone(sc: u32) -> bool {
+    port_absent(sc)
+}
 

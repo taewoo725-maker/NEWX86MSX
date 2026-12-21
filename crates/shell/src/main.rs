@@ -5283,6 +5283,7 @@ impl App<'_> {
             shell::audio::silence_ring(h);
         }
         let r = body(self);
+        bootlog::diag_waited(b0, "blocking"); // diag 전용 (제품판은 빈 함수)
         self.pace.target = hal::time::tsc();
         self.pace.paused += self.pace.target - b0;
         self.perf.resume(self.pace.target);
@@ -7509,25 +7510,31 @@ impl App<'_> {
         }
     }
 
-    /// 바뀐 네트워크 설정을 설정 파일에 쓰고 알림 (9.0.23 Esc 닫기(저장)): USB 가 있으면 밀린 쓰기를 먼저 끝낸 뒤, 없으면 펌웨어 볼륨에
+    /// 바뀐 네트워크 설정을 설정 파일에 쓰고 알림 (9.0.23 Esc 닫기(저장)): 넘겨받은 USB 면 **기다리지 않는다** — 바뀐 설정은 이미 `cur` 에 들어 있으므로
+    /// 자동 저장이 곧(`set_check_at = 0`) IO 코어에 쓰기를 걸고(실패하면 간격을 늘려 다시), 맡길 코어가 없는 펌웨어 볼륨일 때만 그 자리에서 씀.
+    /// (예전에는 여기서 밀린 하드·플로피 쓰기를 최대 5 초 기다렸다 — 메인 고리가 USB 쓰기 오류와 같이 멈춤, 2026-12-21)
     fn net_settings_save(
         &mut self,
-        t: &BspToken,
         tsc_hz: u64,
         usbio: &mut Option<io_boot::Storage>,
         pers: &mut usbmenu::Persist,
+        set_check_at: &mut u64,
+        set_toast: &mut shell::wnote::SaveToast,
     ) {
-        let r = match usbio.as_mut() {
-            Some(st) => self.save_from_window(t, tsc_hz, st, pers),
-            None => match self.link.fwv.as_deref_mut() {
-                Some(f) => blocking(&mut self.sd.dev, &mut self.pace, &mut self.perf, || {
-                    pers.save_settings(f, tsc_hz, &mut [], &self.cur)
-                }),
-                None => tr(S::SaveFailNoUsb),
-            },
+        // 넘겨받은 USB: 쓰기는 곧 IO 코어에 걸리고, "저장했습니다" 는 실제로 써진 뒤(`set_take` 성공)에 띄운다
+        if usbio.is_some() {
+            *set_check_at = 0;
+            set_toast.request();
+            return;
+        }
+        let r = match self.link.fwv.as_deref_mut() {
+            Some(f) => blocking(&mut self.sd.dev, &mut self.pace, &mut self.perf, || {
+                pers.save_settings(f, tsc_hz, &mut [], &self.cur)
+            }),
+            None => tr(S::SaveFailNoUsb),
         };
         self.disp.toast.s(if r.is_empty() || r == tr(S::Saved) {
-            tr(S::NwSaved) // 걸어 둔 쓰기가 실패하면 알림 띠가 따로 알린다
+            tr(S::NwSaved) // 실패하면 알림 띠가 따로 알린다
         } else {
             r
         });
@@ -9784,6 +9791,32 @@ fn video_in_step(vdp: &mut msx_core::vdp::Vdp<'_>, until: &mut u64, cur: &Settin
     }
 }
 
+/// 설정 쓰기가 실패했을 때: 알림 띠(영구 실패는 처음 한 번만)와 다시 쓸 시각(영구 실패는 30 초, 아니면 2→4→8→10 초)
+fn settings_failed(
+    res: usbmenu::SaveRes,
+    fail: &mut bool,
+    gap: &mut u64,
+    due: &mut u64,
+    band_shown: &mut bool,
+    now: u64,
+    tsc_hz: u64,
+) {
+    let Some(f) = res.fail() else { return };
+    let (g, band) = shell::wnote::retry_plan(f, *gap, tsc_hz, *band_shown);
+    if band {
+        res.report(shell::wnote::What::Settings, settings::PATH);
+    }
+    *band_shown = shell::wnote::is_permanent(f);
+    *fail = true;
+    *gap = g;
+    *due = now + g;
+}
+
+/// 끝낼 때: IO 코어에 걸어 둔 뒤쪽 쓰기(상태·SRAM·설정)가 아직 남았는가
+fn exit_writes_pending() -> bool {
+    shell::doneroute::bg_busy() || shell::doneroute::sram_busy() || shell::doneroute::set_busy()
+}
+
 /// 어쩔 수 없이 기다리는 일(USB 쓰기 등): 그 순간만 기계가 멈추고(소리 링을 비움), 끝나면 시간을 보정 (옛 매크로 `blocking!`)
 fn blocking<R>(
     snd_dev: &mut Option<SndDev<'_>>,
@@ -9796,6 +9829,7 @@ fn blocking<R>(
         shell::audio::silence_ring(h);
     }
     let r = body();
+    bootlog::diag_waited(b0, "blocking"); // diag 전용 (제품판은 빈 함수)
     pace.target = hal::time::tsc();
     pace.paused += pace.target - b0;
     perf.resume(pace.target);
@@ -16045,7 +16079,7 @@ fn mm_attach<'a, O: msx::IoObserver>(
     let up = umem.as_mut_ptr().cast::<msx_core::mmusb::MmUsb>();
     // SAFETY: 위와 같다 — `MmUsb` 도 정수·배열·bool 뿐이라 0 바이트가 유효하다(약 1.1 MB).
     let vp = vmem.as_mut_ptr().cast::<msx_core::mmvid::MmVid>();
-    // SAFETY: 위와 같다 — MmVid 도 정수·배열·bool 에 시계 값 `Option<u32>` 둘(`mmthumb::Thumb` 의 `t0`·`step_t0`)이 들어 있다 — 0 바이트가 `None` 인 것은 Rust 가 보장하는 배치는 아니나 이 둘은 쓰기 전에 읽지 않고(요청 시작·틱 시작에 먼저 씀) 0 은 어느 쪽이든 유효한 값이라 안전하다(약 167 KB, 전원 투입 상태는 enable_mmedia 가 reset 으로 맞춤).
+    // SAFETY: 위와 같다 — MmVid 도 정수·배열·bool 에 `Option` 필드가 들어 있다: `mmthumb::Thumb` 의 `t0`·`step_t0`(`Option<u32>`)·`mv`(`Option<MvFmt>`)·결과 캐시 칸(`Option<&'static mut [ThumbEnt]>`). 0 바이트가 `None` 이 되는 것은 Rust 가 보장하는 배치가 아니다 — `Option<u32>` 는 `Some(0)`, `Option<MvFmt>` 는 첫 종류(`Tile2`)·0 값의 `Some`, 캐시 칸 조각은 널 자리 최적화로 `None`(조각에는 문서화된 보장이 없음)이 될 수 있다. 어느 쪽이든 값 자체는 유효하고(참조를 널로 읽는 `Some` 은 없음), 이 필드들은 쓰기 전에 읽지 않는다: 시계 값은 요청 시작·틱 시작에 먼저 쓰고, `mv` 는 요청 시작에 먼저 비우고, 캐시 칸은 이 함수 뒤에서 자리를 잡으면 `enable_thumb_cache` 가 정하고, 못 잡으면 0 바이트 그대로 둔다(보통 `None` = 캐시 꺼짐; 그 전에는 틱이 돌지 않는다). 전원 투입 상태는 `enable_mmedia` 가 `reset` 으로 맞춘다(약 167 KB).
     #[allow(unsafe_code)]
     // 0 바이트가 유효한 바깥 크레이트 구조체 셋을 0 으로 채운 페이지 그대로 봄 (위 SAFETY — 스택을 지나지 않게)
     msx::enable_mmedia(
@@ -16077,6 +16111,15 @@ fn mm_attach<'a, O: msx::IoObserver>(
                 diffused,
             }),
         );
+    }
+    // TEXT(30h) 글꼴: 정적 자료(실행 파일 안, Galmuri9 ≈ 640 KB, C 와 같이 큰 글꼴 없음)
+    msx::enable_text(m, Some(&shell::font::TEXT_SMALL), None); // C 와 같이 큰 글꼴 없음: 늘 Galmuri9
+    // 영상 썸네일 결과 캐시 (최대 64 칸 ≈ 117 KB, 해독기·화면 작업 메모리를 다 잡은 **뒤에** — 모자라면 이것부터 포기): 메모리가 모자라면 절반씩 줄여 보고, 그래도 못 잡으면 캐시·앞서 만들기만 꺼짐 (MM 카트리지는 그대로 동작)
+    for n in [msx_core::mmthumbcache::CACHE_MAX, msx_core::mmthumbcache::CACHE_MAX / 2, msx_core::mmthumbcache::CACHE_MAX / 4] {
+        if let Some(c) = zeroed_slice_any::<msx_core::mmthumbcache::ThumbEnt>(t, n) {
+            msx::enable_thumb_cache(m, Some(c)); // `ThumbEnt` 는 정수·배열뿐이라 0 바이트가 "빈 칸"으로 유효
+            break;
+        }
     }
     Some(mp4)
 }
@@ -16497,7 +16540,9 @@ fn boot_input<'a>(
         hal::uefi::connect_all(t);
     }
     // (USB 넘겨받기는 위 카트리지 고르기 앞에서 이미 했다 — 이 컨트롤러의 키보드는 입력 링으로 받는다)
+    bootlog::diag_stage("kbd.own");
     let own_kbd = UsbKbd::default();
+    bootlog::diag_stage("kbd.mouse");
     // USB 마우스가 있으면 MSX 마우스를 포트 1 에 꽂는다. 마우스 프로그램이 8번 핀을 건드릴 때만 마우스로 보이고
     // 그렇지 않으면 조이스틱으로 읽히므로(9.0.23 4.0.2) 조이스틱 게임에는 영향이 없다.
     if usbio.is_some_and(|s| s.has_mouse()) {
@@ -18811,6 +18856,10 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
     }
     // 설정 자동 저장 시각 (아래 고리의 `sync_cur` 설명): 반 초마다 바뀌었나 보고, 바뀐 뒤 2 초·소리 없이 1 초면 쓴다
     let (mut set_due, mut set_check_at, mut set_loud_at) = (0u64, 0u64, 0u64);
+    // 설정 쓰기가 실패한 뒤의 다시 쓰기: 실패했으면 같은 내용을 간격을 두고 다시(2 초 → 4 → 8 → 최대 10 초), 메인 고리는 기다리지 않음 (2026-12-21)
+    let (mut set_fail, mut set_gap) = (false, 0u64);
+    // 영구 실패의 알림 띠를 이미 올렸는가 / 설정 창 저장 뒤 "저장했습니다" 알림을 기다리는가
+    let (mut set_band, mut set_toast) = (false, shell::wnote::SaveToast::default());
     // 유선·무선의 임대 기한을 마지막으로 살핀 때와 그 주소
     let mut lease_seen = [(0u64, [0u8; 4]); 2];
     // ---- 설정 자동 저장 (3차 A, 9.0.23 `settings_changed`·`settings_flush`): 지금 상태를 `cur` 에 모아 글로 만들고, 마지막으로 쓴 글과 다르면
@@ -19034,7 +19083,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
             ms(f0),
         ) {
             ntp.store(&mut app.cur);
-            app.net_settings_save(t, tsc_hz, &mut usbio, &mut pers);
+            app.net_settings_save(tsc_hz, &mut usbio, &mut pers, &mut set_check_at, &mut set_toast);
         }
         nt[4] = hal::time::tsc();
         let us = |a: u64, b: u64| b.wrapping_sub(a) * 1_000_000 / tsc_hz.max(1);
@@ -20988,7 +21037,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                     f0 = hal::time::tsc();
                     if changed || sw_req.is_some() {
                         ntp.store(&mut app.cur);
-                        app.net_settings_save(t, tsc_hz, &mut usbio, &mut pers);
+                        app.net_settings_save(tsc_hz, &mut usbio, &mut pers, &mut set_check_at, &mut set_toast);
                     }
                 }
                 Act::NetWired => {
@@ -21000,7 +21049,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                         // 바뀐 네트워크·시간 설정을 설정 파일에 (9.0.23 Esc 닫기(저장))
                         cfg.store(&mut app.cur);
                         ntp.store(&mut app.cur);
-                        app.net_settings_save(t, tsc_hz, &mut usbio, &mut pers);
+                        app.net_settings_save(tsc_hz, &mut usbio, &mut pers, &mut set_check_at, &mut set_toast);
                     }
                 }
                 Act::None | Act::Menu => {}
@@ -21872,31 +21921,58 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                 spec.prof.cmos_battery != 0,
             );
             match pers.settings_text(&app.cur, ini_hash) {
-                Some(h) if h != set_saved => {
-                    if set_due == 0 {
+                Some(h) if h != set_saved || set_fail => {
+                    if set_toast.asked() {
+                        // 설정 창에서 저장을 눌렀다: 2 초(영구 실패 중이면 30 초)를 기다리지 않고 바로 시도하고,
+                        // 또 실패하면 알림 띠를 다시 올린다 (띠 억제는 자동 재시도에만)
+                        set_due = f0;
+                        set_band = false;
+                    } else if set_due == 0 {
                         set_due = f0 + tsc_hz * 2;
                     }
                 }
-                _ => set_due = 0,
+                _ => {
+                    set_due = 0;
+                    if set_toast.on_idle(shell::doneroute::set_busy()) {
+                        app.disp.toast.s(tr(S::NwSaved)); // 이미 파일과 같음
+                    }
+                }
             }
         }
         // 걸어 둔 설정 저장의 결과
-        if let Some(code) = shell::doneroute::set_take()
-            && usbmenu::SaveRes::of_status(code)
-                .report(shell::wnote::What::Settings, settings::PATH)
-        {
-            bootlog::diag_note(format_args!(
-                "settings saved ({}) in the background",
-                settings::PATH
-            ));
+        if let Some(code) = shell::doneroute::set_take() {
+            let res = usbmenu::SaveRes::of_status(code);
+            if res.fail().is_none() {
+                set_fail = false;
+                set_gap = 0;
+                set_band = false;
+                if set_toast.on_saved(set_due != 0) {
+                    app.disp.toast.s(tr(S::NwSaved));
+                }
+                bootlog::diag_note(format_args!(
+                    "settings saved ({}) in the background",
+                    settings::PATH
+                ));
+            } else {
+                settings_failed(res, &mut set_fail, &mut set_gap, &mut set_due, &mut set_band, f0, tsc_hz);
+                set_toast.on_failed();
+            }
         }
         if set_due != 0
             && f0 >= set_due
-            && f0.saturating_sub(set_loud_at) >= tsc_hz
-            && !shell::doneroute::set_busy()
+            && !shell::doneroute::set_busy() // 값싼 검사를 앞에 (걸려 있는 동안 프레임마다 단축키 글을 만들지 않게)
+            && (f0.saturating_sub(set_loud_at) >= tsc_hz
+                // 설정 창에서 저장을 눌렀고 IO 코어에 요청만 거는 길이면 소리 중에도 바로 건다 (그 길은 기다리지 않아 소리를 해치지 않음)
+                || (set_toast.asked()
+                    && usbio.is_some()
+                    && !pers.save_needs_wait(
+                        &app.cur.shortcuts.unwrap_or_default(),
+                        sc_file_last,
+                    )))
         {
             set_due = 0;
-            set_saved = pers.settings_text(&app.cur, ini_hash).unwrap_or(0); // 실패해도 같은 내용을 되풀이해 쓰지 않음 (9.0.23)
+            set_saved = pers.settings_text(&app.cur, ini_hash).unwrap_or(0); // 실패하면 `set_fail` 이 간격을 두고 다시 쓰게 함
+            set_fail = false; // 이번 시도가 실패하면 결과를 받을 때 다시 켠다 (걸어 둔 동안 같은 글을 또 걸지 않게)
             // 넘겨받은 USB 면 쓰기를 걸어만 두고 계속 돈다. 맡길 코어가 없는 길(펌웨어)과 드문 경우만 기다려 씀
             match usbio
                 .as_mut()
@@ -21904,19 +21980,31 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
             {
                 Some(Some(Ok(()))) => {}
                 Some(Some(Err(r))) => {
-                    r.report(shell::wnote::What::Settings, settings::PATH);
+                    settings_failed(r, &mut set_fail, &mut set_gap, &mut set_due, &mut set_band, f0, tsc_hz);
+                    set_toast.on_failed();
                 }
                 Some(None) => {
-                    shell::wnote::post(shell::wnote::What::Settings, shell::wnote::Fail::TooBig)
+                    shell::wnote::post(shell::wnote::What::Settings, shell::wnote::Fail::TooBig);
+                    set_toast.on_failed();
                 }
                 None => match app.blocking(|a| a.save_cur(&mut save_env!(), usbio.as_mut())) {
                     Some(Some(r)) => {
-                        if r.report(shell::wnote::What::Settings, settings::PATH) {
+                        if r.fail().is_none() {
+                            set_fail = false;
+                            set_gap = 0;
+                            set_band = false;
+                            if set_toast.on_saved(false) {
+                                app.disp.toast.s(tr(S::NwSaved));
+                            }
                             bootlog::diag_note(format_args!("settings saved ({})", settings::PATH));
+                        } else {
+                            settings_failed(r, &mut set_fail, &mut set_gap, &mut set_due, &mut set_band, f0, tsc_hz);
+                            set_toast.on_failed();
                         }
                     }
                     Some(None) => {
-                        shell::wnote::post(shell::wnote::What::Settings, shell::wnote::Fail::TooBig)
+                        shell::wnote::post(shell::wnote::What::Settings, shell::wnote::Fail::TooBig);
+                        set_toast.on_failed();
                     }
                     None => {}
                 },
@@ -22033,6 +22121,10 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
         app.cur.set_machine(n); // 떠나는 기종의 기록은 위에서 남기고, 다음 기종을 설정에
     }
     // 걸어 둔 자동 저장이 있으면 끝까지 기다림 (끄거나 다시 켜기 전에)
+    if usbio.as_ref().is_some_and(|st| !st.stick_present()) {
+        bootlog::diag_warn(format_args!("exit: the USB stick is not connected (pulled out, or it stopped answering) - changes can not be saved"));
+        say(t, format_args!("X86MSX: the USB stick is not connected - settings and disk changes of this run can not be saved\n"));
+    }
     if shell::doneroute::set_busy()
         && let Some(st) = usbio.as_mut()
     {
@@ -22047,6 +22139,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
     if let Some(code) = shell::doneroute::set_take() {
         let ok =
             usbmenu::SaveRes::of_status(code).report(shell::wnote::What::Settings, settings::PATH);
+        set_fail = !ok; // 끝내기 때 도착한 실패도 아래 마지막 저장이 다시 시도하게
         say(
             t,
             format_args!(
@@ -22058,7 +22151,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
     }
     if pers
         .settings_text(&app.cur, ini_hash)
-        .is_some_and(|h| h != set_saved)
+        .is_some_and(|h| h != set_saved || set_fail)
     {
         match app.save_cur(&mut save_env!(), usbio.as_mut()) {
             Some(Some(r)) => {
@@ -22362,14 +22455,78 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
         );
     }
     if par.on && switch_to.is_none() {
-        let ok = POOL.stop(t, 400_000_000); // 일꾼 코어를 펌웨어로 돌아가기 전에 쉬게 한다
+        // 일꾼 코어를 펌웨어로 돌아가기 전에 쉬게 한다. 짝 도우미는 먼저 놓아 준다(붙어 기다리면 안 나감).
+        // 전에는 4 억 번 돌며 기다려 못 나가면 28 초쯤 멎었다 (2026-12-21 usb1221f·g·h 끝내기·다시 켜기 멈춤, `run.97 stopped 10s`) — 2 초까지만
+        XP_PAIR.close();
+        let end = hal::time::tsc() + tsc_hz * 2;
+        let mut ok = POOL.stop(t, 1000);
+        while !ok && hal::time::tsc() < end {
+            ok = POOL.stop(t, 1000);
+        }
         note(t, format_args!("workers: stopped={ok}\n"));
+        if !ok {
+            let mut line = shell::toolwin::Txt::<160>::new();
+            let (join, came, left, launched) = POOL.stuck_report(&mut |id, work, tasks, place, apic| {
+                let _ = write!(line, " w{id}(apic {apic}):{work}/{tasks} at {place}");
+            });
+            say(
+                t,
+                format_args!(
+                    "workers: did not stop in 2 s - came {came} left {left} launched {launched}, worker:state/tasks at place (1 loop 2 asleep over limit 3 asleep 4 par_for 5 picking 6 task 9 left){}, join slots {:?}\n",
+                    line.as_str(),
+                    join
+                ),
+            );
+        }
     }
     // 부팅 기록(시험판 전용): IO 코어를 멈추기 전에 마지막으로 — 걸린 쓰기를 끝낸 뒤 기다려서 씀
     if switch_to.is_some() {
         carry.usbio = usbio.take(); // 넘겨받은 USB 는 돌려주지 않고 다음 기종이 그대로 씀
     }
-    if let Some(st) = usbio.take() {
+    if let Some(mut st) = usbio.take() {
+        // IO 코어에 걸려 있는 상태·SRAM·설정 쓰기가 있으면 컨트롤러를 돌려주기 전에 마저 끝나길 최대 15 초 기다림 (끝낼 때 깨지는 것이 멈춤보다 나쁨).
+        // USB 가 빠졌으면 기다려도 안 끝나므로 기다리지 않음
+        // 가상 하드·플로피 되쓰기도 함께 기다린다 (`finish_all` 5 초로 못 끝낸 것). USB 는 매번 확인(도중에 빠지면 바로 그만)
+        let end = hal::time::tsc() + 15 * tsc_hz;
+        let mut disks_left = false;
+        while st.stick_present() {
+            disks_left = usbmenu::exit_disks_step(
+                &mut st,
+                &mut app.m.dev.media.fdc.drv,
+                app.link.hard.as_mut(),
+                app.link.disk_sync.as_mut(),
+                tsc_hz,
+            );
+            if !(exit_writes_pending() || disks_left) || hal::time::tsc() >= end {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if exit_writes_pending() || disks_left {
+            bootlog::rec(format_args!(
+                "exit: writes still pending (state/sram/settings {}, disks {disks_left})",
+                exit_writes_pending()
+            ));
+        }
+        // 마지막으로 도착한 결과를 가져와 실패면 기록·한 줄 (가져가지 않으면 영영 모름)
+        let mut set_bad = false;
+        if let Some(c) = shell::doneroute::set_take() {
+            set_bad = usbmenu::SaveRes::of_status(c).fail().is_some();
+        }
+        let sram_bad = shell::doneroute::sram_take().is_some_and(|c| usbmenu::SaveRes::of_status(c).fail().is_some());
+        let bg_bad = shell::doneroute::bg_take().is_some_and(|c| usbmenu::SaveRes::of_status(c).fail().is_some());
+        if set_bad || sram_bad || bg_bad {
+            bootlog::rec(format_args!("exit: late write failed (settings {set_bad}, sram {sram_bad}, state {bg_bad})"));
+            say(t, format_args!("exit: a late write failed (settings {set_bad}, sram {sram_bad}, state {bg_bad})\n"));
+        }
+        // 설정만 한 번 더: USB 가 아직 있을 때만 (없으면 다시 써도 소용없음)
+        if set_bad
+            && st.stick_present()
+            && let Some(Some(r)) = app.save_cur(&mut save_env!(), Some(&mut st))
+        {
+            let ok = r.report(shell::wnote::What::Settings, settings::PATH);
+            say(t, format_args!("settings: retry {}\n", if ok { "saved" } else { "save failed" }));
+        }
         if st.has_mouse() {
             note(
                 t,
@@ -22383,17 +22540,26 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                 ),
             );
         }
+        let present = st.stick_present();
         match st.stop(t) {
-            Ok(gs) => note(
-                t,
-                format_args!("usbio: given back to firmware (status {gs:#x})\n"),
-            ),
-            Err(e) => say(
-                t,
-                format_args!(
-                    "usbio: did not stop ({e:?}) - reboot to restore the USB controller\n"
-                ),
-            ),
+            Ok(gs) => {
+                note(
+                    t,
+                    format_args!("usbio: given back to firmware (status {gs:#x})\n"),
+                );
+                // 이 뒤 글은 파일에 못 남는다: 돌려준 USB 의 파일 길(SimpleFS)을 펌웨어가 다시 만들지 않음 (2026-12-21 usb1221k 실측: 펌웨어 쓰기 상태 2 = 볼륨 없음).
+                // 그래서 결과만 UEFI 변수로 → 다음 부팅의 `~ last run> exit: …` 줄
+                bootlog::rec(format_args!("exit: usb given back to firmware (stick present {present})"));
+            }
+            Err(e) => {
+                bootlog::rec(format_args!("exit: usb not given back ({e:?})"));
+                say(
+                    t,
+                    format_args!(
+                        "usbio: did not stop ({e:?}) - reboot to restore the USB controller\n"
+                    ),
+                );
+            }
         }
     }
     if let Some(d) = app.sd.dev.take() {

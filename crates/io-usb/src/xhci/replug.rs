@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-19
+// made in Kim.T.W. 수정일 : 2026-12-21
 //! USB 장치를 뺐다 다시 꽂기. IO 코어가 이따금(0.5 초) [`Xhci::watch_stick`]·[`Xhci::watch_new`] 와 빠짐 살피기
 //! ([`Xhci::watch_pad`]·[`Xhci::watch_kbd`]·[`Xhci::watch_mouse`])를 부른다. 펌웨어를 부르지 않고 메모리를 새로 잡지 않는다:
 //! 처음 열거 때(또는 넘겨받기 전에 빈 손잡이로) 잡은 버퍼·링을 그대로 써서 슬롯·주소·끝점을 다시 만든다.
@@ -359,6 +359,9 @@ impl Xhci {
             return None;
         }
         let changed = sc & PORTSC_CSC != 0;
+        if sc & PORTSC_CCS != 0 && sc != u32::MAX {
+            self.gone_ports[usize::from(p)] = false; // 연결이 보인다(다시 꽂음)
+        }
         if changed {
             self.set_portsc(p, (sc & PORTSC_KEEP) | PORTSC_CSC);
         }
@@ -537,6 +540,39 @@ impl Xhci {
         put_ctx(&d.in_ctx, 2, ctx::endpoint(EpType::Control, mps0, 0, 0, ep0_dev, 8), c64);
         self.purge_slot(slot);
         self.address_steps(d, mps0, ep0_dev)
+    }
+
+    /// 꽂힌 채 답하지 않게 된 저장장치 `m` 을 그 자리에서 다시 잡는다 (리눅스 `usb_reset_device`): 슬롯을 돌려주고, 포트를 리셋하고,
+    /// 새 슬롯으로 주소·끝점·용량을 다시 만든다. 제조사·제품·블록 수·블록 크기가 그대로일 때만 `true` (다른 것이면 죽은 것으로 두어
+    /// [`Self::watch_stick`] 이 다시 꽂힌 것으로 처리). 쓰기 허락은 그대로.
+    pub(super) fn reset_stick(&mut self, m: &mut Msc) -> bool {
+        if self.dead || m.d.slot == 0 {
+            return false;
+        }
+        let at = self.place_of(&m.d);
+        let (vid, pid, blocks, bs) = (m.d.device.vendor, m.d.device.product, m.blocks, m.block_size);
+        self.disable_slot(m.d.slot);
+        m.d.slot = 0;
+        let r = (|| {
+            let a = self.reset_place(at.0, at.1)?;
+            let slot = self.command(Trb::enable_slot())?.slot_id();
+            let r = self.revive(m, slot, a);
+            if r.is_err() {
+                self.disable_slot(slot);
+                m.d.slot = 0;
+            }
+            r
+        })();
+        let same = r.is_ok() && m.d.device.vendor == vid && m.d.device.product == pid && m.blocks == blocks && m.block_size == bs;
+        dnote!("stick port reset in place g{} p{}: {r:?} same={same}", at.0, at.1);
+        if r.is_ok() && !same {
+            self.disable_slot(m.d.slot);
+            m.d.slot = 0;
+        }
+        if !same {
+            m.dead = true;
+        }
+        same
     }
 
     /// 새 슬롯에 `m` 의 버퍼로 장치를 다시 만든다: 주소 → 서술자 → 저장장치 설정.

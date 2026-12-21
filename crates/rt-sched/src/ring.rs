@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-13
+// made in Kim.T.W. 수정일 : 2026-12-21
 //! 한쪽만 쓰는 고정 크기 링 (결정 C ①, §8-4 "유한 링의 차 있는 정도가 속도 신호").
 //!
 //! [`SpscRing::split`]은 한 번에 한 쌍의 손잡이만 준다. [`Producer`]·[`Consumer`]는 다른 코어로
@@ -117,6 +117,18 @@ impl<T: Copy + Send, const N: usize> Consumer<'_, T, N> {
         let v = unsafe { (*r.buf[h % N].get()).assume_init_read() };
         r.head.0.store(h.wrapping_add(1), Ordering::Release);
         Some(v)
+    }
+
+    /// 다음에 꺼낼 것을 꺼내지 않고 본다. 비었으면 `None`.
+    pub fn peek(&self) -> Option<T> {
+        let r = self.r;
+        let h = r.head.0.load(Ordering::Relaxed);
+        let t = r.tail.0.load(Ordering::Acquire);
+        if h == t {
+            return None;
+        }
+        // SAFETY: `pop` 과 같다 (h 번 칸은 공개됐고 head 를 안 올렸으니 쓰는 쪽이 안 건드림). T 는 Copy 라 복사해 읽어도 칸은 그대로
+        Some(unsafe { (*r.buf[h % N].get()).assume_init_read() })
     }
 }
 

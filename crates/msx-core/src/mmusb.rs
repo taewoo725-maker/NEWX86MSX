@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-20
+// made in Kim.T.W. 수정일 : 2026-12-21
 //! X86 Multimedia 의 USB 직접 접근 (9.0.23 `src/mmusb.c`·`mmusb.h`, 읽기 전용): 영상 포트 24h~27h 의 명령 20h~29h.
 //! USB 를 MSX-DOS 드라이브로 붙이지 않고, MSX 쪽 재생기(X86MP3·X86MV)가 카트리지에게 "USB 목록 → 폴더 목록 → 파일 열기·읽기"를 시킨다.
 //! 명령은 24h 에 쓰고, 인자는 26h 로 차례로(작은 바이트부터), 결과는 25h 에서 차례로 읽는다 ([`crate::mmvid`] 가 포트를 맡고 이 모듈을 부른다).
@@ -434,6 +434,11 @@ impl MmUsb {
             0x24 | 0x27 => Some(4),
             _ => None,
         }
+    }
+
+    /// USB 가 꽂히거나 빠질 때마다 +1 되는 바뀜 번호 (CHANGE 20h 가 주는 값) — 썸네일 캐시가 USB 바뀜을 알아채는 데 씀
+    pub fn gen_no(&self) -> u8 {
+        self.gen_no
     }
 
     /// OPEN 해 둔 파일의 경로(UTF-8)·크기 (있으면) — 소리 쪽(0Ch USB MP3)이 읽는다

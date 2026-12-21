@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-05
+// made in Kim.T.W. 수정일 : 2026-12-21
 //! 예약 코어 파일 서비스 (S1 의 바탕): **메인 코어는 요청만 링에 넣고, 파일 읽기·저장은 IO 코어가 한다.**
 //!
 //! - 요청 [`Req`]·완료 [`Done`]은 한쪽 쓰기 링([`SpscRing`])으로, 데이터(최대 [`Shared`]의 `CH` 바이트)는 버퍼 풀([`BufPool`])로
@@ -19,6 +19,8 @@ pub mod dirent;
 pub mod filedev;
 pub mod hdcache;
 pub mod mirror;
+pub mod rdcache;
+pub mod stall;
 
 /// 읽기 결과 버퍼 수. 메인이 아직 못 가져간 읽기 결과가 이만큼 쌓이면 서버는 다음 읽기에 `BUSY` 를 돌려준다.
 /// 한꺼번에 걸어 둘 읽기 수가 이보다 많지 않게 호출 쪽이 조절한다(블록 캐시가 그렇게 한다).
@@ -74,7 +76,21 @@ pub trait Store {
     fn remove(&mut self, _path: &str) -> Result<(), Error> {
         Err(Error::Unsupported("remove"))
     }
+    /// [`Store::save`] 를 **걸음으로** (2026-12-21 저장장치 개편 6단계): 한 번 부를 때 한 걸음, 다 끝나면 `Ok(true)`.
+    /// 걸음 사이에 서버가 다른 파일 읽기를 먼저 받는다. `job` 은 처음에 `default()`. 기본: 한 걸음에 통째로
+    fn save_step(&mut self, path: &str, data: &[u8], _job: &mut fs::SaveJob) -> Result<bool, Error> {
+        self.save(path, data).map(|()| true)
+    }
 }
+
+/// 진단: 지금 파일 서버가 하는 일 — 비트 31 = 걸음 저장 중, 비트 8~15 = 마지막에 꺼낸 요청 종류(`Op` 번호), 0~7 = 걸음 저장의 다음 걸음.
+/// IO 코어가 멎었을 때 메인이 이 값을 남긴다 (2026-12-21 "도스로 부팅을 안 해"·"리부팅이 안 돼": IO 코어가 답을 안 함)
+pub static NOW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// 걸음 저장 한 걸음에 새로 쓰는 자료 크기 (USB 메모리 초당 수 MB → 한 걸음 수십 ms)
+pub const SAVE_STEP: usize = 256 << 10;
+/// 걸음 저장 하나 사이에 먼저 받는 읽기 수 — 그 뒤 한 걸음은 반드시 (저장이 끝없이 밀리지 않게)
+const READS_PER_STEP: u8 = 8;
 
 /// 저장할 때 없으면 만들어도 되는 기록 폴더인가 (`폴더/파일` 꼴, 폴더 이름은 대소문자 무시)
 fn auto_dir(path: &str) -> bool {
@@ -104,6 +120,22 @@ impl<D: BlockWrite> Store for Volume<D> {
                 let d = path.split('/').next().unwrap_or("");
                 match self.create_dir(d) {
                     Ok(()) | Err(Error::Exists) => self.save_atomic(path, data),
+                    Err(e) => Err(e),
+                }
+            }
+            r => r,
+        }
+    }
+
+    fn save_step(&mut self, path: &str, data: &[u8], job: &mut fs::SaveJob) -> Result<bool, Error> {
+        let fresh = job.fresh();
+        match Volume::save_step(self, path, data, job, SAVE_STEP) {
+            // 통째 저장과 같이: 기록 폴더만 없으면 만들고 처음부터
+            Err(Error::NotFound) if fresh && auto_dir(path) => {
+                let d = path.split('/').next().unwrap_or("");
+                *job = fs::SaveJob::default();
+                match self.create_dir(d) {
+                    Ok(()) | Err(Error::Exists) => Volume::save_step(self, path, data, job, SAVE_STEP),
                     Err(e) => Err(e),
                 }
             }
@@ -280,7 +312,7 @@ impl<const CH: usize, const Q: usize> Shared<CH, Q> {
         let (done_p, done_c) = self.dones.split()?;
         let (rd_w, rd_r) = self.rd.split()?;
         let (wr_w, wr_r) = self.wr.split()?;
-        Some((Client { req: req_p, done: done_c, rd: rd_r, wr: wr_w, changed: [0; CHANGES], changes: 0 }, Server { req: req_c, done: done_p, rd: rd_w, wr: wr_r, stage: None, note: None, held: None }))
+        Some((Client { req: req_p, done: done_c, rd: rd_r, wr: wr_w, changed: [0; CHANGES], changes: 0 }, Server { req: req_c, done: done_p, rd: rd_w, wr: wr_r, stage: None, note: None, held: None, cache: None, job: None, job_reads: 0, save_buf: None }))
     }
 }
 
@@ -489,6 +521,34 @@ pub struct Server<'a, const CH: usize, const Q: usize> {
     note: Option<Note>,
     /// 완료 링이 가득 차 아직 못 넣은 완료 (다음 [`Server::step`] 이 먼저 넣음)
     held: Option<Done>,
+    /// 읽기 창고 (저장장치 개편 3단계) — 없으면 읽기는 저장소로 바로
+    cache: Option<rdcache::ReadCache<'a>>,
+    /// 걸음 저장 중인 일 (개편 6단계) — 있는 동안 다른 파일 읽기·크기는 먼저 받고, 다른 쓰기는 뒤에 둔다
+    job: Option<Job>,
+    /// 지금 걸음 저장 사이에 먼저 받은 읽기 수
+    job_reads: u8,
+    /// 작은 통째 저장(`Save`)을 걸음으로 하려고 자료를 옮겨 두는 곳 (`CH` 바이트) — 없으면 그 저장은 한 번에
+    save_buf: Option<&'a mut [u8]>,
+}
+
+/// 걸음 저장의 자료가 있는 곳
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Src {
+    /// 모음 버퍼 앞 (`Commit`)
+    Stage,
+    /// 모음 버퍼의 옆 자리 (`CommitSide`)
+    Side,
+    /// [`Server::set_save_buf`] 의 곳 (`Save`)
+    Buf,
+}
+
+#[derive(Clone, Copy)]
+struct Job {
+    r: Req,
+    src: Src,
+    fs: fs::SaveJob,
+    /// USB 가 빠지거나 바뀜 — 더 쓰지 않고 오류로 끝냄
+    dead: bool,
 }
 
 /// 방금 처리한 파일 요청 하나의 기록 (시스템 보기 > 성능 > 디스크 에 보이는 "최근 접근" 한 줄).
@@ -520,6 +580,86 @@ impl<'a, const CH: usize, const Q: usize> Server<'a, CH, Q> {
         self.stage = Some(stage);
     }
 
+    /// 읽기 창고 메모리를 준다 ([`rdcache::BYTES`] 권장). 이 뒤로 읽기는 창고를 거치고, 쉬는 틈에 [`Server::prefetch`] 가 앞을 채운다
+    pub fn set_cache(&mut self, mem: &'a mut [u8]) {
+        self.cache = Some(rdcache::ReadCache::new(mem));
+    }
+
+    /// 창고를 비운다 (USB 메모리가 빠지거나 바뀜). 걸음 저장 중이면 그 저장은 더 쓰지 않고 오류(`IO`)로 끝낸다 — 볼륨이 바뀌었을 수 있다
+    pub fn forget_cache(&mut self) {
+        if let Some(c) = self.cache.as_mut() {
+            c.clear();
+        }
+        if let Some(j) = self.job.as_mut() {
+            j.dead = true;
+        }
+    }
+
+    /// 작은 통째 저장을 걸음으로 하려고 쓸 곳을 준다 (`CH` 바이트 이상)
+    pub fn set_save_buf(&mut self, mem: &'a mut [u8]) {
+        self.save_buf = (mem.len() >= CH).then_some(mem);
+    }
+
+    /// 걸음 저장 중인가
+    pub fn saving(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// 걸음 저장 한 걸음. 끝나면(성공·실패) 완료를 넣는다
+    fn job_step<S: Store>(&mut self, store: &mut S) -> Step {
+        let Some(mut j) = self.job.take() else { return Step::Idle };
+        NOW.store(1 << 31 | (j.r.op as u32) << 8 | u32::from(j.fs.stage()), core::sync::atomic::Ordering::Relaxed);
+        let raw = &j.r.path[..usize::from(j.r.path_len)];
+        let path = core::str::from_utf8(raw).unwrap_or("");
+        let res = if j.dead {
+            Err(Error::Io)
+        } else {
+            let n = match j.src {
+                Src::Buf => j.r.len as usize,
+                Src::Stage | Src::Side => j.r.offset as usize,
+            };
+            let data = match j.src {
+                Src::Stage => self.stage.as_deref().and_then(|s| s.get(..n)),
+                Src::Side => self.stage.as_deref().and_then(|s| s[side_at(s.len())..].get(..n)),
+                Src::Buf => self.save_buf.as_deref().and_then(|s| s.get(..n)),
+            };
+            match data {
+                Some(d) => store.save_step(path, d, &mut j.fs),
+                None => Err(Error::OutOfRange),
+            }
+        };
+        if let Ok(false) = res {
+            self.job = Some(j);
+            return Step::Did;
+        }
+        NOW.store((j.r.op as u32) << 8 | 0xFF, core::sync::atomic::Ordering::Relaxed);
+        // 걸음 사이에 읽은 옛 내용이 창고에 남지 않게 다시 잊는다
+        let p = core::str::from_utf8(&j.r.path[..usize::from(j.r.path_len)]).unwrap_or("");
+        if !p.is_empty() {
+            self.forget(p);
+        }
+        let mut d = Done { tag: j.r.tag, status: status::OK, value: 0, has_data: false, list: false };
+        match res {
+            Ok(_) => d.value = if j.src == Src::Buf { u64::from(j.r.len) } else { j.r.offset },
+            Err(e) => d.status = code_of(&e),
+        }
+        self.finish(d)
+    }
+
+    /// 걸음 저장 중 다음 요청을 먼저 받아도 되는가: 다른 파일의 읽기·크기만 (같은 파일은 저장 뒤 차례를 지킴, 쓰기·목록은 뒤에)
+    fn may_jump(&self, r: &Req) -> bool {
+        let Some(j) = self.job.as_ref() else { return true };
+        matches!(r.op, Op::Read | Op::Size) && !r.path[..usize::from(r.path_len)].eq_ignore_ascii_case(&j.r.path[..usize::from(j.r.path_len)])
+    }
+
+    /// 요청이 없을 때 부름: 창고가 이어 읽는 파일의 다음 블록 하나를 미리 읽는다. 한 일이 있으면 `true` (요청을 쥐고 있으면 안 함)
+    pub fn prefetch<S: Store>(&mut self, store: &mut S) -> bool {
+        if self.held.is_some() {
+            return false;
+        }
+        self.cache.as_mut().is_some_and(|c| c.prefetch(store))
+    }
+
     /// 마지막 [`Server::step`] 이 처리한 요청의 기록을 꺼낸다(한 번 꺼내면 비움). 멈춤·빈 걸음에는 없다.
     pub fn take_note(&mut self) -> Option<Note> {
         self.note.take()
@@ -536,12 +676,28 @@ impl<'a, const CH: usize, const Q: usize> Server<'a, CH, Q> {
         }
     }
 
+    fn forget(&mut self, path: &str) {
+        if let Some(c) = self.cache.as_mut() {
+            c.forget(path);
+        }
+    }
+
     /// 요청 하나를 처리한다(없으면 `Idle`).
     pub fn step<S: Store>(&mut self, store: &mut S) -> Step {
         if let Some(d) = self.held.take() {
             return self.finish(d); // 완료 순서를 지키려고 이것부터
         }
+        if self.job.is_some() {
+            // 걸음 저장 중: 다른 파일 읽기는 먼저 (READS_PER_STEP 번까지), 그 밖에는 저장 한 걸음
+            let jump = self.req.peek().is_some_and(|r| self.may_jump(&r));
+            if !jump || self.job_reads >= READS_PER_STEP {
+                self.job_reads = 0;
+                return self.job_step(store);
+            }
+            self.job_reads += 1;
+        }
         let Some(r) = self.req.pop() else { return Step::Idle };
+        NOW.store(u32::from(self.job.is_some()) << 31 | (r.op as u32) << 8, core::sync::atomic::Ordering::Relaxed);
         let mut d = Done { tag: r.tag, status: status::OK, value: 0, has_data: false, list: r.op == Op::List };
         let path = core::str::from_utf8(&r.path[..usize::from(r.path_len)]).ok();
         if r.op != Op::Stop && r.op != Op::Append {
@@ -550,6 +706,10 @@ impl<'a, const CH: usize, const Q: usize> Server<'a, CH, Q> {
             let mut n = Note { write: !matches!(r.op, Op::Size | Op::Read | Op::List | Op::Load), path: [0; 40], plen: raw.len().min(255) as u8 };
             n.path[..raw.len()].copy_from_slice(raw);
             self.note = Some(n);
+        }
+        // 읽기 창고: 통째 저장(모음 버퍼)·지우기는 그 파일을 잊는다 (성공·실패 모두 — 실패한 저장은 무엇이 남았는지 모름)
+        if let (Some(p), Op::Commit | Op::CommitSide | Op::Remove) = (path, r.op) {
+            self.forget(p);
         }
         match r.op {
             Op::Stop => return Step::Stop,
@@ -562,7 +722,10 @@ impl<'a, const CH: usize, const Q: usize> Server<'a, CH, Q> {
                 None => d.status = status::BAD_REQUEST,
                 Some(p) => match self.rd.acquire() {
                     None => d.status = status::BUSY,
-                    Some(mut b) => match store.read(p, r.offset, &mut b[..r.len as usize]) {
+                    Some(mut b) => match match self.cache.as_mut() {
+                        Some(c) => c.read(store, p, r.offset, &mut b[..r.len as usize]),
+                        None => store.read(p, r.offset, &mut b[..r.len as usize]),
+                    } {
                         Ok(n) => {
                             d.value = n as u64;
                             d.has_data = true;
@@ -606,10 +769,7 @@ impl<'a, const CH: usize, const Q: usize> Server<'a, CH, Q> {
                 }
             },
             Op::Commit => match (path, self.stage.as_deref()) {
-                (Some(p), Some(s)) if r.offset <= s.len() as u64 => match store.save(p, &s[..r.offset as usize]) {
-                    Ok(()) => d.value = r.offset,
-                    Err(e) => d.status = code_of(&e),
-                },
+                (Some(_), Some(s)) if r.offset <= s.len() as u64 => return self.start_job(store, r, Src::Stage),
                 (Some(_), _) => d.status = status::NO_SPACE,
                 _ => d.status = status::BAD_REQUEST,
             },
@@ -629,11 +789,8 @@ impl<'a, const CH: usize, const Q: usize> Server<'a, CH, Q> {
                 _ => d.status = status::BAD_REQUEST,
             },
             Op::CommitSide => match (path, self.stage.as_deref()) {
-                (Some(p), Some(s)) => match s[side_at(s.len())..].get(..r.offset as usize) {
-                    Some(data) => match store.save(p, data) {
-                        Ok(()) => d.value = r.offset,
-                        Err(e) => d.status = code_of(&e),
-                    },
+                (Some(_), Some(s)) => match s[side_at(s.len())..].get(..r.offset as usize) {
+                    Some(_) => return self.start_job(store, r, Src::Side),
                     None => d.status = status::NO_SPACE,
                 },
                 (Some(_), None) => d.status = status::NO_SPACE,
@@ -647,6 +804,17 @@ impl<'a, const CH: usize, const Q: usize> Server<'a, CH, Q> {
                         data = Some(b);
                         break;
                     }
+                }
+                // 작은 통째 저장: 자료를 옮겨 두고 걸음으로 (버퍼는 바로 돌려줌)
+                if r.op == Op::Save && self.save_buf.is_some() && data.is_some() && let Some(p) = path {
+                    if let Some(b) = data.take()
+                        && let Some(dst) = self.save_buf.as_deref_mut().and_then(|s| s.get_mut(..r.len as usize))
+                    {
+                        dst.copy_from_slice(&b[..r.len as usize]);
+                    }
+                    drop(data);
+                    self.forget(p);
+                    return self.start_job(store, r, Src::Buf);
                 }
                 match (path, data) {
                     (Some(_), Some(b)) if r.op == Op::Append => {
@@ -663,6 +831,14 @@ impl<'a, const CH: usize, const Q: usize> Server<'a, CH, Q> {
                     (Some(p), Some(b)) => {
                         let data = &b[..r.len as usize];
                         let res = if r.op == Op::WriteAt { store.write_at(p, r.offset, data) } else { store.save(p, data) };
+                        // 창고: 제자리 쓰기가 되면 그 자리도 새 내용으로, 통째 저장·실패면 그 파일을 잊음
+                        if let Some(c) = self.cache.as_mut() {
+                            if r.op == Op::WriteAt && res.is_ok() {
+                                c.wrote(p, r.offset, data);
+                            } else {
+                                c.forget(p);
+                            }
+                        }
                         match res {
                             Ok(()) => d.value = u64::from(r.len),
                             Err(e) => d.status = code_of(&e),
@@ -673,6 +849,13 @@ impl<'a, const CH: usize, const Q: usize> Server<'a, CH, Q> {
             }
         }
         self.finish(d)
+    }
+
+    /// 걸음 저장을 시작하고 첫 걸음을 한다
+    fn start_job<S: Store>(&mut self, store: &mut S, r: Req, src: Src) -> Step {
+        self.job = Some(Job { r, src, fs: fs::SaveJob::default(), dead: false });
+        self.job_reads = 0;
+        self.job_step(store)
     }
 
     /// 멈춤 요청이 올 때까지 계속 처리한다(IO 코어의 루프). 쉴 때는 `idle` 을 부른다(예: MWAIT·spin_loop).

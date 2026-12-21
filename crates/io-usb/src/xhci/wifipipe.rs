@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-19
+// made in Kim.T.W. 수정일 : 2026-12-21
 //! USB 무선 동글(MT7610U …)의 USB 길: 제조사 제어 요청(EP0) + 벌크 링 4개 — 보내기 0 = MCU 명령·펌웨어, 1 = BE(데이터),
 //! 받기 0 = 받은 프레임, 1 = MCU 응답. drvabi [`UsbWifiIo`] 를 구현해 drvmgr 가 USB 무선 블록에 잇는다 (IO 코어에서만).
 //!
@@ -246,7 +246,7 @@ impl UsbWifiIo for PipeIo<'_> {
             let (o, off) = (&mut p.out[k], p.out_off[k]);
             o.buf.write_bytes(off, data);
             let trbs = [Trb::normal(o.buf.dev + off as u64, data.len() as u32, ctl::IOC)];
-            match x.transfer(p.d.slot, o.dci, &mut o.ring, &p.d.out_ctx, &trbs) {
+            match x.transfer(p.d.slot, p.d.port, o.dci, &mut o.ring, &p.d.out_ctx, &trbs) {
                 Ok((c, _)) if c == code::SUCCESS => 0,
                 Ok((c, _)) => USB_DEV_BASE - i32::from(c),
                 Err(e) => map_err(e),

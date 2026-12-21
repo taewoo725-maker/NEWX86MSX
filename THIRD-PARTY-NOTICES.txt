@@ -545,6 +545,9 @@ GNU GPL v3 or later under which X86MSX R is distributed.
     the font: the release carries it as LICENSE-Galmuri-font.txt (source:
     rust/crates/shell/data/LICENSE-Galmuri-OFL.txt), and the About window names
     it (Credits).
+  * Galmuri9 (Lee Minseo, same author), SIL Open Font License 1.1 - the X86
+    Multimedia TEXT font (rust/crates/shell/data/font_t9.tab/.bits, converted
+    from 9.0.23 kernel/font_t9.c); same license file as Galmuri11 above.
   * C-BIOS (MSX1 main and logo ROM), BSD - built in as the fallback machine;
     license in Machines\C-BIOS\LICENSE-C-BIOS.txt.
   * GNU GPL v3 text (the About window shows it; same data as 9.0.23 gpl3.inc).

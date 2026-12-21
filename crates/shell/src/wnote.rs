@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-06
+// made in Kim.T.W. 수정일 : 2026-12-21
 //! 쓰기 실패 알림 — USB 쓰기(SRAM·스크린샷·소리·영상·상태·설정·가상 하드 되쓰기 …)가 실패하면 조용히 넘기지 않고 화면 아래 띠로 알린다.
 //!
 //! 규칙(기억속에규칙 6-1): 쓰기 실패는 그 자체가 오류다. 실패해도 emu 는 멈추지 않지만 사용자에게 "무엇을 왜 못 썼는지"를 보이고, 시험판 진단 로그에도 남긴다.
@@ -196,6 +196,74 @@ pub fn post(what: What, fail: Fail) {
     );
     UNTIL.store(0, Ordering::Relaxed);
     COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 설정 쓰기가 실패한 뒤 다시 쓸 때까지의 간격 (TSC 틱): 처음 2 초, 실패가 이어질 때마다 두 배, 최대 10 초.
+/// `prev` 는 앞의 간격 (0 = 처음 실패). USB 가 막힌 동안 같은 쓰기를 쉬지 않고 걸어 IO 코어를 조르지 않게 한다
+pub fn retry_gap(prev: u64, tsc_hz: u64) -> u64 {
+    let first = tsc_hz.saturating_mul(2);
+    if prev == 0 {
+        first
+    } else {
+        prev.saturating_mul(2).clamp(first, tsc_hz.saturating_mul(10))
+    }
+}
+
+/// 영구 실패(고쳐질 때까지 되풀이해도 소용없음)인가 — 읽기 전용·공간 없음·경로·파일 시스템 오류. 이런 때는 재시도 간격을 바로 최대로 한다
+pub fn is_permanent(f: Fail) -> bool {
+    matches!(f, Fail::ReadOnly | Fail::NoSpace | Fail::Path | Fail::Fs)
+}
+
+/// 같은 영구 실패를 위한 간격 (TSC 틱): 30 초
+pub fn permanent_gap(tsc_hz: u64) -> u64 {
+    tsc_hz.saturating_mul(30)
+}
+
+/// 설정 쓰기 실패 뒤의 계획: (다음 간격, 알림 띠를 올릴까). 영구 실패는 간격을 바로 30 초로, 띠는 처음 한 번만 (`band_shown` = 이미 올렸음).
+/// 그 밖의 실패는 2→4→8→10 초 간격에 띠는 늘 올린다
+pub fn retry_plan(f: Fail, prev_gap: u64, tsc_hz: u64, band_shown: bool) -> (u64, bool) {
+    if is_permanent(f) {
+        (permanent_gap(tsc_hz), !band_shown)
+    } else {
+        (retry_gap(prev_gap, tsc_hz), true)
+    }
+}
+
+/// 설정 창에서 저장을 눌렀을 때 "저장했습니다" 알림을 **실제로 써진 뒤** 띄우기 위한 작은 상태 (USB 쓰기는 IO 코어가 뒤에서 함).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SaveToast {
+    asked: bool,
+}
+
+impl SaveToast {
+    /// 저장 요청이 들어왔다
+    pub fn request(&mut self) {
+        self.asked = true;
+    }
+    /// 요청이 있어 기다리는 중
+    pub fn asked(&self) -> bool {
+        self.asked
+    }
+    /// 걸어 둔 쓰기가 성공했다 — `more_pending` = 더 쓸 것이 남았는가. 알림을 띄울 때 `true`
+    pub fn on_saved(&mut self, more_pending: bool) -> bool {
+        let show = self.asked && !more_pending;
+        if show {
+            self.asked = false;
+        }
+        show
+    }
+    /// 쓰기가 실패했다 (알림 띠가 따로 알리므로 "저장했습니다" 는 띄우지 않음)
+    pub fn on_failed(&mut self) {
+        self.asked = false;
+    }
+    /// 바꿀 것도 걸린 쓰기도 없을 때 — 이미 파일과 같으면 알림. `busy` = 쓰기가 아직 가는 중
+    pub fn on_idle(&mut self, busy: bool) -> bool {
+        if self.asked && !busy {
+            self.asked = false;
+            return true;
+        }
+        false
+    }
 }
 
 /// 지금까지 올라온 실패 수

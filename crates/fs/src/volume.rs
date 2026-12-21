@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-05
+// made in Kim.T.W. 수정일 : 2026-12-21
 //! 볼륨: 디스크 하나를 열어 FAT/exFAT 를 알아서 고르고, 에뮬 본체가 `EFI_FILE` 로 하던 일(파일 열기·읽기·쓰기·저장)을 같은 모양으로 해 준다.
 //!
 //! 9.0.23 본체의 쓰임과 맞춘 것 (`ref\v9.0.23\msxemu\uefi\main.c`·`hdcache.inc`):
@@ -8,6 +8,7 @@
 //!
 //! 아래 계층(BOT/xHCI 또는 펌웨어 블록)은 `BlockWrite` 하나로 가려져 있다.
 
+use crate::fat_write::SaveJob;
 use crate::exfat::ExFat;
 use crate::fat::Fat;
 use crate::fat_create::FatTime;
@@ -236,6 +237,29 @@ impl<D: BlockWrite> Volume<D> {
     /// - exFAT: `path.tmp` 에 새것을 다 쓴 뒤 옛것을 지우고 새 이름으로 다시 만들고 tmp 를 지운다(어느 순간에 끊겨도 `path` 나 `path.tmp` 중 하나는 온전 — `load` 가 알아서 찾는다).
     pub fn save_atomic(&mut self, path: &str, data: &[u8]) -> Result<(), Error> {
         self.guarded(|s| s.save_atomic_raw(path, data))
+    }
+
+    /// [`Volume::save_atomic`] 을 **걸음으로**: 한 번 부를 때 한 걸음(FAT 는 검사 → 새 사슬 `step` 바이트씩 → 전환), 다 끝나면 `Ok(true)`.
+    /// 걸음 사이에 이 볼륨을 읽는 것은 되고(바꾸기 전에는 옛 내용), FAT·폴더를 바꾸는 다른 쓰기는 끼면 안 된다.
+    /// exFAT·FAT12 는 첫 걸음에 통째로 한다(그 길은 tmp 파일을 거쳐 걸음으로 못 나눔).
+    pub fn save_step(&mut self, path: &str, data: &[u8], j: &mut SaveJob, step: usize) -> Result<bool, Error> {
+        let fat = match self {
+            Volume::Fat(v) if v.kind != crate::fat::Kind::Fat12 => v,
+            _ => return self.save_atomic(path, data).map(|()| true),
+        };
+        if j.fresh() {
+            j.armed = fat.mark_dirty_bit(true).unwrap_or(false);
+        }
+        let armed = j.armed;
+        let r = fat.save_step(path, data, j, step);
+        let end = !matches!(r, Ok(false));
+        if end && armed && !matches!(r, Err(Error::Io)) {
+            let _ = fat.mark_dirty_bit(false);
+        }
+        if end {
+            *j = SaveJob::default();
+        }
+        r
     }
 
     fn save_atomic_raw(&mut self, path: &str, data: &[u8]) -> Result<(), Error> {

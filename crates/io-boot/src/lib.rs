@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-20
+// made in Kim.T.W. 수정일 : 2026-12-21
 //! 예약 코어 파일 서비스 켜기·끄기 (UEFI): 에뮬 껍데기(S1)와 시험 프로그램이 같이 쓰는 "한 번에 켜는" 묶음.
 //!
 //! [`Storage::start`]:
@@ -33,6 +33,7 @@ use usb_host::hid::MouseEvent;
 use usb_host::padmap::{Kind as PadKind, PadState};
 use io_svc::blockio::{BlockClient, BlockServer, BlockShared, Step as BlkStep};
 use io_svc::filedev::{FileDev, Lend};
+use io_svc::stall::StallWatch;
 use io_svc::{Client, Server, Shared, Store};
 use io_usb::blk::UsbDisk;
 use io_usb::xhci::{Attach, Holder, Kbd, Midi, Mouse, Msc, Nic as UsbNic, Pad, Replug, StickEvent, Takers, Xhci};
@@ -42,6 +43,10 @@ mod audiosvc;
 mod camsvc;
 pub use camsvc::{PIXELS as CAMERA_PIXELS, camera};
 pub mod iostat;
+/// 무선이 공유기와 붙는 중 (진단판: 이 동안 펌웨어 변수 쓰기를 미룸)
+pub fn wifi_connecting() -> bool {
+    wifi::dev::CONNECTING.load(Ordering::Relaxed)
+}
 mod lanblk;
 mod netsvc;
 mod usbwifi;
@@ -111,6 +116,13 @@ pub enum StopError {
     /// IO 코어가 제시간에 멈추지 않았다(컨트롤러는 그대로 둠 — 재부팅하면 복구)
     CoreStuck,
 }
+
+/// `Storage::stop` 의 각 기다림 상한 (µs): IO 코어가 **움직이는 동안**은 예전처럼 길게 기다린다 (끝낼 때 데이터가 깨지는 것이 멈춤보다 나쁨)
+pub const STOP_HARD_US: u64 = 30_000_000;
+/// 진행 표지가 이만큼 안 바뀌면 IO 코어가 멈춘 것으로 보고 끊는다 (µs). USB 전송 한 번의 제한이 5 초이고 그 뒤 끝점 복구와
+/// 다시 시도가 이어질 수 있으며(그 사이 표지가 안 오를 수 있음), 소리·카메라 정리도 한 구간에서 오래 걸릴 수 있다.
+/// 멈춤 오탐은 쓰는 도중 끝내 데이터를 깨므로 5 초+복구보다 훨씬 긴 20 초로 둔다.
+pub const STOP_STALL_US: u64 = 20_000_000;
 
 /// 쓰기를 허락하는 깃발. 꺼져 있으면 `Msc` 가 WRITE 를 거절한다(읽기 전용).
 static WRITES_OK: AtomicBool = AtomicBool::new(false);
@@ -203,6 +215,12 @@ fn mount2(x: &mut Xhci, m: &mut Msc) -> Option<Volume<Lent>> {
     Some(v)
 }
 
+/// 걸음 저장의 걸음 종류 수 (0 검사, 1 자료, 2 확정, 3 전환, 4 옛것 풀기)
+pub const SAVE_STAGES: usize = 5;
+/// 걸음 저장: 종류마다 걸음 수와 가장 오래 걸린 걸음(시계 틱 ÷ 1024) — 진단 기록 `save steps` 줄
+pub static SAVE_STEP_N: [AtomicU32; SAVE_STAGES] = [const { AtomicU32::new(0) }; SAVE_STAGES];
+pub static SAVE_STEP_MAX: [AtomicU32; SAVE_STAGES] = [const { AtomicU32::new(0) }; SAVE_STAGES];
+
 /// 둘째 USB 메모리의 경로 머리 (`2:` 또는 `2:/…`). 이 머리가 붙은 요청만 둘째로 간다.
 pub const DRIVE2: &str = "2:";
 
@@ -242,6 +260,20 @@ impl Store for Drives<'_> {
         match on_second(path) {
             Some(_) => Err(READ_ONLY),
             None => Store::save(self.boot, path, data),
+        }
+    }
+    fn save_step(&mut self, path: &str, data: &[u8], job: &mut fs::SaveJob) -> Result<bool, fs::Error> {
+        match on_second(path) {
+            Some(_) => Err(READ_ONLY),
+            None => {
+                let stage = usize::from(job.stage()).min(SAVE_STAGES - 1);
+                let a = hal::time::tsc();
+                let r = Store::save_step(self.boot, path, data, job);
+                let t = (hal::time::tsc().wrapping_sub(a) >> 10).min(u64::from(u32::MAX)) as u32;
+                SAVE_STEP_N[stage].fetch_add(1, Ordering::Relaxed);
+                SAVE_STEP_MAX[stage].fetch_max(t, Ordering::Relaxed);
+                r
+            }
         }
     }
     fn write_at(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<(), fs::Error> {
@@ -297,6 +329,8 @@ struct IoState {
     vol_ident: u64,
     replug: Replug,
     next_watch: u64,
+    /// 부팅 USB 가 "죽음"으로 표시된 것을 이미 본 상태(뽑힘으로 요청이 막 실패했을 때 0.5 초를 기다리지 않고 한 번 바로 살피려고)
+    dead_seen: bool,
     two: Second,
     srv: Server<'static, CH, Q>,
     /// 키보드·마우스 손잡이: 넘겨받을 때 붙어 있던 것과 켠 뒤 꽂을 것을 위한 빈 것 (부팅 방식만, 빈 것은 `attached() == false`).
@@ -486,7 +520,14 @@ impl IoState {
     /// USB 메모리가 빠졌는지·다시 꽂혔는지 0.5 초마다 살핀다. 다시 꽂힌 것이 같은 볼륨이면 읽어 둔 것을 버리고 이어 쓴다(다른 볼륨이면 쓰지 않는다).
     fn stick_step(&mut self) {
         let now = hal::time::tsc();
-        if now < self.next_watch {
+        // 요청이 뽑힘으로 막 실패해 죽음 표시가 켜졌으면 0.5 초를 기다리지 않고 바로 한 번 살핀다(메인이 USB 를 기다리는 시간을 줄임)
+        let dead = {
+            let m = &self.vol.disk_mut().m;
+            m.is_dead() && m.slot() != 0
+        };
+        let urgent = dead && !self.dead_seen;
+        self.dead_seen = dead;
+        if now < self.next_watch && !urgent {
             return;
         }
         self.next_watch = now + self.ticks_per_us.saturating_mul(500_000);
@@ -505,6 +546,7 @@ impl IoState {
             return;
         }
         MEDIA_GEN.fetch_add(1, Ordering::AcqRel);
+        self.srv.forget_cache(); // 읽기 창고: 빠졌거나 다른 것이 꽂혔을 수 있음
         // 시험판 기록: IO 코어에서 만든 줄을 메인이 가져가는 통(무선 기록과 같은 통)
         if ev != StickEvent::Attached {
             STICK_OUT.store(true, Ordering::Release);
@@ -625,6 +667,7 @@ impl IoState {
             return;
         }
         MEDIA_GEN.fetch_add(1, Ordering::AcqRel);
+        self.srv.forget_cache(); // 읽기 창고: 둘째 USB 가 빠졌거나 바뀜
         self.two.vol = match ev {
             StickEvent::Attached => mount2(&mut d.x, m2),
             _ => None,
@@ -700,6 +743,8 @@ impl IoState {
 /// 파일 일(USB 메모리 전송)을 기다리는 동안 부르는 것: 키보드·마우스·패드·MIDI, 네트워크, USB 소리.
 /// 저장장치·볼륨(`vol`·`two`)과 파일 서버(`srv`)는 만지지 않는다.
 fn io_between(state: usize, x: &mut Xhci) {
+    // 긴 전송·재시도를 기다리는 동안에도 "IO 코어가 움직인다" 를 알린다 (끝내기 기다림의 멈춤 오탐 방지)
+    IO_PROG.fetch_add(1, Ordering::Relaxed);
     let p = state as *mut IoState;
     // SAFETY: `io_core` 가 파일 일 바로 앞에서 자기 상태의 포인터를 걸고 끝나면 푼다. 같은 코어이고, 그 사이 파일 쪽은
     // `vol`·`two`·`srv` 칸만 빌리고 있어 여기서 만지는 칸과 겹치지 않는다.
@@ -728,7 +773,11 @@ unsafe impl Sync for IoCtx {}
 /// IO 코어가 어느 일에 들어가는지 남긴다 (제품판은 아무것도 안 함)
 #[inline(always)]
 fn io_at(_n: u32) {
+    IO_PROG.fetch_add(1, Ordering::Relaxed); // 제품판도: 끝내기 기다림이 "IO 코어가 아직 움직이는가" 를 봄 (`StallWatch`)
 }
+
+/// IO 코어 진행 표지: 고리를 돌 때·끝내기 정리 구간에 들어갈 때마다 오른다. 메인이 `Storage::stop` 에서 "한동안 안 바뀌면 멈춘 것" 으로 본다
+static IO_PROG: AtomicU32 = AtomicU32::new(0);
 
 /// 표시등용: (읽기 명령 수, 쓰기 명령 수, 지금 하는 일 0 없음·1 읽기·2 쓰기) — 직접 구동하는 USB 저장장치만 센다.
 pub fn stick_io() -> (u32, u32, u32) {
@@ -738,6 +787,11 @@ pub fn stick_io() -> (u32, u32, u32) {
 
 /// USB 메모리가 빠져 있거나, 다시 꽂힌 것이 다른 볼륨이라 쓰지 않는 동안 `true`. IO 코어가 쓰고 메인이 읽는다.
 static STICK_OUT: AtomicBool = AtomicBool::new(false);
+
+/// [`STICK_OUT`] 을 어느 코어에서든 읽는다: 메인이 USB 요청 답을 기다리다가 그 사이 USB 가 빠지면 더 기다리지 않으려고 쓴다
+pub fn stick_out() -> bool {
+    STICK_OUT.load(Ordering::Acquire)
+}
 
 /// `Option<T>` 처럼 쓰되 "없음" 이 모든 바이트 0 인 칸 (2026-12-12). `Option` 의 없음 표시(niche)가 0 이 아니면 큰 정적 칸이
 /// 통째로 실행 파일에 실린다 — 이 칸은 0 으로 잡혀 파일에 안 실린다. 정적 칸 전용(놓을 때 안의 값을 버리지 않음 — `static` 은 놓이지 않는다).
@@ -772,6 +826,19 @@ impl<T> Opt0<T> {
 static IO: IoCtx = IoCtx { st: UnsafeCell::new(Opt0::none()), started: AtomicU8::new(0), exited: AtomicBool::new(false) };
 
 /// 예약 코어에서 도는 IO 루프. 펌웨어를 부르지 않는다(MMIO·DMA·링만).
+/// 진단판: IO 코어 한 바퀴의 일마다 걸린 시간 (시계 틱 합·가장 긺). 셸이 10 초마다 [`io_core_times`] 로 꺼내고 비운다 (2026-12-21:
+/// 창고 놓침 0 인데 MSX 가 3~4 ms 씩 150 번 기다린 까닭 — 어느 일이 요청 답을 늦추나)
+pub const IOT_STEP: usize = 0;
+pub const IOT_PREFETCH: usize = 1;
+pub const IOT_NAP: usize = 2;
+pub const IOT_BLK: usize = 3;
+pub const IOT_INPUT: usize = 4;
+pub const IOT_NET: usize = 5;
+pub const IOT_AUDIO: usize = 6;
+pub const IOT_STICK: usize = 7;
+pub const IOT_N: usize = 8;
+pub const IOT_NAMES: [&str; IOT_N] = ["file request", "read ahead", "nap", "block server", "inputs", "net", "audio+camera", "stick check"];
+
 extern "efiapi" fn io_core(_arg: *mut c_void) {
     // 메인이 시작 대기를 포기했으면(2) 상태는 이미 돌려줬다 — 만지지 않고 끝낸다
     if IO.started.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
@@ -792,7 +859,10 @@ extern "efiapi" fn io_core(_arg: *mut c_void) {
         // SAFETY: 방금 만든 포인터. 파일 일이 도는 동안에는 `srv`·`vol`·`two` 칸만 빌린다.
         let step = unsafe {
             (*p).vol.disk_mut().x.set_idle(io_between, p as usize);
-            (*p).srv.step(&mut Drives { boot: &mut (*p).vol, two: &mut (*p).two })
+            let st = (*p).srv.step(&mut Drives { boot: &mut (*p).vol, two: &mut (*p).two });
+            // 요청이 없으면 읽기 창고가 이어 읽는 파일의 다음 블록 하나를 미리 읽는다 (64 KiB 한 번 — MSX 가 기다리는 요청은 길어야 이만큼 늦음)
+            let st = if st == io_svc::Step::Idle && (*p).srv.prefetch(&mut Drives { boot: &mut (*p).vol, two: &mut (*p).two }) { io_svc::Step::Did } else { st };
+            st
         };
         match step {
             io_svc::Step::Stop => {
@@ -933,6 +1003,7 @@ fn blk_poll(s: &mut IoState) {
         B_POSTED => {
             // 메인이 같은 때에 STOP_REQ 를 걸 수 있어 compare_exchange(덮어쓰지 않음)
             let _ = BLK.state.compare_exchange(B_POSTED, B_RUNNING, Ordering::AcqRel, Ordering::Acquire);
+            s.srv.forget_cache(); // 읽기 창고: 블록 서버는 파일 서버를 거치지 않고 이미지에 쓴다 — 그 파일의 옛 블록이 남지 않게
         }
         B_STOP_REQ => {
             // 밀린 쓰기·읽기를 마저 처리하고 장치 flush(write_at 이 이미 flush 하므로 사실상 no-op) 뒤 넘겨 준다
@@ -940,6 +1011,7 @@ fn blk_poll(s: &mut IoState) {
             if let Some(b) = blk_srv() {
                 let _ = io_svc::blockio::BlockDev::flush(b.dev_mut());
             }
+            s.srv.forget_cache(); // 위와 같은 까닭 (블록 서버가 쓴 뒤)
             BLK.state.store(B_STOPPED, Ordering::Release);
         }
         _ => {}
@@ -989,7 +1061,7 @@ pub enum BlockCloseError {
 }
 
 /// 블록 서버를 멈추고 거둔다(메인에서). 열려 있지 않으면 `Ok(false)`, 거뒀으면 `Ok(true)`, IO 코어가 안 답하면 `Err`.
-fn block_shutdown(clk: &Clock) -> Result<bool, ()> {
+fn block_shutdown(clk: &Clock, limit_us: u64) -> Result<bool, ()> {
     loop {
         match BLK.state.load(Ordering::Acquire) {
             B_FREE => return Ok(false),
@@ -1003,7 +1075,7 @@ fn block_shutdown(clk: &Clock) -> Result<bool, ()> {
             _ => return Err(()),
         }
     }
-    if !wait_until(clk, 30_000_000, || BLK.state.load(Ordering::Acquire) == B_STOPPED) {
+    if !wait_until_alive(clk, limit_us, || BLK.state.load(Ordering::Acquire) == B_STOPPED) {
         return Err(());
     }
     // SAFETY: STOPPED = 코어가 서버를 놓았다(Release 저장을 Acquire 로 봤다). 이제 메인만 만진다.
@@ -1044,6 +1116,23 @@ fn wait_until(clk: &Clock, us: u64, mut f: impl FnMut() -> bool) -> bool {
             return true;
         }
         if hal::time::tsc() > end {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// `wait_until` 인데 IO 코어 진행 표지가 `STOP_STALL_US` 동안 안 변하면 상한(`hard_us`) 전에도 `false`
+fn wait_until_alive(clk: &Clock, hard_us: u64, mut f: impl FnMut() -> bool) -> bool {
+    let per = clk.ticks_per_us.max(1);
+    let t0 = hal::time::tsc();
+    let mut w = StallWatch::new(IO_PROG.load(Ordering::Relaxed), 0, STOP_STALL_US);
+    loop {
+        if f() {
+            return true;
+        }
+        let el = hal::time::tsc().wrapping_sub(t0) / per;
+        if el > hard_us || w.step(IO_PROG.load(Ordering::Relaxed), el) {
             return false;
         }
         core::hint::spin_loop();
@@ -1167,6 +1256,14 @@ impl Storage {
         // 큰 파일(상태 저장) 모음 버퍼 — 못 잡으면 큰 파일 저장만 안 됨(NO_SPACE)
         if let Some(stage) = hal::uefi::alloc_pages(t, STAGE, false) {
             server.set_stage(stage);
+        }
+        // 읽기 창고 (저장장치 개편 3단계, 16 MiB) — 못 잡으면 창고 없이 예전처럼 읽기마다 USB
+        if let Some(mem) = hal::uefi::alloc_pages(t, io_svc::rdcache::BYTES, false) {
+            server.set_cache(mem);
+        }
+        // 작은 통째 저장(설정·SRAM·기록)을 걸음으로 나눌 곳 (개편 6단계) — 못 잡으면 그 저장은 예전처럼 한 번에
+        if let Some(mem) = hal::uefi::alloc_pages(t, CH, false) {
+            server.set_save_buf(mem);
         }
         let (key_tx, key_rx) = KEYS.split().ok_or(StartError::AlreadyStarted)?;
         let (mouse_tx, mouse_rx) = MICE.split().ok_or(StartError::AlreadyStarted)?;
@@ -1469,7 +1566,7 @@ impl Storage {
             None => None,
         };
         // SAFETY: IO 코어를 시작하기 전이라 메인만 만진다.
-        unsafe { (*IO.st.get()).put(IoState { vol, vol_ident, replug: Replug::default(), next_watch: 0, two, srv: server, kbds, mice, holder, new_replug: Replug::default(), pad, pad2, midi, midi_dead: false, audio, camera, midi_out: Some(midi_out), midi_in: Some(midi_in), pad_tx: Some(pad_tx), key_tx: Some(key_tx), mouse_tx: Some(mouse_tx), nic, pcinic, net: net_core, ionic, wifi: wifi_rt, wnet: wnet_core, wionic, route_wifi: false, ticks_per_us: clk.ticks_per_us }) };
+        unsafe { (*IO.st.get()).put(IoState { vol, vol_ident, replug: Replug::default(), next_watch: 0, dead_seen: false, two, srv: server, kbds, mice, holder, new_replug: Replug::default(), pad, pad2, midi, midi_dead: false, audio, camera, midi_out: Some(midi_out), midi_in: Some(midi_in), pad_tx: Some(pad_tx), key_tx: Some(key_tx), mouse_tx: Some(mouse_tx), nic, pcinic, net: net_core, ionic, wifi: wifi_rt, wnet: wnet_core, wionic, route_wifi: false, ticks_per_us: clk.ticks_per_us }) };
         // SAFETY: io_core 는 펌웨어를 부르지 않고, 상태는 'static.
         let s = unsafe { mp.start_this_nonblocking(t, io_core, cpu, core::ptr::null_mut()) };
         if s != hal::uefi::SUCCESS {
@@ -1632,7 +1729,7 @@ impl Storage {
 
     /// 부팅 USB 메모리를 지금 읽고 쓸 수 있는가. 빠져 있으면 요청을 넣지 말고 바로 실패로 답한다.
     pub fn stick_present(&self) -> bool {
-        !STICK_OUT.load(Ordering::Acquire)
+        !stick_out()
     }
 
     /// 둘째 USB 메모리의 파일을 지금 읽을 수 있는가([`DRIVE2`] 경로)
@@ -1648,7 +1745,7 @@ impl Storage {
     /// 블록 서버를 멈추고 거둔다. **먼저** 메인이 `BlkClient::service()` 를 부르며 `flush_state() == Clean` 을 기다릴 것
     /// (덮개에 남은 쓰기는 이 호출 뒤 어디로도 가지 않는다). 코어는 링에 이미 실린 쓰기·읽기만 마저 처리한다. 닫은 뒤 손잡이는 버린다.
     pub fn close_block_image(&mut self) -> Result<(), BlockCloseError> {
-        match block_shutdown(&self.clk) {
+        match block_shutdown(&self.clk, STOP_HARD_US) {
             Ok(true) => Ok(()),
             Ok(false) => Err(BlockCloseError::NotOpen),
             Err(()) => Err(BlockCloseError::CoreStuck),
@@ -1661,13 +1758,13 @@ impl Storage {
     pub fn stop(mut self, t: &BspToken) -> Result<Status, StopError> {
         let clk = self.clk;
         // 블록 이미지 서버가 있으면 먼저 멈춘다(파일 서버·볼륨이 아직 살아 있을 때). 덮개에 남은 것은 껍데기가 미리 `flush_state()` 로 비웠어야 한다.
-        if block_shutdown(&clk).is_err() {
+        if block_shutdown(&clk, STOP_HARD_US).is_err() {
             return Err(StopError::CoreStuck);
         }
-        // 요청 링이 가득이면 잠깐 기다렸다 넣는다
+        // 요청 링이 가득(느린 USB 에 쓰기가 밀림)이면 IO 코어가 움직이는 동안 기다렸다 넣는다 (고정 5 초로 끊으면 쓰는 중에 끝남)
         let client = &mut self.client;
-        let sent = wait_until(&clk, 5_000_000, || client.stop().is_ok());
-        if !sent || !wait_until(&clk, 30_000_000, || IO.exited.load(Ordering::Acquire)) {
+        let sent = wait_until_alive(&clk, STOP_HARD_US, || client.stop().is_ok());
+        if !sent || !wait_until_alive(&clk, STOP_HARD_US, || IO.exited.load(Ordering::Acquire)) {
             return Err(StopError::CoreStuck);
         }
         // SAFETY: IO 코어가 끝났다(exited). 이제 메인만 만진다.

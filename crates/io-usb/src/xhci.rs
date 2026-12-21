@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-19
+// made in Kim.T.W. 수정일 : 2026-12-21
 //! xHCI 컨트롤러 하나를 넘겨받아 USB 대용량 저장장치(BOT)를 읽는다 — IO1-1·IO1-2 (`docs\IO1_USB저장장치_설계안.md`).
 //!
 //! 순서: [`Xhci::start`](펌웨어 드라이버 떼기 → 소유권 넘겨받기 → 멈춤·리셋 → 링·문맥 표 설정 → 돌리기)
@@ -265,6 +265,10 @@ pub struct Xhci {
     err_n: u32,
     n_cmd: u32,
     n_xfer: u32,
+    /// 전송을 기다리다 연결이 사라진 것을 본 루트 포트(번호 = 칸). 거기 걸리는 새 전송은 기다리지 않고 바로 `NoDevice`.
+    /// 포트에 연결이 다시 보이면(다시 꽂음) 그때 지운다. 번호는 루트 포트다(허브 뒤 장치의 `d.port` 도 그 허브가 달린 루트 포트).
+    /// 허브 뒤 장치만 뽑으면 루트 포트의 CCS 가 1 로 남아 감지되지 않고 기존 5 s 경로로 간다(허브째 뽑으면 빠르게 잡힘)
+    gone_ports: [bool; 256],
 }
 
 impl Xhci {
@@ -457,6 +461,7 @@ impl Xhci {
             soft_retry_ok: logic::soft_retry_allowed(pci.vendor, pci.device),
             boot_port: 0,
             audio_ok: false,
+            gone_ports: [false; 256],
             err_log: [(0, 0, 0, 0); ERR_LOG],
             err_n: 0,
             n_cmd: 0,
@@ -631,6 +636,7 @@ impl Xhci {
     /// 루트 포트 `p`를 리셋한다(`warm` = USB3 Warm Reset). 끝나길 기다리고 변화 표시를 지우고 회복 시간을 둔다. 리셋이 끝났으면 `true`
     /// (켜졌는지는 PED 로 따로 본다 — PRC 는 실패해도 선다).
     fn port_reset(&mut self, p: u8, warm: bool) -> bool {
+        self.gone_ports[usize::from(p)] = false; // 새로 잡으려는 포트: 이전 "빠짐" 표시를 버린다
         let sc = self.portsc(p);
         self.set_portsc(p, (sc & PORTSC_KEEP) | if warm { PORTSC_WPR } else { PORTSC_PR });
         let _ = self.portsc(p); // 쓰기를 밀어 낸다
@@ -658,8 +664,16 @@ impl Xhci {
     /// 기다리는 동안 다른 끝점(키보드 등)의 완료 알림이 오면 따로 보관한다.
     /// 오류로 끝나면(STALL·Babble·Transaction Error 등 — 끝점이 Halted) 끝점을 복구해 두고(`recover_endpoint`) 그 코드를 그대로 돌려준다.
     /// 시간 초과(5 s)면 Stop Endpoint 로 걸린 TD 를 걷어내고(그 사이 끝났으면 성공으로 처리) `Err(Timeout)`. `oc` = 이 장치의 출력 문맥(끝점 상태 읽기).
+    /// 기다리는 동안 장치가 달린 루트 포트 `port` 의 연결이 없고 PLS=RxDetect 인 채 50 ms 이어지면(`logic::port_absent`, 뽑음; Inactive·Compliance 같은 링크 오류는 제외 — 5 s 경로의 웜리셋 복구를 살린다) 5 s 를 다 기다리지 않고 같은 걷어내기를 한 뒤 `Err(NoDevice)`.
+    /// 빠진 것으로 알려진 포트에는 새 전송도 걸지 않고 바로 `Err(NoDevice)` (포트에 연결이 다시 보이면 평소대로).
     /// EP0(제어)도 같다 — 복구 없이 두면 STALL 한 번에 이후 제어 요청마다 시간 초과가 쌓인다.
-    fn transfer(&mut self, slot: u8, dci: usize, ring: &mut ProducerRing<DmaTrbs>, oc: &DmaBuf, trbs: &[Trb]) -> Result<(u8, u32), Error> {
+    fn transfer(&mut self, slot: u8, port: u8, dci: usize, ring: &mut ProducerRing<DmaTrbs>, oc: &DmaBuf, trbs: &[Trb]) -> Result<(u8, u32), Error> {
+        if port != 0 && self.gone_ports[usize::from(port)] {
+            if logic::still_gone(self.portsc(port)) {
+                return Err(Error::NoDevice); // 뽑힌 장치: 걸지 않는다(걸어 봐야 5 s 를 기다리게 된다)
+            }
+            self.gone_ports[usize::from(port)] = false; // 다시 꽂혔다
+        }
         let mut addrs = [0u64; 32];
         // 앞 전송의 늦은 알림이 남아 있으면 이번 것으로 잘못 보지 않게 버린다 (`transfer` 로 거는 끝점에는 그 밖에 걸린 것이 없다)
         self.purge_pending(slot, dci);
@@ -671,9 +685,16 @@ impl Xhci {
         self.db.write32(usize::from(slot) * 4, dci as u32);
         self.n_xfer = self.n_xfer.wrapping_add(1);
         let mut deadline = self.now_us() + self.xfer_limit_us;
+        let mut gone = logic::GoneWatch::new(self.now_us());
+        let mut vanished = false;
         let done = loop {
             // 기다리는 동안 다른 장치를 돌본다. 그 일이 이벤트 링을 비우면 이번 알림도 보관함에 들어가므로 거기부터 본다
             self.run_idle();
+            if port != 0 && gone.due(self.now_us()) && gone.feed(self.now_us(), self.portsc(port)) {
+                self.gone_ports[usize::from(port)] = true;
+                vanished = true;
+                break None;
+            }
             let kept = self.pending[..self.pending_n].iter().position(|e| e.slot_id() == slot && usize::from(e.endpoint_id()) == dci && addrs[..n].contains(&e.param));
             let e = match kept {
                 Some(i) => {
@@ -684,7 +705,7 @@ impl Xhci {
                 }
                 None => {
                     let left = deadline.saturating_sub(self.now_us());
-                    let wait = if self.idle.is_some() { left.min(IDLE_US) } else { left };
+                    let wait = left.min(if self.idle.is_some() { IDLE_US } else { logic::GONE_POLL_US }); // 연결을 살필 수 있게 길게 막히지 않는다
                     match self.next_event(wait) {
                         Some(e) => e,
                         None if self.now_us() < deadline && self.op.read32(USBSTS) & STS_HSE == 0 => continue,
@@ -719,7 +740,7 @@ impl Xhci {
                     self.note_err(3, slot, dci, 4);
                     return Err(Error::HostError);
                 }
-                self.note_err(1, slot, dci, 0xFF);
+                self.note_err(1, slot, dci, if vanished { 0xFD } else { 0xFF });
                 // 마지막 순간에 끝났을 수 있다(EDK2: Stop 이 이미 끝났다고 하면 성공) — 먼저 이벤트를 비워 본다
                 self.pump();
                 let early = self.take_done(slot, dci, last);
@@ -727,12 +748,13 @@ impl Xhci {
                 // Stop 을 기다리는 동안 끝났다면 이제 와 있다
                 let late = early.or_else(|| self.take_done(slot, dci, last));
                 self.purge_pending(slot, dci);
-                dnote!("xfer timeout slot={slot} dci={dci} recover={stopped} completed_meanwhile={}", late.is_some());
+                dnote!("xfer {} slot={slot} dci={dci} port={port} recover={stopped} completed_meanwhile={}", if vanished { "device gone" } else { "timeout" }, late.is_some());
                 match late {
                     Some(e) => {
                         let _ = ring.retire_to(last);
                         Ok((e.completion_code(), e.residual()))
                     }
+                    None if vanished => Err(Error::NoDevice),
                     None => Err(Error::Timeout("transfer")),
                 }
             }
@@ -1533,6 +1555,7 @@ impl Xhci {
             writes_enabled: false,
             dead: true,
             revived: 0,
+            resets: 0,
         })
     }
 
@@ -1583,6 +1606,7 @@ impl Xhci {
             writes_enabled: false,
             dead: false,
             revived: 0,
+            resets: 0,
         };
         self.msc_bring_up(&mut m)?;
         Ok(m)
@@ -2242,7 +2266,7 @@ impl Dev {
         self.control_retry(x, |d, x| {
             let len = out.len() as u32;
             let trbs = [Trb::setup_stage(setup, 3), Trb::data_stage(d.io.dev_at(IO_CTRL), len, true), Trb::status_stage(false)];
-            let (c, _) = x.transfer(d.slot, 1, &mut d.ep0, &d.out_ctx, &trbs)?;
+            let (c, _) = x.transfer(d.slot, d.port, 1, &mut d.ep0, &d.out_ctx, &trbs)?;
             if c != code::SUCCESS && c != code::SHORT_PACKET {
                 return Err(Error::Transfer(c));
             }
@@ -2259,7 +2283,7 @@ impl Dev {
         self.control_retry(x, |d, x| {
             d.io.write_bytes(IO_CTRL, data);
             let trbs = [Trb::setup_stage(setup, 2), Trb::data_stage(d.io.dev_at(IO_CTRL), data.len() as u32, false), Trb::status_stage(true)];
-            let (c, _) = x.transfer(d.slot, 1, &mut d.ep0, &d.out_ctx, &trbs)?;
+            let (c, _) = x.transfer(d.slot, d.port, 1, &mut d.ep0, &d.out_ctx, &trbs)?;
             if c != code::SUCCESS {
                 return Err(Error::Transfer(c));
             }
@@ -2271,7 +2295,7 @@ impl Dev {
     fn control_out(&mut self, x: &mut Xhci, setup: desc::Setup) -> Result<(), Error> {
         self.control_retry(x, |d, x| {
             let trbs = [Trb::setup_stage(setup, 0), Trb::status_stage(true)];
-            let (c, _) = x.transfer(d.slot, 1, &mut d.ep0, &d.out_ctx, &trbs)?;
+            let (c, _) = x.transfer(d.slot, d.port, 1, &mut d.ep0, &d.out_ctx, &trbs)?;
             if c != code::SUCCESS {
                 return Err(Error::Transfer(c));
             }
@@ -2742,7 +2766,7 @@ impl r8152::Env for NicEnv<'_> {
     fn bulk_out(&mut self, _ep: u8, data: &[u8], _timeout_ms: u32) -> Result<(), r8152::BulkErr> {
         self.out.buf.write_bytes(0, data);
         let trbs = [Trb::normal(self.out.buf.dev, data.len() as u32, ctl::IOC)];
-        match self.x.transfer(self.d.slot, self.out.dci, &mut self.out.ring, &self.d.out_ctx, &trbs) {
+        match self.x.transfer(self.d.slot, self.d.port, self.out.dci, &mut self.out.ring, &self.d.out_ctx, &trbs) {
             Ok((c, _)) if c == code::SUCCESS => Ok(()),
             Ok((c, _)) => Err(r8152::BulkErr::Other(u32::from(c), 0)),
             Err(Error::Timeout(_)) => Err(r8152::BulkErr::Timeout),
@@ -2933,7 +2957,7 @@ impl Nic {
                 self.out.buf.write_bytes(n, &[0]);
             }
             let trbs = [Trb::normal(self.out.buf.dev, len as u32, ctl::IOC)];
-            return matches!(x.transfer(self.d.slot, self.out.dci, &mut self.out.ring, &self.d.out_ctx, &trbs), Ok((c, _)) if c == code::SUCCESS);
+            return matches!(x.transfer(self.d.slot, self.d.port, self.out.dci, &mut self.out.ring, &self.d.out_ctx, &trbs), Ok((c, _)) if c == code::SUCCESS);
         }
         if let Some(r) = self.with_asix(x, &mut |_| {}, |drv, env| drv.tx(env, frame) == 0) {
             return r;
@@ -3030,7 +3054,7 @@ impl Midi {
             if n > 0 && (n == pkt.len() || b.is_none()) {
                 out.buf.write_bytes(0, &pkt[..n]);
                 let trbs = [Trb::normal(out.buf.dev, n as u32, ctl::IOC)];
-                let (c, _) = x.transfer(slot, out.dci, &mut out.ring, &self.d.out_ctx, &trbs)?;
+                let (c, _) = x.transfer(slot, self.d.port, out.dci, &mut out.ring, &self.d.out_ctx, &trbs)?;
                 if c != code::SUCCESS {
                     return Err(Error::Transfer(c));
                 }
@@ -3077,7 +3101,12 @@ pub struct Msc {
     dead: bool,
     /// 꽂힌 채 죽은 장치를 다시 잡아 본 횟수 (켜 있는 동안 [`REVIVES`] 번까지 — 되풀이해 잡지 않게)
     revived: u8,
+    /// 명령이 성공하지 못한 채 이어서 한 포트 리셋 횟수 ([`PORT_RESETS`] 까지, 명령이 되면 0)
+    resets: u8,
 }
+
+/// BOT 리셋으로도 안 될 때 그 자리에서 포트를 리셋해 다시 잡는 횟수 (명령이 하나도 안 된 채 이어서)
+const PORT_RESETS: u8 = 3;
 
 impl Msc {
     /// 쓰기를 허락한다(이 장치에 WRITE(10)·SYNCHRONIZE CACHE 를 보낼 수 있게 됨).
@@ -3136,7 +3165,7 @@ impl Msc {
         trbs[n - 1].control = (trbs[n - 1].control & !ctl::CHAIN) | ctl::IOC;
         let (slot, dci) = (self.d.slot, if dir_in { self.dci_in } else { self.dci_out });
         let ring = (if dir_in { self.bin.as_mut() } else { self.bout.as_mut() }).ok_or(Error::NoDevice)?;
-        let (c, residual) = x.transfer(slot, dci, ring, &self.d.out_ctx, &trbs[..n])?;
+        let (c, residual) = x.transfer(slot, self.d.port, dci, ring, &self.d.out_ctx, &trbs[..n])?;
         if c != code::SUCCESS && c != code::SHORT_PACKET {
             return Err(Error::Transfer(c));
         }
@@ -3196,12 +3225,33 @@ impl Msc {
             Ok(s) if !matches!(s, CswStatus::Passed { .. }) && op != 0x35 => x.note_err(2, self.d.slot, usize::from(op), 3),
             _ => {}
         }
+        if matches!(r, Err(Error::NoDevice)) {
+            // 뽑혔다(전송 기다림에서 연결이 사라진 것을 봄): 리셋 복구·포트 리셋은 시간만 쓴다. 바로 죽은 것으로 두면 `watch_stick` 이 치운다
+            self.dead = true;
+            x.note_err(3, self.d.slot, usize::from(op), 6);
+            return r;
+        }
         if let Err(e) = &r
             && !matches!(e, Error::Unsupported(_))
             && !self.reset_recovery(x)
         {
-            self.dead = true;
-            x.note_err(3, self.d.slot, usize::from(op), 2);
+            // BOT 리셋에도 답이 없다(제어 끝점까지 전송 오류): 리눅스 `usb_stor_port_reset` → `usb_reset_device` 처럼
+            // 포트를 리셋해 같은 장치를 그 자리에서 다시 잡는다. 되면 부른 쪽(`with_retry`)이 같은 명령을 다시 한다 (2026-12-21 실기: 영상 재생 중 끊김)
+            let n = self.resets.saturating_add(1);
+            let again = self.resets < PORT_RESETS && {
+                self.resets = PORT_RESETS; // 다시 잡는 동안(그 안의 설정 명령이 실패해도) 거듭 리셋하지 않게
+                let ok = x.reset_stick(self);
+                self.resets = n;
+                ok
+            };
+            if again {
+                x.note_err(3, self.d.slot, usize::from(op), 5);
+            } else {
+                self.dead = true;
+                x.note_err(3, self.d.slot, usize::from(op), 2);
+            }
+        } else if matches!(r, Ok(CswStatus::Passed { .. })) {
+            self.resets = 0;
         }
         r
     }

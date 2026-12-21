@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-05
+// made in Kim.T.W. 수정일 : 2026-12-21
 //! FAT16/32 새 파일·새 폴더 만들기 (IO1-6b). 쓰기 순서는 [`crate::fat_write`]와 같은 원칙: **만들어짐의 순간은 한 섹터 쓰기 하나**.
 //!
 //! 순서: ① 데이터 클러스터를 새로 잡아 쓰고 사슬을 만든다(아직 아무도 안 가리킴) → flush
@@ -10,7 +10,7 @@
 //! 아니면 긴 이름 항목들 + `BASIS~N.EXT` 별칭(겹치지 않게 N 을 고름). 수정 시각은 [`Fat::set_time`]으로 정한 값(기본 1980-01-01).
 
 use crate::fat::{Fat, Flow, Kind};
-use crate::{BlockWrite, Error};
+use crate::{BlockWrite, Error, Node};
 
 /// FAT 날짜·시각. 시계가 없으므로 부르는 쪽(에뮬 본체)이 넣어 준다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,7 +186,8 @@ impl<R: BlockWrite> Fat<R> {
         self.create(path, ATTR_DIR, None)
     }
 
-    fn create(&mut self, path: &str, attr: u8, data: Option<&[u8]>) -> Result<(), Error> {
+    /// 새 파일을 만들 수 있는지 본다 (FAT12 아님, 이름, 부모 폴더 있음, 같은 이름 없음). 부모 폴더를 돌려준다
+    pub(crate) fn create_check(&mut self, path: &str) -> Result<Node, Error> {
         if self.kind == Kind::Fat12 {
             return Err(Error::Unsupported("FAT12 write"));
         }
@@ -197,10 +198,39 @@ impl<R: BlockWrite> Fat<R> {
             return Err(Error::WrongKind);
         }
         match self.lookup(path) {
-            Ok(_) => return Err(Error::Exists),
-            Err(Error::NotFound) => {}
-            Err(e) => return Err(e),
+            Ok(_) => Err(Error::Exists),
+            Err(Error::NotFound) => Ok(parent),
+            Err(e) => Err(e),
         }
+    }
+
+    /// 조각 저장의 마지막 걸음 (새 파일): 이미 쓴 새 사슬(`first`, `used` 클러스터, 크기 `size`)을 가리키는 폴더 항목을 만든다.
+    /// 실패하면 새 사슬을 되돌린다
+    pub(crate) fn create_finish(&mut self, path: &str, first: u32, size: u32, used: u32) -> Result<(), Error> {
+        let parent = match self.create_check(path) {
+            Ok(p) => p,
+            Err(e) => {
+                if first >= 2 {
+                    let _ = self.free_chain(first);
+                }
+                return Err(e);
+            }
+        };
+        let (_, leaf) = split_leaf(path);
+        if let Err(e) = self.add_dir_entry(parent.cluster, leaf, ATTR_ARCHIVE, first, size) {
+            if first >= 2 {
+                let _ = self.free_chain(first);
+            }
+            return Err(e);
+        }
+        self.fsinfo_adjust(Some(0), used);
+        let _ = self.r.flush();
+        Ok(())
+    }
+
+    fn create(&mut self, path: &str, attr: u8, data: Option<&[u8]>) -> Result<(), Error> {
+        let parent = self.create_check(path)?;
+        let (_, leaf) = split_leaf(path);
         // ① 내용(파일)이나 `.`·`..` 가 든 클러스터(폴더)를 새로 잡아 쓴다
         let (first, size, used) = match data {
             Some([]) => (0, 0, 0),

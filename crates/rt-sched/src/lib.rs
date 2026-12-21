@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-13
+// made in Kim.T.W. 수정일 : 2026-12-21
 //! L2 멀티태스킹 런타임 (RT1).
 //!
 //! 설계 원칙(기획안 §2-1 ①, §2-2 결정 B·C·D, §8-4, §8-5 0-D-2):
@@ -89,6 +89,8 @@ pub struct WorkerStats {
     work: AtomicU8,
     /// 이 일꾼의 등급 ([`tier`])
     pub tier: AtomicU8,
+    /// 지금 어디 (진단, 끝내기에서 안 나간 일꾼 찾기): 1 고리 위 · 2 잠듦(한도 밖) · 3 잠듦 · 4 par_for 돕기 · 5 Task 고르기 · 6 Task 하는 중 · 9 나감
+    pub place: AtomicU8,
 }
 
 impl WorkerStats {
@@ -102,6 +104,7 @@ impl WorkerStats {
             apic: AtomicU32::new(u32::MAX),
             work: AtomicU8::new(W_FREE),
             tier: AtomicU8::new(0),
+            place: AtomicU8::new(0),
         }
     }
 }
@@ -1220,6 +1223,26 @@ impl Pool {
         t.task_fallback = self.main.task_fallback.load(Ordering::Relaxed);
         t.task_late_waits = self.main.task_late_waits.load(Ordering::Relaxed);
         t
+    }
+
+    /// 끝내기에서 일꾼이 안 나갔을 때 무엇이 쥐고 있나 (진단): 일꾼마다 (번호, 일 상태 0 한가·1 잡는 중·2 일하는 중, 맡은 Task 수),
+    /// 그리고 함께 하기 칸마다 상태 (0 빔·2 맡김·3 하는 중·4 끝남). 들어온 수·나간 수·띄운 수도 함께.
+    /// `out` 의 넷째 값 = [`WorkerStats::place`], 다섯째 = 그 일꾼의 APIC ID.
+    pub fn stuck_report(&self, out: &mut dyn FnMut(usize, u8, u64, u8, u32)) -> ([u8; JOIN_SLOTS], usize, usize, usize) {
+        for (id, s) in self.stats.iter().enumerate().take(self.next_id.load(Ordering::Acquire).min(MAX_WORKERS)) {
+            out(
+                id,
+                s.work.load(Ordering::Acquire),
+                s.tasks.load(Ordering::Relaxed),
+                s.place.load(Ordering::Relaxed),
+                s.apic.load(Ordering::Relaxed),
+            );
+        }
+        let mut j = [0u8; JOIN_SLOTS];
+        for (d, t) in j.iter_mut().zip(JOIN_TASKS.iter()) {
+            *d = t.hdr.state.load(Ordering::Acquire);
+        }
+        (j, self.next_id.load(Ordering::Acquire), self.exited.load(Ordering::Acquire), self.launched.load(Ordering::Acquire))
     }
 
     /// 일꾼 하나의 통계 (시험·진단용).

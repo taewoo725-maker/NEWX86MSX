@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-17
+// made in Kim.T.W. 수정일 : 2026-12-21
 //! 기계 뼈대: 버스와 줄 고리 (단계 2a). 정답지: 9.0.23 `msx.c` 의 `msx_run_frame_inner`·`mem_read`·`mem_write`·
 //! `io_read`·`io_write`·`sync_int`·`sched_run`, R800 시간 환산.
 //!
@@ -18,6 +18,8 @@ use msx_types::{Cycles, Port};
 
 /// 줄당 T-state (9.0.23 `MSX_TPL`)
 pub const TPL: i32 = 228;
+/// `pre_step` 이 명령을 한 번 미룰 때 쓰는 시간 (T, 테이프 가로채기·바깥 장치 기다림)
+const HOLD_T: u64 = 100;
 /// 프레임당 줄 수
 pub const LINES_NTSC: u32 = 262;
 pub const LINES_PAL: u32 = 313;
@@ -120,8 +122,14 @@ pub trait Devices {
         false
     }
     /// 한 명령씩 실행할 때(`single_step`) 명령을 실행하기 **전에** 부른다 — CPU 레지스터를 보고 고칠 수 있다(9.0.23 `ide_chput_guard`).
-    /// `true` 를 돌려주면 이 명령을 대신 처리한 것(테이프 가로채기: 실행하지 않고 100 사이클을 씀). 기본: 없음
+    /// `true` 를 돌려주면 이 명령을 미룬 것(테이프 가로채기: 실행하지 않고 줄 예산 100 을 씀, 시계는 그대로 — 9.0.23 과 같음). 기본: 없음
     fn pre_step(&mut self, _cpu: &mut Z80, _mem: &mut MemoryMap<'_>) -> bool {
+        false
+    }
+    /// `pre_step` 이 `true` 로 명령을 미룬 동안 MSX 시간을 흘릴까. `true` = 바깥 장치(가상 하드 USB 읽기)를 기다림 —
+    /// Z80 /WAIT 처럼 CPU 만 서고 소리 칩·화면·시간표는 제 시간에 돈다(인터럽트는 명령 사이가 아니라서 안 받음).
+    /// 시계까지 세우면 그동안 소리 칩이 표본을 못 만들어 소리가 끊긴다 (2026-12-21 실기 로그). 기본: 안 흘림(테이프 가로채기)
+    fn hold_keeps_time(&self) -> bool {
         false
     }
     /// 시간표 사건
@@ -321,6 +329,54 @@ pub struct Machine<'a, D: Devices> {
 pub struct DiCount {
     pub run: u32,
     pub done: u32,
+    // [시험용 소스] diag 전용 — 제품판·개인판에 들어가면 안 됨
+    /// 지금 이어지는 꺼짐이 시작된 줄 시작의 PC, 그때까지 센 기다림 횟수
+    #[cfg(feature = "usb-route")]
+    pub start_pc: u16,
+    #[cfg(feature = "usb-route")]
+    pub start_spins: u32,
+    /// 지금까지 장치 기다림으로 명령을 미룬 횟수 (셸이 `wait_spins` 를 0 으로 되돌려도 안 줄어드는 누적)
+    #[cfg(feature = "usb-route")]
+    pub spins_total: u32,
+}
+
+// [시험용 소스] diag 전용 — 제품판·개인판에 들어가면 안 됨
+/// 진단: 끝난 인터럽트 꺼짐 가운데 가장 긴 것의 자세한 사실 (줄 수, 시작 줄의 PC, 끝난 줄의 PC, 그동안 장치 기다림 횟수).
+/// 꺼짐이 끝날 때만 쓰고(줄마다 아님), 앱 기록이 1 초에 한 번 [`di_diag_take`] 로 가져가며 비운다
+#[cfg(feature = "usb-route")]
+mod di_diag {
+    use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    pub static LINES: AtomicU32 = AtomicU32::new(0);
+    pub static START_PC: AtomicU32 = AtomicU32::new(0);
+    pub static END_PC: AtomicU32 = AtomicU32::new(0);
+    pub static SPINS: AtomicU32 = AtomicU32::new(0);
+
+    /// 꺼짐 하나가 끝남: 지금까지 가장 긴 것이면 자세한 사실을 바꿔 둠
+    pub fn note(lines: u32, start_pc: u16, end_pc: u16, spins: u32) {
+        if lines >= LINES.load(Relaxed) {
+            START_PC.store(u32::from(start_pc), Relaxed);
+            END_PC.store(u32::from(end_pc), Relaxed);
+            SPINS.store(spins, Relaxed);
+            LINES.store(lines, Relaxed);
+        }
+    }
+}
+
+// [시험용 소스] diag 전용 — 제품판·개인판에 들어가면 안 됨
+/// 진단: 마지막으로 가져간 뒤 끝난 가장 긴 인터럽트 꺼짐 = (줄 수, 시작 줄의 PC, 끝난 줄의 PC, 그동안 장치 기다림 횟수). 없으면 `None`. 가져가면 비움
+#[cfg(feature = "usb-route")]
+pub fn di_diag_take() -> Option<(u32, u16, u16, u32)> {
+    use core::sync::atomic::Ordering::Relaxed;
+    let lines = di_diag::LINES.swap(0, Relaxed);
+    if lines == 0 {
+        return None;
+    }
+    Some((
+        lines,
+        di_diag::START_PC.load(Relaxed) as u16,
+        di_diag::END_PC.load(Relaxed) as u16,
+        di_diag::SPINS.load(Relaxed),
+    ))
 }
 
 impl core::fmt::Debug for DiCount {
@@ -465,9 +521,20 @@ impl<'a, D: Devices> Machine<'a, D> {
             self.line_start = self.cpu.cycles;
             self.cur_line = line;
             if self.cpu.iff1 {
+                // [시험용 소스] diag 전용 — 꺼짐이 끝났을 때만 (줄마다 아님)
+                #[cfg(feature = "usb-route")]
+                if self.di.run > 0 {
+                    di_diag::note(self.di.run, self.di.start_pc, self.cpu.pc, self.di.spins_total.wrapping_sub(self.di.start_spins));
+                }
                 self.di.done = self.di.done.max(self.di.run);
                 self.di.run = 0;
             } else {
+                // [시험용 소스] diag 전용 — 꺼짐이 시작한 줄에서만
+                #[cfg(feature = "usb-route")]
+                if self.di.run == 0 {
+                    self.di.start_pc = self.cpu.pc;
+                    self.di.start_spins = self.di.spins_total;
+                }
                 self.di.run += 1;
             }
             self.line_budget += TPL;
@@ -482,7 +549,25 @@ impl<'a, D: Devices> Machine<'a, D> {
                 }
                 if self.dev.single_step() && self.dev.pre_step(&mut self.cpu, &mut self.mem) {
                     self.wait_spins = self.wait_spins.wrapping_add(1);
-                    self.line_budget -= 100;
+                    // [시험용 소스] diag 전용 — 제품판·개인판에 들어가면 안 됨
+                    #[cfg(feature = "usb-route")]
+                    {
+                        self.di.spins_total = self.di.spins_total.wrapping_add(1);
+                    }
+                    if self.dev.hold_keeps_time() {
+                        // 기다리는 동안도 MSX 시계는 흐른다 (CPU 만 섬) — 소리 칩 표본·시간표 사건이 그대로.
+                        // 한 번에 흘리는 시간은 다음 예약 사건까지로 끊어, 사건이 늦거나 몰려 오지 않게 한다
+                        let to_ev = self.sched.next.get().saturating_sub(self.cpu.cycles.get()).max(1);
+                        let adv = HOLD_T.min(to_ev);
+                        self.cpu.cycles += Cycles::new(adv);
+                        self.line_budget -= adv as i32;
+                        if self.cpu.cycles >= self.sched.next {
+                            self.sched_run();
+                        }
+                    } else {
+                        // 테이프 가로채기: 9.0.23 과 같게 예산만 쓰고 시계는 그대로
+                        self.line_budget -= HOLD_T as i32;
+                    }
                     continue;
                 }
                 let t = if !self.cpu.r800

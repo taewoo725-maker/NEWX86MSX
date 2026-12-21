@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-19
+// made in Kim.T.W. 수정일 : 2026-12-21
 //! 무선 칩 드라이버가 구현하는 [`WifiDev`] 특성과, 그 위에서 접속(스캔 → 인증·결합 → WPA2 4-way → 키 설치)을 이끌고
 //! `net::Nic`(smoltcp 가 쓰는 랜카드)로 보이는 [`WifiLink`].
 //!
@@ -293,6 +293,19 @@ impl<D: WifiDev> WifiLink<D> {
 
     /// 한 걸음: 칩 진행 + 접속 상태 기계. 자주 부른다(프레임마다).
     pub fn step(&mut self, now: u32) {
+        self.step_inner(now);
+        // 결합·4-way·키 설치 중(붙은 뒤 1 초까지)인가 — 진단판이 이 동안 펌웨어 변수 쓰기를 미룬다 ([`CONNECTING`])
+        if self.st == LinkState::Connected && CONNECTED_AT.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+            CONNECTED_AT.store(now.max(1), core::sync::atomic::Ordering::Relaxed);
+        } else if self.st != LinkState::Connected {
+            CONNECTED_AT.store(0, core::sync::atomic::Ordering::Relaxed);
+        }
+        let at = CONNECTED_AT.load(core::sync::atomic::Ordering::Relaxed);
+        let busy = matches!(self.st, LinkState::Associating | LinkState::Handshake) || (at != 0 && now.wrapping_sub(at) < 1000);
+        CONNECTING.store(busy, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn step_inner(&mut self, now: u32) {
         self.now = now;
         self.dev.poll(now);
         // 한 조각(~1 ms)은 PMK_GAP_MS 마다 한 번만 (2026-12-18 1217w 그램: 걸음마다 했더니 한 프레임에 다 몰려 `net 16.8 ms`)
@@ -529,3 +542,8 @@ impl<D: WifiDev> Nic for WifiLink<D> {
         0
     }
 }
+
+/// 무선이 공유기와 붙는 중(결합·4-way·키 설치, 붙은 뒤 1 초까지) — 2026-12-21 IdeaPad: 이때 메인 코어가 펌웨어 변수(UEFI NV)를 쓰면
+/// PC 가 저절로 다시 켜지는 것으로 보여(실패 3 번 모두 키 설치 시점의 `kbd.start` 단계 기록), 진단판 단계 기록이 이 동안 변수 쓰기를 미룬다
+pub static CONNECTING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static CONNECTED_AT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);

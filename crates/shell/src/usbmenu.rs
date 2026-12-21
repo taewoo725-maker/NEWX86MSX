@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-20
+// made in Kim.T.W. 수정일 : 2026-12-21
 //! 파일 고르기 창 (9.0.23 `open_browser`) 의 UEFI 쪽: 넘겨받은 USB 서비스(또는 펌웨어 볼륨)로 폴더를 읽고 창(`shell::browse`)을 띄워 롬·디스크·카세트·하드·가상 하드 폴더를 고른다.
 //! 창이 떠 있는 동안에도 기계는 계속 돈다(`tick`). 저장소 길(`Vol`)과 설정·진단 저장, 플로피·하드 되쓰기도 여기.
 #![allow(unsafe_code)] // 메인 코어 전용 칸(`MainOnly`): 기다림 우편함·훅(`SYNC`·`HOOK` — 파일 서비스 트레이트 너머로 칸과 `tick` 을 날 포인터로 건넴)과 하드 캐시 둘(`HD`·`HD2`) — `HardDisk` 가 'static 참조로 쥐고 여러 곳에서 버려져 되돌려 받을 길이 필요함(P5 `BlockDev` 와 함께)
@@ -5706,6 +5706,24 @@ pub fn default_dirs_finish(
     v.vol_select(back);
 }
 
+/// 끝내기 정리 대기의 한 걸음: 완료를 받고(`pump`) 플로피 저장을 이어 몰고(`tick`), 플로피·가상 하드 되쓰기가 아직 남았는지 돌려준다.
+/// `finish_all` 이 5 초 안에 못 끝낸 되쓰기를 15 초 정리 대기가 마저 기다리게 하려는 것 (끝낼 때 깨지는 것이 멈춤보다 나쁨).
+pub fn exit_disks_step(
+    st: &mut Storage,
+    drvs: &mut [FdcDrive<'_>],
+    mut hd: Option<&mut HardDisk>,
+    mut ds: Option<&mut DiskSync>,
+    tsc_hz: u64,
+) -> bool {
+    pump(st, hd.as_deref_mut(), ds.as_deref_mut());
+    if let Some(d) = ds.as_deref_mut() {
+        d.tick(st, drvs, hal::time::tsc(), tsc_hz);
+    }
+    let floppy = ds.as_deref().is_some_and(|d| d.busy(drvs));
+    let hard = hd.as_deref().is_some_and(|h| !h.idle());
+    floppy || hard
+}
+
 /// 끝낼 때(또는 메뉴로 들어가기 전): 플로피 바뀐 곳·하드디스크 쓰기 모두 IO 코어에서 끝나길 기다린다(최대 5 초).
 /// 반환: (플로피 저장 성공, 하드디스크 쓰기 성공) — 없는 쪽은 `true`.
 pub fn finish_all(
@@ -5718,6 +5736,7 @@ pub fn finish_all(
     if let Some(d) = ds.as_deref_mut() {
         d.restart();
     }
+    let wait_from = hal::time::tsc();
     let end = hal::time::tsc() + 5 * tsc_hz;
     loop {
         pump(st, hd.as_deref_mut(), ds.as_deref_mut());
@@ -5735,11 +5754,13 @@ pub fn finish_all(
         {
             break;
         }
-        if now > end {
+        // USB 메모리가 빠져 있으면(끊김 포함) 남은 일은 끝날 수 없다 — 5 초를 다 기다리지 않는다 (2026-12-21 실기: 끊긴 뒤 끝낼 때 10 초 멈춤)
+        if now > end || !st.stick_present() {
             break;
         }
         core::hint::spin_loop();
     }
+    crate::bootlog::diag_waited(wait_from, "finish_all"); // diag 전용 (제품판은 빈 함수)
     let f = ds.as_deref().is_none_or(|d| d.errors == 0 && !d.busy(drvs));
     let h = hd
         .as_deref()

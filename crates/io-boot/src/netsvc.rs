@@ -1,17 +1,18 @@
-// made in Kim.T.W. 수정일 : 2026-12-20
+// made in Kim.T.W. 수정일 : 2026-12-21
 //! 네트워크 서비스 (N3): 랜카드·IP 스택(`net::Net`)은 **IO 코어**가 돌리고(USB 컨트롤러를 IO 코어가 넘겨받았으므로), MSX 쪽(메인 코어)의 `NetHost` 는
 //! 요청을 IO 코어에 보내고 답을 기다리는 대리자([`NetProxy`])다 — 파일 서비스와 같은 생각이지만 호출이 작고 짧아 **칸이 하나인 동기 요청·답**으로 한다.
 //!
 //! 요청 칸 [`RPC`] 의 상태: `FREE`(메인만 만짐) → 메인이 내용을 쓰고 `REQ` 로 → IO 코어가 처리해 결과를 쓰고 `DONE` 으로 → 메인이 읽고 `FREE`.
-//! 메인이 답을 [`CALL_TIMEOUT_MS`] 안에 못 받으면 `E_HOST` 를 돌려주고 칸은 `REQ` 로 남겨 둔다(IO 코어가 멎은 것 — 그 뒤 호출은 바로 `E_HOST`).
+//! 메인이 답을 [`CALL_TIMEOUT_MS`] 안에 못 받으면 `E_HOST` 를 돌려주고 칸은 `REQ` 로 남겨 둔다(IO 코어가 아직 처리 중이거나 멎음 — 그 사이 호출은 바로 `E_HOST`, 코어가 늦게라도 `DONE` 을 내면 다음 호출이 버리고 `FREE` 로 돌린다).
 //! 자주 읽는 망 상태(`NET_*`)와 "알릴 일" 깃발은 칸을 거치지 않고 원자 변수로 공개한다(상태 포트를 읽을 때마다 요청하지 않게).
 
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
 
 use io_usb::xhci::{Nic as UsbNic, Xhci};
 use msx_core::netcard::{E_HOST, NET_DOWN, NET_UP, NetHost};
+use io_svc::stall::RpcEntry;
 use net::{Net, NetAux, NetBufs};
 use nic_pci::uefi::PciNic;
 
@@ -29,6 +30,7 @@ pub const AP_BATCH: usize = DATA / AP_REC;
 const FREE: u8 = 0;
 const REQ: u8 = 1;
 const DONE: u8 = 2;
+const _: () = assert!(FREE == RpcEntry::FREE && REQ == RpcEntry::REQ && DONE == RpcEntry::DONE);
 
 /// IO 코어가 공개하는 인터넷 길의 망 상태(`NET_DOWN`/`NET_SETUP`/`NET_UP`).
 pub(crate) static NET_STATE: AtomicU8 = AtomicU8::new(NET_DOWN as u8);
@@ -302,6 +304,11 @@ struct Rpc {
 // SAFETY: `call` 은 `state` 가 정한 한쪽만 만진다(FREE·DONE = 메인, REQ = IO 코어). 넘기는 지점은 `state` 의 Release 저장 → Acquire 읽기로 이어진다.
 unsafe impl Sync for Rpc {}
 
+/// 시간 초과로 포기한 `TcpSend`/`TcpRecv` 의 소켓 (`STALE_ON` | 손잡이). 늦은 답을 버릴 때 그 소켓을 끊는다 (메인 코어만 만짐)
+static STALE_SOCK: AtomicU16 = AtomicU16::new(0);
+const STALE_ON: u16 = 0x100;
+/// `STALE_SOCK` 의 9~10번째 비트에 요청을 낸 손잡이(`SIDE_*`, 0~2)를 함께 담는다
+const STALE_SIDE_SHIFT: u16 = 9;
 static RPC: Rpc = Rpc { state: AtomicU8::new(FREE), call: UnsafeCell::new(Call::new()) };
 
 /// 메인이 보낸 요청이 와서 답을 기다리는 중인가 (읽기만 한다).
@@ -838,10 +845,44 @@ impl NetProxy {
         self.wifi.is_some()
     }
 
+    /// 시간 초과로 버린 늦은 `TcpSend`/`TcpRecv` 답이 있었으면 그 소켓을 끊는다 (한 번만)
+    fn close_stale_socket(&mut self) {
+        let v = STALE_SOCK.swap(0, Ordering::Relaxed);
+        if v & STALE_ON != 0 {
+            let h = v as u8;
+            // 포기한 요청을 낸 손잡이(면)로 끊는다 — 다음에 부른 손잡이가 유선·무선 짝이면 다른 `Net` 의 같은 번호 소켓을 끊게 된다
+            let side = ((v >> STALE_SIDE_SHIFT) & 3) as u8;
+            let saved = self.side;
+            self.side = side;
+            let _ = self.call(
+                Op::TcpClose,
+                |c| {
+                    c.h = h;
+                    c.flag = true;
+                },
+                |c| c.rc,
+            );
+            self.side = saved;
+        }
+    }
+
     /// 요청 하나: `fill` 로 입력을 채우고 보내 답을 기다린 뒤 `take` 로 결과를 읽는다. 답이 없으면 `Err(E_HOST)`.
     fn call<R>(&mut self, op: Op, fill: impl FnOnce(&mut Call), take: impl FnOnce(&Call) -> R) -> Result<R, i32> {
-        if RPC.state.load(Ordering::Acquire) != FREE {
-            return Err(i32::from(E_HOST)); // 앞 요청에 IO 코어가 답을 안 함
+        // 앞 요청이 시간 초과로 끝났는데 IO 코어가 그 뒤 답(`DONE`)을 냈으면 늦은 답이다 — 코어는 `DONE` 을 낸 뒤 칸을 더 만지지 않으므로(`serve` 의 마지막 저장)
+        // 칸은 다시 메인 것이다: 버리고 `FREE` 로 돌려 영구 `E_HOST` 에서 빠져나온다. 아직 `REQ`(코어가 처리 중이거나 멎음)면 그대로 실패
+        match RpcEntry::of(RPC.state.load(Ordering::Acquire)) {
+            RpcEntry::Go => {}
+            RpcEntry::DropLate => {
+                RPC.state.store(FREE, Ordering::Release);
+                // 늦은 답이 TcpSend/TcpRecv 의 것이면 IO 코어는 이미 바이트를 보냈거나 받아서 버렸다 — 모르는 채 이어가면 TCP 바이트가
+                // 빠지거나 두 번 나간다. 그 소켓은 되돌릴 수 없으니 끊어(abort) 이어 쓰지 못하게 한다 (조용한 데이터 어긋남보다 낫다)
+                self.close_stale_socket();
+                // 끊는 요청도 시간 초과면 칸은 아직 코어 것(`REQ`)이다 — 덮어쓰지 말고 실패로 돌려준다
+                if RPC.state.load(Ordering::Acquire) != FREE {
+                    return Err(i32::from(E_HOST));
+                }
+            }
+            RpcEntry::Busy => return Err(i32::from(E_HOST)),
         }
         // SAFETY: FREE 인 동안 칸은 메인(여기) 것이다.
         let c = unsafe { &mut *RPC.call.get() };
@@ -849,10 +890,14 @@ impl NetProxy {
         c.op = op;
         c.side = self.side;
         fill(c);
+        let sock = c.h; // 코어에 넘기기 전에 적어 둔다 (넘긴 뒤엔 칸이 코어 것)
         RPC.state.store(REQ, Ordering::Release);
         let end = hal::time::tsc() + CALL_TIMEOUT_MS * self.ticks_per_ms;
         while RPC.state.load(Ordering::Acquire) != DONE {
             if hal::time::tsc() > end {
+                if matches!(op, Op::TcpSend | Op::TcpRecv) {
+                    STALE_SOCK.store(STALE_ON | (u16::from(self.side) << STALE_SIDE_SHIFT) | u16::from(sock), Ordering::Relaxed);
+                }
                 return Err(i32::from(E_HOST));
             }
             core::hint::spin_loop();

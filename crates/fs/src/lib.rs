@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-04
+// made in Kim.T.W. 수정일 : 2026-12-21
 //! 블록 장치 위의 **읽기 전용** 파일 시스템 (IO1-5, `docs\USB사용조사_v9.0.23.md`).
 //!
 //! 컨트롤러를 우리가 넘겨받으면 펌웨어 파일 시스템(`EFI_FILE_PROTOCOL`)이 사라지므로, ini·ROM·로그를 읽을 길이 필요하다.
@@ -19,6 +19,7 @@ pub mod fat;
 pub mod fat_create;
 pub mod grow;
 mod fat_write;
+pub use fat_write::SaveJob;
 pub mod part;
 pub mod volume;
 

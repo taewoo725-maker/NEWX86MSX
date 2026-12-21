@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-03
+// made in Kim.T.W. 수정일 : 2026-12-21
 //! FAT16/32 쓰기 (IO1-6). **안전이 첫째**: USB 파일을 망가뜨리지 않는 순서로만 쓴다.
 //!
 //! - [`Fat::write_in_place`]: 이미 있는 파일의 **크기를 안 바꾸고** 내용만 덮어쓴다(가상 하드 이미지·SRAM 처럼 크기가 고정인 파일).
@@ -45,6 +45,40 @@ pub(crate) fn write_span<R: BlockWrite>(r: &mut R, byte: u64, data: &[u8]) -> Re
 
 /// 이어진 클러스터를 한 번에 쓰는 최대 바이트
 const RUN_BYTES: usize = 64 << 10;
+
+/// [`Fat::chain_part`] 가 조각 사이에 쥐는 것: 다음에 쓸 자료 자리, 첫·마지막 클러스터, 빈 칸 찾기 시작점, 잡은 수
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChainJob {
+    pub(crate) at: usize,
+    pub(crate) first: u32,
+    pub(crate) prev: u32,
+    pub(crate) hint: u32,
+    pub(crate) n_new: u32,
+}
+
+/// 조각 저장([`Fat::save_step`], [`crate::volume::Volume::save_step`])이 걸음 사이에 쥐는 것. 처음에는 `default()`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SaveJob {
+    pub(crate) stage: u8,
+    pub(crate) exists: bool,
+    /// 볼륨 더티 표시를 이 저장이 세웠는가 (끝나면 내림)
+    pub(crate) armed: bool,
+    pub(crate) chain: ChainJob,
+    /// 바꿔치기 뒤 풀 옛 첫 클러스터
+    pub(crate) old: u32,
+}
+
+impl SaveJob {
+    /// 아직 아무것도 안 했는가 (첫 걸음 전, 또는 첫 걸음이 검사에서 실패)
+    pub fn fresh(&self) -> bool {
+        self.stage == 0
+    }
+
+    /// 다음 걸음 번호 (0 검사, 1 자료, 2 확정, 3 전환, 4 옛것 풀기) — 걸음마다 걸린 시간을 재는 진단용
+    pub fn stage(&self) -> u8 {
+        self.stage
+    }
+}
 
 /// 고치는 중인 FAT 섹터 하나 (첫 사본 기준 번호)
 struct FatSec {
@@ -225,14 +259,12 @@ impl<R: BlockWrite> Fat<R> {
         if whole > 0 {
             self.r.write(lba, &data[..whole])?;
         }
-        let end = data.len().next_multiple_of(self.spc as usize * 512);
-        let mut at = whole;
-        while at < end {
+        // 끝의 반쪽 섹터만 0 으로 채워 쓴다. 클러스터의 나머지 빈 섹터는 안 쓴다 — 파일 크기 밖이라 아무도 안 읽고(FAT 규격),
+        // 예전처럼 섹터마다 따로 쓰면 USB 명령이 수십 번이라 50 KB 저장 한 걸음이 0.2 초였다 (2026-12-21 IdeaPad `save steps` data 212 ms)
+        if whole < data.len() {
             let mut buf = [0u8; 512];
-            let part = data.get(at..).map_or(&[][..], |r| &r[..r.len().min(512)]);
-            buf[..part.len()].copy_from_slice(part);
-            self.r.write(lba + (at / 512) as u64, &buf)?;
-            at += 512;
+            buf[..data.len() - whole].copy_from_slice(&data[whole..]);
+            self.r.write(lba + (whole / 512) as u64, &buf)?;
         }
         Ok(())
     }
@@ -243,13 +275,28 @@ impl<R: BlockWrite> Fat<R> {
     /// 장치 요청 수를 줄이려고 FAT 항목은 섹터 하나치를 모아 쓰고, 이어진 클러스터의 자료는 [`RUN_BYTES`] 까지 한 번에 쓴다
     /// (아직 아무도 가리키지 않는 사슬이라 그 안의 쓰기 차례는 안전에 영향이 없다).
     pub(crate) fn write_new_chain(&mut self, data: &[u8]) -> Result<(u32, u32), Error> {
+        let mut j = ChainJob::default();
+        while !self.chain_part(data, &mut j, usize::MAX, true)? {}
+        Ok((j.first, j.n_new))
+    }
+
+    /// [`Fat::write_new_chain`] 을 조각으로: `j.at` 부터 `limit` 바이트쯤(클러스터 단위로 올림)을 새 사슬에 잇는다. 다 썼으면 `true`(끝에서 flush).
+    /// 조각 사이에 다른 읽기가 끼어도 된다 — 이 사슬은 아직 아무도 안 가리키고, 조각마다 FAT 를 디스크에 내린다.
+    /// 실패하면 지금까지 잡은 것을 되돌린다. `flush` 면 다 쓴 때 장치 확정까지 (아니면 부르는 쪽이 따로)
+    pub(crate) fn chain_part(&mut self, data: &[u8], j: &mut ChainJob, limit: usize, flush: bool) -> Result<bool, Error> {
         let csize = self.spc as usize * 512;
-        let (mut first, mut prev, mut hint, mut n_new) = (0u32, 0u32, 2u32, 0u32);
+        let (mut first, mut prev, mut hint, mut n_new) = (j.first, j.prev, j.hint.max(2), j.n_new);
+        let start = j.at;
+        let end = start.saturating_add(limit.max(1)).min(data.len());
         let mut fc = FatSec::new();
         let result = (|| -> Result<(), Error> {
             // 아직 안 쓴 이어진 구간: 첫 클러스터(0 = 없음)와 자료 범위
-            let (mut run, mut from, mut to) = (0u32, 0usize, 0usize);
-            for chunk in data.chunks(csize) {
+            let (mut run, mut from, mut to) = (0u32, start, start);
+            let part = data.get(start..).unwrap_or(&[]);
+            for chunk in part.chunks(csize) {
+                if to >= end {
+                    break;
+                }
                 let c = self.fc_find_free(&mut fc, hint)?;
                 let eoc = self.eoc();
                 self.fc_set(&mut fc, c, eoc)?;
@@ -274,16 +321,21 @@ impl<R: BlockWrite> Fat<R> {
                 self.write_run(run, &data[from..to])?;
             }
             self.fc_flush(&mut fc)?;
-            self.r.flush()?;
+            if flush && to >= data.len() {
+                self.r.flush()?;
+            }
+            j.at = to;
             Ok(())
         })();
         if let Err(e) = result {
             if first != 0 && self.fc_flush(&mut fc).is_ok() {
                 let _ = self.free_chain(first); // 되돌리기(안 풀려도 구조는 정상)
             }
+            *j = ChainJob::default();
             return Err(e);
         }
-        Ok((first, n_new))
+        (j.first, j.prev, j.hint, j.n_new) = (first, prev, hint, n_new);
+        Ok(j.at >= data.len())
     }
 
     /// 크기를 안 바꾸고 `node`(파일)의 `offset`부터 `data`를 덮어쓴다. 범위가 파일 안이어야 한다.
@@ -343,10 +395,17 @@ impl<R: BlockWrite> Fat<R> {
         if node.is_dir {
             return Err(Error::WrongKind);
         }
-        let (lba, off) = node.entry.ok_or(Error::Corrupt("no directory entry location"))?;
+        node.entry.ok_or(Error::Corrupt("no directory entry location"))?;
         // ① 새 사슬
         let (first, n_new) = self.write_new_chain(data)?;
+        let old = self.switch_entry(&node, first, data.len() as u32)?;
+        self.release_old(old, n_new);
+        Ok(())
+    }
 
+    /// [`Fat::replace_file`] 의 ②: 폴더 항목을 새 사슬(`first`, 크기 `len`)로 바꾸는 한 섹터 쓰기 + 확정. 옛 첫 클러스터를 돌려준다
+    pub(crate) fn switch_entry(&mut self, node: &Node, first: u32, len: u32) -> Result<u32, Error> {
+        let (lba, off) = node.entry.ok_or(Error::Corrupt("no directory entry location"))?;
         // ② 전환: 폴더 항목의 첫 클러스터·크기를 한 섹터 쓰기로
         let mut sec = [0u8; 512];
         self.r.read(lba, &mut sec)?;
@@ -356,7 +415,7 @@ impl<R: BlockWrite> Fat<R> {
         if self.kind == Kind::Fat32 {
             sec[o + 20..o + 22].copy_from_slice(&((first >> 16) as u16).to_le_bytes());
         }
-        sec[o + 28..o + 32].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        sec[o + 28..o + 32].copy_from_slice(&len.to_le_bytes());
         sec[o + 11] |= 0x20; // 보관(archive) 표시
         let ts = crate::fat_create::stamp(self.time);
         if ts >> 16 != 0x21 {
@@ -367,12 +426,91 @@ impl<R: BlockWrite> Fat<R> {
         // 이 쓰기·확정이 실패하면 전환이 됐는지 모른다 → 새 사슬을 풀면 안 된다(전환됐다면 새 것이 진짜). 그대로 두고 오류만 돌려준다.
         self.r.write(lba, &sec)?;
         self.r.flush()?;
+        Ok(old_first)
+    }
 
-        // ③ 옛 사슬 풀기 + FSInfo 의 빈 클러스터 수 고치기
+    /// [`Fat::replace_file`] 의 ③: 옛 사슬 풀기 + FSInfo 의 빈 클러스터 수 고치기 (실패해도 새는 클러스터만 — 무시)
+    pub(crate) fn release_old(&mut self, old_first: u32, n_new: u32) {
         let n_old = if old_first >= 2 { self.free_chain(old_first).ok() } else { Some(0) };
         self.fsinfo_adjust(n_old, n_new);
         let _ = self.r.flush();
-        Ok(())
+    }
+
+    /// 끊겨도 옛것 또는 새것이 남는 통째 저장을 **조각으로** 한다 (IO 코어가 조각 사이에 읽기를 먼저 받으려고 — 2026-12-21 저장장치 개편 6단계).
+    /// `j` 는 처음에 `SaveJob::default()`. 한 번 부를 때 한 걸음: ① 검사 ② 새 사슬 `step` 바이트씩 ③ 장치 확정 ④ 전환(있으면 바꿔치기, 없으면 새 항목)
+    /// ⑤ 옛 사슬 풀기. USB 메모리는 확정(flush)마다 오래 걸려서(2026-12-21 IdeaPad: 50 KB 저장 한 걸음 약 0.2 초) 확정이 든 일을 걸음마다 하나씩.
+    /// 다 끝나면 `Ok(true)`. 조각 사이에 이 볼륨의 FAT·폴더를 바꾸는 다른 쓰기가 끼면 안 된다(읽기는 됨).
+    pub fn save_step(&mut self, path: &str, data: &[u8], j: &mut SaveJob, step: usize) -> Result<bool, Error> {
+        match j.stage {
+            0 => {
+                self.require_writable()?;
+                match self.lookup(path) {
+                    Ok(n) if n.is_dir => return Err(Error::WrongKind),
+                    Ok(_) => j.exists = true,
+                    Err(Error::NotFound) => {
+                        self.create_check(path)?;
+                        j.exists = false;
+                    }
+                    Err(e) => return Err(e),
+                }
+                j.stage = 1;
+                Ok(false)
+            }
+            1 => {
+                if data.is_empty() || self.chain_part(data, &mut j.chain, step, false)? {
+                    j.stage = 2;
+                }
+                Ok(false)
+            }
+            2 => {
+                if let Err(e) = self.r.flush() {
+                    if j.chain.first >= 2 {
+                        let _ = self.free_chain(j.chain.first);
+                    }
+                    *j = SaveJob::default();
+                    return Err(e.into());
+                }
+                j.stage = 3;
+                Ok(false)
+            }
+            4 => {
+                let (old, n_new) = (j.old, j.chain.n_new);
+                *j = SaveJob::default();
+                self.release_old(old, n_new);
+                Ok(true)
+            }
+            _ => {
+                let (first, n_new, exists) = (j.chain.first, j.chain.n_new, j.exists);
+                let len = data.len() as u32;
+                if exists {
+                    let node = match self.lookup(path) {
+                        Ok(n) if !n.is_dir => n,
+                        r => {
+                            *j = SaveJob::default();
+                            if first >= 2 {
+                                let _ = self.free_chain(first); // 아무도 안 가리키는 새 사슬 되돌리기
+                            }
+                            return Err(r.err().unwrap_or(Error::WrongKind));
+                        }
+                    };
+                    let r = self.switch_entry(&node, first, len);
+                    match r {
+                        Ok(old) => {
+                            (j.stage, j.old) = (4, old);
+                            Ok(false)
+                        }
+                        Err(e) => {
+                            *j = SaveJob::default();
+                            Err(e)
+                        }
+                    }
+                } else {
+                    *j = SaveJob::default();
+                    self.create_finish(path, first, len, n_new)?;
+                    Ok(true)
+                }
+            }
+        }
     }
 
     /// FAT32 FSInfo 의 "빈 클러스터 수"(힌트)를 고친다: 풀린 수 `freed`(모르면 `None` → "모름"으로), 새로 쓴 수 `used`. 실패해도 무시.

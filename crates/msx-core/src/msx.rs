@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-20
+// made in Kim.T.W. 수정일 : 2026-12-21
 //! MSX 기계 (단계 2b + S1c + D1 + D2). 정답지: 9.0.23 `msx.c` 의 `msx_setup`(+ `regions.inc` 의 `rg_rom`·`rg_ram`·`rg_mapram`)·
 //! `msx_exp_layout`(카트리지 슬롯 배치)·`reset_common`·`msx_reset`·`mapper_map`, I/O `ior_*`/`iow_*`(VDP·RTC·시스템 ID·PSG·PPI·매퍼),
 //! `sync_int`, 줄 고리의 VDP 걸이, `msx_run_frame` 의 소리 섞기, 카트리지(`msx_insert_cart`·`memdev.inc` 의 SCC·쓰기 걸이),
@@ -4327,6 +4327,9 @@ impl<'a, O: IoObserver> Msx<'a, O> {
         if i >= crate::vhd::VHD_N {
             return Err("size");
         }
+        if let Some(t) = self.ext.mm.mmv.as_deref_mut() {
+            t.thumb_cache_clear(); // 하드 카드가 바뀜 — 옛 폴더의 썸네일을 버림
+        }
         v.mount(i, u, root, mb, kind)
     }
 
@@ -4411,6 +4414,9 @@ impl<'a, O: IoObserver> Msx<'a, O> {
     pub fn vhd_unmount_all(&mut self) {
         if let Some(v) = self.media.vhd_vols.as_deref_mut() {
             v.unmount_all();
+        }
+        if let Some(t) = self.ext.mm.mmv.as_deref_mut() {
+            t.thumb_cache_clear();
         }
         self.vhd_ide_attach([None, None]); // IDE (Sunrise) 판으로 받치던 장치도 뗌 (다시 마운트하면 다시 붙임)
     }
@@ -5272,6 +5278,7 @@ impl<'a, O: IoObserver> Msx<'a, O> {
                     };
                     // 9.0.23 mmvid_tick: 프레임 끝에 소리 먹이기·영상 갱신
                     if let (Some(vid), Some(u)) = (self.ext.mm.mmv.as_deref_mut(), self.ext.mm.mmu.as_deref_mut()) {
+                        vid.note_vhd_write(self.media.vhd_vols.as_deref().map_or(0, |v| v.write_seq())); // MSX 가 가상 하드에 쓰면 썸네일 캐시를 비움
                         let text = self.ext.mm.text_font.map(|s| (s, self.ext.mm.text_font_big));
                         // 영상 화면 변환(줄이기·YUV→RGB)은 일꾼 코어와 줄 띠로 나눠 한다 (일꾼이 없거나 칸이 바쁘면 혼자 — 결과는 같음)
                         let duo = self.ext.fork.0.map(ForkDuo);
@@ -5466,6 +5473,11 @@ impl<O: IoObserver> Devices for Msx<'_, O> {
             self.ide_chput_guard(cpu, mem);
         }
         false
+    }
+
+    fn hold_keeps_time(&self) -> bool {
+        // 가상 하드(VHD) 하이퍼콜이 USB 읽기를 기다리는 중 — CPU 만 세우고 MSX 시계는 흘린다 (소리 칩이 계속 표본을 만듦)
+        self.media.vhd_pending != 0
     }
 
     fn r800_delays(&self, mem: &MemoryMap<'_>) -> Option<[u8; 4]> {
@@ -7598,6 +7610,13 @@ pub fn enable_vgmsvc<'a, O: IoObserver>(m: &mut Machine<'a, Msx<'a, O>>, mem: Op
     m.io.invalidate();
 }
 
+/// X86 Multimedia 영상의 썸네일 결과 캐시 자리를 단다 (`None`·빈 조각 = 꺼짐 — 자리를 못 잡은 판). 영상 장치가 달린 뒤에 부름
+pub fn enable_thumb_cache<'a, O: IoObserver>(m: &mut Machine<'a, Msx<'a, O>>, mem: Option<&'static mut [crate::mmthumbcache::ThumbEnt]>) {
+    if let Some(v) = m.dev.ext.mm.mmv.as_deref_mut() {
+        v.set_thumb_cache(mem);
+    }
+}
+
 /// X86 Multimedia 소리 장치(`mem` = [`MvSnd`])와 USB 직접 접근 상자(`usb` = [`MmUsb`], 영상 포트 틀 24h~27h 용)를 달거나 뗀다(`None`) — 둘 다 호출 쪽이 0 으로 채운 메모리에 따로 잡는다. 포트 2Ch~2Fh 는 `Mapper::Mmedia` 카트리지가 꽂혀 있을 때만 보인다
 /// (9.0.23 `msx_insert_cart` 의 `mvsnd_reset`: 달면 STOP·FIFO 비움·fps 15·음량 100). 영상(24h~27h)은 아직 없음 — 기획안 §8-20.
 pub fn enable_mmedia<'a, O: IoObserver>(m: &mut Machine<'a, Msx<'a, O>>, mem: Option<&'a mut MvSnd>, usb: Option<&'a mut MmUsb>, vid: Option<&'a mut MmVid>) {
@@ -7620,6 +7639,12 @@ pub fn enable_mmedia<'a, O: IoObserver>(m: &mut Machine<'a, Msx<'a, O>>, mem: Op
 /// MP4 재생 엔진을 달거나 뗀다(`None`). 엔진이 있으면 IDENT 의 MP4 비트(08h)가 서고 MP4·MOV 열기가 해독으로 이어진다 — 엔진 메모리(수십 MB)는 호출 쪽이 따로 잡는다
 pub fn enable_mp4<'a, O: IoObserver>(m: &mut Machine<'a, Msx<'a, O>>, eng: Option<&'a mut dyn Mp4Engine>) {
     m.dev.ext.mm.mp4e = eng;
+}
+
+/// X86 Multimedia 글자 그리기(TEXT 30h)에 쓸 글꼴을 끼운다 — `small` = 기본(9.0.23 `font_t9`), `big` = 높이 11 이상 요청용(없으면 기본으로). `None` 이면 TEXT 는 오류이고 IDENT 능력 bit2 도 꺼진다.
+pub fn enable_text<'a, O: IoObserver>(m: &mut Machine<'a, Msx<'a, O>>, small: Option<&'a dyn crate::mmtext::TextFont>, big: Option<&'a dyn crate::mmtext::TextFont>) {
+    m.dev.ext.mm.text_font = small;
+    m.dev.ext.mm.text_font_big = big;
 }
 
 /// 영상의 V9990 출력용 작업 메모리를 달거나 뗀다(`None`). Gfx9000 도 켜져 있어야 화면 13·14 가 열리고 IDENT 의 V9990 비트(40h)가 선다
