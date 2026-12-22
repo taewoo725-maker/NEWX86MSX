@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-19
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! UEFI 변수 (끝에 드라이버 관리자의 `var_get`·`var_set`): "다음 부팅 한 번은 펌웨어 USB 로 켜서 USB 늘리기 창을 열기".
 //!
 //! USB 늘리기는 펌웨어 BlockIo 로 디스크 전체를 써야 하는데, 평소에는 에뮬레이터가 USB 를 넘겨받는다.
@@ -34,23 +34,24 @@ fn set(t: &BspToken, data: &[u8]) -> bool {
     f(NAME.as_ptr(), &GUID, attr, data.len(), data.as_ptr().cast()) == SUCCESS
 }
 
-/// 다음 부팅에 늘리기 창을 열라는 표시를 남긴다. 못 남기면 false
-pub fn request_grow(t: &BspToken) -> bool {
-    set(t, &[1])
+/// 다음 부팅에 늘리기 창을 열라는 표시를 남긴다. `now` = 묻지 않고 바로 늘리기 (이미 확인받음). 못 남기면 false
+pub fn request_grow(t: &BspToken, now: bool) -> bool {
+    set(t, &[if now { 2 } else { 1 }])
 }
 
-/// 표시가 있으면 지우고 true. 지우지 못하면 false (되풀이해서 펌웨어 USB 로 켜지지 않게)
+/// 표시가 있으면 지우고 그 값(1 창 열기 · 2 바로 늘리기), 없으면 0. 지우지 못하면 0 (되풀이해서 펌웨어 USB 로 켜지지 않게)
 #[allow(unsafe_code)]
-pub fn take_grow(t: &BspToken) -> bool {
+pub fn take_grow(t: &BspToken) -> u8 {
     let rs = super::st(t).runtime_services as *const RuntimeServicesV;
     if rs.is_null() {
-        return false;
+        return 0;
     }
     // SAFETY: GetVariable(규격 위치 6).
     let f: extern "efiapi" fn(*const u16, *const Guid, *mut u32, *mut usize, *mut c_void) -> Status = unsafe { core::mem::transmute((*rs).f[6]) };
     let (mut attr, mut v) = (0u32, [0u8; 4]);
     let mut sz = v.len();
-    f(NAME.as_ptr(), &GUID, &mut attr, &mut sz, v.as_mut_ptr().cast()) == SUCCESS && sz > 0 && set(t, &[])
+    let had = f(NAME.as_ptr(), &GUID, &mut attr, &mut sz, v.as_mut_ptr().cast()) == SUCCESS && sz > 0 && set(t, &[]);
+    if had { v[0].max(1) } else { 0 }
 }
 
 // ---------------------------------------------------------------- 드라이버 관리자 칸 (같은 이름 공간, 다른 이름)

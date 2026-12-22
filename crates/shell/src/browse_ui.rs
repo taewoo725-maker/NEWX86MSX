@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-20
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! 파일 고르기 창의 새 모양 — 시안 `docs/ui_시안_20261203/Browse.dc.html` 의 치수·색을 그대로 옮긴 것(1280×800 기준 점).
 //! 시안에 없는 지금 항목(`ROMtype` 칸, F2·F3·F4·F5·Ins·Del 키)은 같은 모양으로 남긴다.
 
@@ -2243,10 +2243,10 @@ pub fn draw_grow(c: &mut Canvas<'_>, v: &GrowView<'_>) {
     let body = match v.mode {
         0 => 330,
         1 | 2 => 470,
-        3 => 64,
+        3 => 180,
         4 | 7 => 110,
-        6 => 90,
-        _ => 130,
+        6 => 190,
+        _ => 210,
     };
     KEEP_ENTER.store(true, Relaxed);
     let f = frame(c, k, 760, 52 + 1 + body + 14 + 28 + 1, title, "", "X86MSX", &hs[..nk]);
@@ -2294,6 +2294,17 @@ pub fn draw_grow(c: &mut Canvas<'_>, v: &GrowView<'_>) {
             ),
         };
         let mut yy = y;
+        // 이미 전체 · 못 늘리는 USB · 다시 시작: 안내만 띄우지 않고 같은 하드 그림을 함께 (2026-12-22 마스터님 "확장된 usb라도 화면은 나오고 메세지를 줘야지")
+        if matches!(v.mode, 3 | 5 | 6) {
+            let hw = p(300);
+            grow_hdd(c, x, yy, hw, if v.mode == 3 { OK_LED } else { [0x4a, 0x51, 0x5b] }, if v.mode == 3 { 100 } else { 0 }, v.ms, false, v.mode == 3);
+            if v.mode == 3 {
+                let (px, pw) = (x + hw + p(32), lw.saturating_sub(hw + p(32)));
+                uifont::draw(c, Face::Regular, px, yy + p(6), p(22), pick("USB 크기", "USB size", "USBの大きさ"), p(12), MUTED, pw);
+                uifont::draw(c, Face::Regular, px, yy + p(30), p(56), vd.as_str(), p(44), OK, pw);
+            }
+            yy += hw * 92 / 280 + p(16);
+        }
         if v.mode == 4 {
             yy += say(c, yy, pick("확장하지 못했습니다. 원래 USB 는 그대로입니다:", "Could not expand. The original USB is untouched:", "拡張できませんでした。元のUSBはそのままです:"), BADTXT) * p(20);
         }
@@ -2401,7 +2412,8 @@ pub fn draw_grow(c: &mut Canvas<'_>, v: &GrowView<'_>) {
     let mut wt = Txt::<240>::new();
     let col = match v.mode {
         0 => {
-            let _ = wt.push(pick("시작하면 끝날 때까지 USB를 뽑지 마세요 (보통 1~3분)", "Once started, keep the USB plugged in until it finishes (usually 1-3 minutes)", "始めたら終わるまでUSBを抜かないでください (通常1~3分)"));
+            // 다시 켜서 시작하는 길은 창이 안내 글(msg)을 줌
+            let _ = wt.push(if v.msg.is_empty() { pick("시작하면 끝날 때까지 USB를 뽑지 마세요 (보통 1~3분)", "Once started, keep the USB plugged in until it finishes (usually 1-3 minutes)", "始めたら終わるまでUSBを抜かないでください (通常1~3分)") } else { v.msg });
             WARNTXT
         }
         1 => {

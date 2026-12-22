@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-07
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! USB 전체 용량 사용 — 9.0.23 C `kernel/usbgrow.c` 를 같은 순서·같은 계산으로 옮긴 것.
 //!
 //! 첫 파티션(63 MiB 같은 작은 FAT32)을 한 바이트도 고치지 않고, 그 바로 뒤(1 MiB 맞춤)부터 디스크 끝까지 새 FAT32 를 만든다.
@@ -145,13 +145,29 @@ fn r32(p: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([p[o], p[o + 1], p[o + 2], p[o + 3]])
 }
 
+/// 파티션 표 없이 디스크 첫 섹터부터 FAT32 인가 (릴리스 img 를 그대로 구운 USB). 맞으면 그 파일 시스템의 섹터 수.
+fn whole_disk_fat32(s: &[u8]) -> Option<u64> {
+    let ok = s[510] == 0x55
+        && s[511] == 0xAA
+        && s[11] == 0
+        && s[12] == 2 // 512 바이트 섹터
+        && s[13].is_power_of_two()
+        && (s[14] != 0 || s[15] != 0) // 예약 섹터
+        && (s[16] == 1 || s[16] == 2) // FAT 수
+        && s[22] == 0
+        && s[23] == 0 // FAT32 는 16 비트 FAT 크기가 0
+        && &s[82..90] == b"FAT32   ";
+    let total = r32(s, 32);
+    (ok && total != 0).then_some(u64::from(total))
+}
+
 /// 첫 파티션 크기(섹터). 실패 None (C: `usbgrow_part_sectors`)
 pub fn part_sectors<D: BlockRead>(d: &mut D) -> Option<u64> {
     let mut mbr = [0u8; 512];
     if d.read(0, &mut mbr).is_err() || mbr[510] != 0x55 || mbr[511] != 0xAA {
         return None;
     }
-    Some(u64::from(r32(&mbr, 446 + 12)))
+    Some(whole_disk_fat32(&mbr).unwrap_or_else(|| u64::from(r32(&mbr, 446 + 12))))
 }
 
 /// 늘릴 만한가 — `run` 이 `AlreadyFull` 을 돌려줄 조건을 미리 따져 본다 (첫 파티션이 2048 섹터에서 시작한다고 보고 계산).
@@ -664,15 +680,23 @@ fn run_inner<D: BlockWrite, O: GrowObserver>(d: &mut D, disk_sectors: u64, mem: 
     if rd(cell, 0, &mut mbr) || mbr[510] != 0x55 || mbr[511] != 0xAA {
         return Err("cannot read MBR");
     }
-    let old_start = r32(&mbr, 446 + 8);
-    let old_size = r32(&mbr, 446 + 12);
-    if mbr[446 + 4] != 0x0B && mbr[446 + 4] != 0x0C {
-        return Err("first partition is not FAT32");
+    let whole = whole_disk_fat32(&mbr); // 파티션 표 없는 USB: 옛 구역 = 0 부터 그 FAT 끝까지
+    let (old_start, old_size) = match whole {
+        Some(n) => (0, n as u32),
+        None => (r32(&mbr, 446 + 8), r32(&mbr, 446 + 12)),
+    };
+    if whole.is_none() {
+        if mbr[446 + 4] != 0x0B && mbr[446 + 4] != 0x0C {
+            return Err("first partition is not FAT32");
+        }
+        if mbr[446 + 16..446 + 64].iter().any(|&b| b != 0) {
+            return Err("this USB has other partitions");
+        }
+        if old_start < 2048 {
+            return Err("unexpected partition layout");
+        }
     }
-    if mbr[446 + 16..446 + 64].iter().any(|&b| b != 0) {
-        return Err("this USB has other partitions");
-    }
-    if old_start < 2048 || u64::from(old_start) + u64::from(old_size) > disk_sectors {
+    if u64::from(old_start) + u64::from(old_size) > disk_sectors {
         return Err("unexpected partition layout");
     }
     let new_start = (u64::from(old_start) + u64::from(old_size) + 2047) & !2047u64; // 기존 파티션 바로 뒤, 1 MiB 맞춤
@@ -1084,6 +1108,14 @@ fn run_inner<D: BlockWrite, O: GrowObserver>(d: &mut D, disk_sectors: u64, mem: 
     obs.detail(0, 0, "");
     say(obs, 97, "mbr");
     let before = mbr;
+    if whole.is_some() {
+        // 첫 섹터가 옛 FAT 의 부트 섹터였음: 빈 파티션 표를 새로 만든다 (디스크 서명 = 옛 볼륨 번호)
+        let serial = r32(&mbr, 67) | 1;
+        mbr.fill(0);
+        w32(&mut mbr, 440, serial);
+        mbr[510] = 0x55;
+        mbr[511] = 0xAA;
+    }
     {
         let pe = &mut mbr[446..462];
         pe[4] = 0x0C;

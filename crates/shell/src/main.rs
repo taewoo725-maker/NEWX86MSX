@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-21
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! X86MSX R 새 껍데기 — UEFI 앱 `x86msx-r` (S1a: 화면).
 //!
 //! 9.0.23 `uefi/main.c` `efi_main` 과 같은 순서: 감시 타이머 끔 → TSC 보정 → 기종 롬 읽기(부팅 볼륨
@@ -2217,15 +2217,18 @@ impl App<'_> {
                 )
             });
             if ctl.sram.failed > failed {
+                bootlog::rec(format_args!("usb grow result: could not save SRAM first"));
                 win.grow_event(GrowEv::End(GrowEnd::Failed("could not save SRAM first")));
                 return;
             }
         }
         let ptr = self.ptr_draw(sc);
         let Some(mem) = self.grow_mem.as_deref_mut() else {
+            bootlog::rec(format_args!("usb grow result: not enough memory"));
             win.grow_event(GrowEv::End(GrowEnd::Failed("not enough memory")));
             return;
         };
+        // 진단: Enter 를 눌러 시작하는 순간의 로그를 먼저 파일로
         let res = blocking(&mut self.sd.dev, &mut self.pace, &mut self.perf, || {
             let mut obs = Obs {
                 win: &mut *win,
@@ -2252,6 +2255,8 @@ impl App<'_> {
             }
             fs::grow::GrowResult::Failed(why) => GrowEnd::Failed(why),
         };
+        // 진단: 결과를 다음 부팅까지 남김 (늘리기 부팅은 로그 파일이 안 남을 수 있음 — 2026-12-22 "리턴을 누르면 오류 나")
+        bootlog::rec(format_args!("usb grow result: {end:?}"));
         win.grow_event(GrowEv::End(end));
     }
     /// 볼륨이 필요 없는 도구 창(유선·무선 네트워크 창)의 한 프레임: 시계(`tick`)를 먹이고, 다시 그릴 일이 있으면 그리고, PC 키 하나를 날것으로 받아 창에 넘긴다.
@@ -6978,12 +6983,20 @@ impl App<'_> {
                 shell::toolwin::ToolWin::grow_event(
                     &mut gr,
                     if l.usbio.is_some() {
-                        // 에뮬레이터가 USB 를 넘겨받은 중: 다음 한 번만 펌웨어 USB 로 켜서 늘린다
-                        shell::toolwin::GrowEv::NeedsRestart
+                        // 에뮬레이터가 USB 를 넘겨받은 중: 다음 한 번만 펌웨어 USB 로 켜서 늘린다. 크기를 알면 큰 화면으로 바로
+                        match growio::sizes() {
+                            Some((p, d)) => shell::toolwin::GrowEv::RestartSizes(p, d),
+                            None => shell::toolwin::GrowEv::NeedsRestart,
+                        }
                     } else {
                         shell::toolwin::GrowEv::Sizes(sizes)
                     },
                 );
+                let go = growio::take_start_now();
+                bootlog::rec(format_args!("usb grow window: taken over {}, sizes {:?}, at boot {:?}, start now {go}", l.usbio.is_some(), sizes, growio::sizes()));
+                if go && l.usbio.is_none() {
+                    shell::toolwin::ToolWin::grow_event(&mut gr, shell::toolwin::GrowEv::StartNow);
+                }
                 &mut gr
             }
         };
@@ -7069,7 +7082,9 @@ impl App<'_> {
         self.menu.hot_from(&mut mk, Some(a), false);
         if win.wants_grow_boot() {
             // 표시를 못 남기면 다시 시작해도 같은 화면이므로 알리고 그만둔다
-            if hal::uefi::nv::request_grow(t) {
+            let ok = hal::uefi::nv::request_grow(t, win.grow_boot_starts());
+            bootlog::rec(format_args!("usb grow: restart mark written {ok}"));
+            if ok {
                 self.grow_reboot = true;
             } else {
                 self.disp.toast.s(shell::usbtools::grow_boot_failed());
@@ -17801,7 +17816,13 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
     let mut cart: Option<(&str, usize, Result<Mapper, &str>)> = None;
     // USB 는 늘 직접 다룬다(넘겨받기). 못 넘겨받으면 알리고 펌웨어 USB 로 계속. 끄는 길(`UsbIo=0`)과 안전 모드는 시험판에만
     // 예외 한 번: USB 늘리기 창에서 "다시 시작"을 고른 다음 부팅은 펌웨어 USB 로 켜고 그 창을 연다
-    let grow_boot = hal::uefi::nv::take_grow(t);
+    let grow_flag = hal::uefi::nv::take_grow(t);
+    let grow_boot = grow_flag != 0;
+    // USB 를 넘겨받기 전에 크기를 읽어 둔다: 안 늘린 USB 면 늘리기 창을 저절로 띄움 (2026-12-22 마스터님)
+    growio::peek(t, grow_flag == 2);
+    if grow_boot {
+        bootlog::rec(format_args!("usb grow boot: flag {grow_flag}, sizes {:?}", growio::sizes()));
+    }
     let usbio_wanted = !grow_boot;
     // 마우스 포트 설정은 펌웨어로 읽을 수 있을 때(넘겨받기 전)에 읽어 둔다
     // 믹서·PC 키보드 배열 (S2c — 설정 파일에 없으면 9.0.23 프런트엔드 기본: 칩 100·키 클릭 60·마스터 70, 한국 배열)
@@ -18079,7 +18100,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
             wifi: p.is_wifi(),
         });
     // 창을 닫은 뒤 이어서 할 동작 (예: 켜기 줄이 네트워크 카트리지를 빈 슬롯에 꽂는 `Act::SpecialKind`)
-    let mut pending_act: Option<Act> = grow_boot.then_some(Act::UsbGrow);
+    let mut pending_act: Option<Act> = (grow_boot || growio::take_ask()).then_some(Act::UsbGrow);
     let mut ntp = shell::netwin::NtpRun::new(&ini);
     // 일꾼 코어 (UI-3 V-7): 아래 `boot_pool` 이 띄운다 — USB 입출력이 쓰는 예약 코어는 빼고 최대 3 개
     // 일꾼 코어는 한 번 띄우면 계속 씀 (기종을 바꿔도 다시 띄우지 않음)
@@ -19518,7 +19539,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                 .take_action()
                 .or((jo.start || rclick_menu || corner_menu).then_some(Act::Menu))
                 .or((io_boot::NetProxy::boot_setup_pending() || app.m.dev.net_boot_setup_pending()).then_some(Act::NetWifi))
-                .or(pending_act.take())
+                .or_else(|| pending_act.take())
                 .or(app.ov_act.take())
         };
         if let Some(a) = act {

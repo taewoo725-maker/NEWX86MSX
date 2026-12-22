@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-07
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! USB 늘리기의 디스크 길 — 부팅 USB 의 **디스크 전체**를 펌웨어 BlockIo 로 읽고 쓴다 (9.0.23 `plat_grow_query`·`plat_grow_run`).
 //!
 //! 알고리즘은 `fs::grow`(첫 파티션은 건드리지 않고 남은 공간에 새 FAT32 를 만들어 복사·확인한 뒤 MBR 만 바꿈). 여기는 블록 읽기·쓰기 어댑터와 메모리만 맡는다.
@@ -6,6 +6,7 @@
 //! 부팅 USB 를 IO 코어가 넘겨받은 길(`usbio`)에서는 펌웨어가 컨트롤러를 못 쓰므로 이 길이 없다 → 창이 "못 하는 USB" 로 알린다.
 
 use fs::grow::{self, GrowObserver, GrowResult};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use fs::{BlockRead, BlockWrite, IoError};
 use hal::BspToken;
 use hal::uefi::SUCCESS;
@@ -75,6 +76,44 @@ pub fn query(t: &BspToken, mem: &mut [u8]) -> Option<(u64, u64)> {
     let (mut d, _) = open(t, mem)?;
     let ps = grow::part_sectors(&mut d)?;
     Some((ps * 512, (d.dev.info.last_block + 1) * 512))
+}
+
+/// 부팅 때 (USB 넘겨받기 전) 읽어 둔 (원래 파티션 바이트, 디스크 바이트) — 0 = 모름
+static SIZES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// 1 = 바로 늘리기로 켜진 부팅 (한 번 쓰면 0)
+static START_NOW: AtomicBool = AtomicBool::new(false);
+/// 안 늘린 USB 를 이번에 켠 뒤 이미 물었는가 (기종을 바꿔 다시 켤 때 또 묻지 않게)
+static ASKED: AtomicBool = AtomicBool::new(false);
+
+/// 부팅 때 한 번: 크기를 읽어 둔다. 펌웨어가 USB 를 못 다루면(넘겨받은 뒤) 그대로 둔다
+pub fn peek(t: &BspToken, start_now: bool) {
+    START_NOW.store(start_now, Relaxed);
+    let Some(dev) = hal::uefi::blk::boot_disk(t) else { return };
+    if dev.info.read_only {
+        return;
+    }
+    let Some(bounce) = hal::uefi::alloc_pages(t, 4096, false) else { return };
+    let mut d = Disk { dev, t, bounce };
+    if let Some(ps) = grow::part_sectors(&mut d) {
+        SIZES[0].store(ps * 512, Relaxed);
+        SIZES[1].store((d.dev.info.last_block + 1) * 512, Relaxed);
+    }
+}
+
+/// [`peek`] 가 읽어 둔 크기
+pub fn sizes() -> Option<(u64, u64)> {
+    let (p, d) = (SIZES[0].load(Relaxed), SIZES[1].load(Relaxed));
+    (d != 0).then_some((p, d))
+}
+
+/// 안 늘린 USB 라 창을 저절로 띄울 때인가 (켠 뒤 한 번만 참)
+pub fn take_ask() -> bool {
+    sizes().is_some_and(|(p, d)| grow::worth(p / 512, d / 512)) && !ASKED.swap(true, Relaxed)
+}
+
+/// 바로 늘리기 부팅인가 (한 번만 참)
+pub fn take_start_now() -> bool {
+    START_NOW.swap(false, Relaxed)
 }
 
 /// 늘린다 (끝나면 장치 캐시를 비움). `Done`·`Unsure` 이면 부른 쪽이 이후 USB 쓰기를 모두 막아야 한다 — 펌웨어 FAT 가 옛 FAT 를 기억해 새 파일 시스템 위에 덮기 때문

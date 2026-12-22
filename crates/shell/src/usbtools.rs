@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-07
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! USB 도구 창 (UI-2, 빠진기능표 U-8): **USB 안전 제거**(9.0.23 `fe_usbeject.inc`)와 **USB 다시 찾기**(F5), **USB 전체 용량 사용**(`usbgrow`) 안내.
 //!
 //! - 안전 제거: USB 가 여러 대일 수 있어 목록에서 고른다. 부팅 USB(설정·시스템이 있는 USB)는 늘 쓰고 있어 뽑을 수 없다고 알린다. 고른 USB 를 쓰고 있는 것
@@ -235,6 +235,8 @@ pub struct UsbGrow {
     msg: Txt<120>,
     reboot: bool,
     grow_boot: bool,
+    /// 큰 화면의 Enter 가 "다시 켜서 곧장 늘리기"인가 (에뮬레이터가 USB 를 넘겨받은 중)
+    via_restart: bool,
     /// 지금 시각(ms): 접시 빛·팔이 움직임 (껍데기가 tick 으로 줌)
     ms: u32,
 }
@@ -252,6 +254,7 @@ impl UsbGrow {
             msg: Txt::new(),
             reboot: false,
             grow_boot: false,
+            via_restart: false,
             ms: 0,
         }
     }
@@ -293,6 +296,10 @@ impl ToolWin for UsbGrow {
         self.grow_boot
     }
 
+    fn grow_boot_starts(&self) -> bool {
+        self.via_restart
+    }
+
     /// 파티션 표가 바뀐(바뀌었을 수 있는) 뒤: 닫지 못하고 다시 시작만
     fn locked(&self) -> bool {
         matches!(self.mode, 2 | 7)
@@ -312,6 +319,25 @@ impl ToolWin for UsbGrow {
             }
             GrowEv::Sizes(None) => self.mode = 5,
             GrowEv::NeedsRestart => self.mode = 6,
+            GrowEv::RestartSizes(p, d) => {
+                (self.part, self.disk) = (p, d);
+                self.mode = if fs::grow::worth(p / 512, d / 512) { 0 } else { 3 };
+                self.via_restart = self.mode == 0;
+                self.msg = Txt::new();
+                if self.via_restart {
+                    self.msg.push(match crate::lang::get() {
+                        0 => "Enter 를 누르면 PC 가 다시 켜진 뒤 바로 시작합니다. 끝날 때까지 USB 를 뽑지 마세요",
+                        2 => "Enter を押すと再起動してすぐ始めます。終わるまで USB を抜かないでください",
+                        _ => "Enter restarts the PC and starts right away. Keep the USB plugged in until it finishes",
+                    });
+                }
+            }
+            GrowEv::StartNow => {
+                if self.mode == 0 {
+                    (self.mode, self.pct, self.stage) = (1, 0, 0);
+                    self.detail = Txt::new();
+                }
+            }
             GrowEv::Progress(pct, what) => {
                 self.pct = pct.min(100);
                 self.stage = stage_of(what).min(7);
@@ -393,6 +419,10 @@ impl ToolWin for UsbGrow {
         match (self.mode, code) {
             // 하는 동안은 닫지 않는다 (이 줄에는 껍데기가 블록을 쓰는 동안 키가 오지 않지만, 혹시 오면 무시)
             (1, _) => Flow::Stay,
+            (0, K_ENTER) if self.via_restart => {
+                self.grow_boot = true;
+                Flow::Close
+            }
             (0, K_ENTER) => {
                 self.mode = 1;
                 self.pct = 0;

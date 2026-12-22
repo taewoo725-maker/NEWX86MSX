@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-11-28
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! 펌웨어 블록 장치(저장장치) 경계 — `EFI_BLOCK_IO`(막는 읽기)·`EFI_BLOCK_IO2`(안 막는 읽기) (기획안 §2-1 ④ 길 A′).
 //!
 //! - 모든 함수는 [`BspToken`]이 필요하다(펌웨어는 메인 코어 전용).
@@ -211,6 +211,7 @@ fn device_path<'a>(t: &BspToken, h: *mut c_void) -> Option<&'a [u8]> {
 }
 
 /// 부팅 USB 의 디스크 전체 블록 장치 (C `find_boot_disk`): 이 프로그램이 실린 파티션의 장치 경로가 앞부분인 "파티션이 아닌" 장치.
+/// 파티션 표가 없는 USB(릴리스 img 를 그대로 구운 것)는 부팅 장치가 곧 디스크 전체라 경로가 똑같다 — 그것도 받는다.
 /// 512 바이트 블록만 받는다. 없으면 `None`.
 pub fn boot_disk(t: &BspToken) -> Option<BlockDev> {
     let boot = super::file::boot_device_handle(t)?;
@@ -221,7 +222,7 @@ pub fn boot_disk(t: &BspToken) -> Option<BlockDev> {
         d.info.present
             && !d.info.partition
             && d.info.block_size == 512
-            && device_path(t, d.handle).is_some_and(|dp| !dp.is_empty() && dp.len() < pdp.len() && pdp.starts_with(dp))
+            && device_path(t, d.handle).is_some_and(|dp| !dp.is_empty() && pdp.starts_with(dp))
     })
 }
 

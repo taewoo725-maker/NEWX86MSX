@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-08
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! 도구 창 공통 바탕 (UI-2, 2차 UI): 파일 관리자·이미지 만들기·USB 안전 제거·프린터 창·기종 편집기·시스템 보기가 함께 쓰는 것.
 //!
 //! - [`ToolHost`]: 창이 USB 를 읽고 쓰는 길(폴더 목록·크기·읽기·통째 쓰기·폴더 만들기·지우기·볼륨). 셸(`main.rs`)이 `usbmenu::Vol`·`io_boot::Storage` 위에 얹어 주고,
@@ -175,6 +175,10 @@ pub enum GrowEv<'a> {
     Sizes(Option<(u64, u64)>),
     /// 에뮬레이터가 USB 를 넘겨받은 중이라 다시 시작해야 늘릴 수 있다
     NeedsRestart,
+    /// 넘겨받은 중이지만 부팅 때 읽어 둔 크기가 있다: 큰 화면을 바로 보이고 Enter 면 다시 켜서 곧장 늘린다
+    RestartSizes(u64, u64),
+    /// "곧장 늘리기"로 다시 켜진 부팅: 묻지 않고 시작 (다시 켜기 전에 이미 Enter 로 확인함)
+    StartNow,
     /// 퍼센트와 단계 이름 ("scan" "list" "format" "FAT" "dirs" "copy" "verify" "mbr" "done")
     Progress(u8, &'a str),
     /// 지금 처리하는 파일: 몇 번째, 모두 몇 개, 경로
@@ -197,6 +201,10 @@ pub trait ToolWin {
     }
     /// 닫힌 뒤 "다음 부팅 한 번은 펌웨어 USB 로, 늘리기 창을 열기" 표시를 남기고 다시 시작해 달라는가
     fn wants_grow_boot(&self) -> bool {
+        false
+    }
+    /// 그 다시 시작 뒤에 묻지 않고 바로 늘리는가
+    fn grow_boot_starts(&self) -> bool {
         false
     }
     /// 지금은 닫을 수 없는 창인가 (단축키도 무시)
