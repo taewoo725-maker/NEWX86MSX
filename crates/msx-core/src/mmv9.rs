@@ -1,10 +1,11 @@
-// made in Kim.T.W. 수정일 : 2026-12-07
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! X86 Video 카트리지가 V9990(Gfx9000)에 영상을 내보내는 부분 (9.0.23 `mmv9.c`·`mmv9.h`). 실물 카트리지와 같은 규격: V9990 의 I/O 포트(60h~67h)로만 쓴다(레지스터·VRAM 모두 포트 쓰기).
 //!   OPEN 의 화면 번호: 13 = B2 384×240 16비트 색(32768색, 기본·빠름), 14 = B4 768×240 8비트 색(256색 직접색, 오차 확산).
 //!   순서: 소프트 리셋(67h=02h) → 해제(67h=01h, MCLK) → 레지스터(64h 번호|80h, 63h 값): R6 모드, R7=0, R8=C0h(화면 켬·커서 끔), R13 색 방식 →
 //!   프레임마다 줄별로 쓰기 주소(R0~R2)를 정하고 60h 로 줄 바이트를 씀. 끝낼 때 67h=02h(V9990 화면 꺼짐).
 
-use crate::mmbar::{self, BADGE_H, BADGE_W, BADGE_X, MMBAR_H, MMBAR_W, NONE, SIGN_H, SIGN_W, SIGN_X};
+use crate::mmbar;
+use crate::mmosd;
 use crate::mmplay::Mp4Engine;
 use crate::mp4conv::Duo;
 use crate::v9990::V9990;
@@ -90,9 +91,13 @@ pub fn start(v: &mut V9990<'_>, prev: &mut V9Prev, scr: i32) {
     reg(v, 8, 0xC0); // 화면 켬, 커서 끔
 }
 
-/// V9990 을 리셋 상태로 (그 화면 꺼짐)
+/// 화면을 끔: 소프트 리셋(레지스터 모두 0) 뒤 **해제까지**. 리셋에 걸린 채 두면 레지스터 읽기가 FFh·쓰기가 무시되어 영상 뒤에 프로그램의 V9990 검출(R#15 쓰고 읽기)이 실패함 (9.0.23 은 걸린 채 둠).
+/// 해제만으로는 "한 번 켰던 화면"(`shown`)이 남아 검은 V9990 화면이 계속 보이므로 함께 지움 — 프로그램이 다시 화면을 켜면 보임
 pub fn stop(v: &mut V9990<'_>) {
     v.write(7, 0x02);
+    v.write(7, 0x00);
+    v.disp_en = false;
+    v.shown = false;
 }
 
 // ---- 256색(GGGRRRBB) 오차 확산 (Floyd-Steinberg, 줄마다 방향 바꿈). 오차는 1/16 점 단위 정수 ----
@@ -188,78 +193,6 @@ pub fn diffuse8(src: &[u32], w: usize, h: usize, dst: &mut [u8], plain_top: usiz
     }
 }
 
-/// 글자 줄 바탕 초록 (0x00RRGGBB)
-const OVL_GREEN: u32 = 0x10_D040;
-
-/// 글자 줄(X86MV 가 보낸 4096바이트)을 RGB 위에: 위 24줄·아래 40줄, 가로 256칸을 `w` 폭으로 늘림, 색 0=검정 1=흰색
-fn ovl(rgb: &mut [u32], w: usize, ov: &[u8], bg: u32) {
-    for y in 0..BH {
-        let blk: i32 = if y < 24 {
-            (y >> 3) as i32
-        } else if y >= BH - 40 {
-            3 + ((y - (BH - 40)) >> 3) as i32
-        } else {
-            -1
-        };
-        if blk < 0 {
-            continue;
-        }
-        let row = &mut rgb[y * w..y * w + w];
-        for (x, p) in row.iter_mut().enumerate() {
-            let sx = x * 256 / w;
-            let ix = blk as usize * 256 + (sx >> 3) * 8 + (y & 7);
-            let cb = ov[2048 + ix];
-            let on = (ov[ix] >> (7 - (sx & 7))) & 1;
-            let lit = if on != 0 { cb >> 4 } else { cb & 15 };
-            *p = if lit != 0 { OVL_GREEN } else { bg };
-        }
-    }
-}
-
-/// 파란 표시줄: mmbar 의 칸 역할(어둠·밝음·막대·글자)을 RGB 로
-const BAR_RGB: [u32; 4] = [0x00_0000, 0xFF_FFFF, 0x28_50D8, 0xFF_FFFF];
-
-fn paint_bar(rgb: &mut [u32], w: usize, st: &mmbar::BarState) {
-    let mut roles: mmbar::Roles = [[0; MMBAR_W]; MMBAR_H];
-    mmbar::render(st, &mut roles);
-    for j in 0..MMBAR_H {
-        let row = &mut rgb[(BH - MMBAR_H + j) * w..(BH - MMBAR_H + j) * w + w];
-        for (x, p) in row.iter_mut().enumerate() {
-            *p = BAR_RGB[usize::from(roles[j][x * MMBAR_W / w] & 3)];
-        }
-    }
-}
-
-/// 이름표(글자 줄 아래 28줄째)와 일시정지 큰 표시(가운데)
-fn paint_overlay(rgb: &mut [u32], w: usize, scr: i32, st: &mmbar::BarState, with_badge: bool) {
-    if with_badge {
-        let mut badge: mmbar::Badge = [[0; BADGE_W]; BADGE_H];
-        mmbar::badge(scr, &mut badge);
-        for j in 0..BADGE_H {
-            for x in BADGE_X * w / 256..(BADGE_X + BADGE_W) * w / 256 {
-                let i = (x * 256 / w) as i32 - BADGE_X as i32;
-                if i < 0 || i >= BADGE_W as i32 || badge[j][i as usize] == NONE {
-                    continue;
-                }
-                rgb[(28 + j) * w + x] = BAR_RGB[usize::from(badge[j][i as usize] & 3)];
-            }
-        }
-    }
-    if st.paused {
-        let mut sign: mmbar::Sign = [[0; SIGN_W]; SIGN_H];
-        mmbar::sign(&mut sign);
-        for j in 0..SIGN_H {
-            for x in SIGN_X * w / 256..(SIGN_X + SIGN_W) * w / 256 {
-                let i = (x * 256 / w) as i32 - SIGN_X as i32;
-                if i < 0 || i >= SIGN_W as i32 || sign[j][i as usize] == NONE {
-                    continue;
-                }
-                rgb[(BH / 2 - 20 + j) * w + x] = BAR_RGB[usize::from(sign[j][i as usize] & 3)];
-            }
-        }
-    }
-}
-
 /// 마지막 해독 그림(+ 글자 줄 `ov`·파란 표시줄 `bar`)을 V9990 VRAM 에 (9.0.23 `mmv9_frame_bar`). `bg` = 영상 둘레 띠·글자 줄 바탕 색 0x00RRGGBB(MSX 테두리 색)
 #[allow(clippy::too_many_arguments)] // 9.0.23 `mmv9_frame_bar` 의 인자에 작업 메모리·엔진·테두리 색을 더함
 pub fn frame_bar(v: &mut V9990<'_>, m: &mut V9Mem<'_>, prev: &mut V9Prev, scr: i32, ov: Option<&[u8]>, bar: Option<&mmbar::BarState>, eng: &dyn Mp4Engine, bg: u32, par: Option<&dyn Duo>) {
@@ -267,15 +200,7 @@ pub fn frame_bar(v: &mut V9990<'_>, m: &mut V9Mem<'_>, prev: &mut V9Prev, scr: i
     if !eng.rgb32_par(msx_simd::as_rgb32_mut(m.rgb), w as i32, BH as i32, w, scr == B2_16, Rgb32::new(bg), par) {
         return;
     }
-    if let (Some(o), None) = (ov, bar) {
-        ovl(m.rgb, w, o, bg); // 파란 표시줄이 있으면 옛 초록 글자 줄은 안 얹음
-    }
-    if let (Some(_), Some(b)) = (ov, bar) {
-        paint_bar(m.rgb, w, b);
-    }
-    if let Some(b) = bar {
-        paint_overlay(m.rgb, w, scr, b, ov.is_some()); // 글자 줄이 켜졌을 때만 (꺼지면 영상을 가리지 않음)
-    }
+    mmosd::paint(m.rgb, w, BH, ov, bar, Some(scr), bg); // 글자 줄·표시줄·이름표·일시정지 표시 (그리기는 `mmosd` — 240 줄이면 옛 그리기와 바이트까지 같음)
     let use_diffuse = scr == B4_256;
     if use_diffuse {
         let n = w * BH;

@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-16
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! 화면 배치·그리기 — 9.0.23 `kernel/fe.c` 와 같은 규칙 (S1a).
 //!
 //! - 틀은 늘 256×212 점. 192줄 화면은 틀 가운데(위아래 10줄 = 테두리색).
@@ -19,9 +19,13 @@
 //! - UI-3 화면 확대 나눠 하기(9.0.23 8.0.23 `PRES_NCHUNK` 다중 CPU): 줄을 6 조각으로 나눠 일꾼 코어와 함께 그린다([`Par`]).
 //!   조각이 서로 다른 줄 범위(뒷버퍼·그림자)만 만지므로 혼자 그릴 때와 결과가 같다. 에뮬레이션 그림은 혼자(9.0.23 도 같음).
 //!
+//! - 카트리지 자체 화면(OPEN P4 = 15, `msx_core::mmcart`): 카트리지가 자기 RGB 버퍼에 그린 영상을 [`Screen::present_cart`] 가 그림 칸에 늘려 올린다(`seq` 가 바뀐 때만, 줄 띠는 [`Par`] 와 나눔).
+//!   켜져 있는 동안은 MSX 그리기를 건너뛰고(위아래 여백 없이 V9990 만 보일 때와 같은 배치, 바깥 띠 검정), 꺼지면 [`Screen::set_cart`] 가 MSX 화면을 통째로 다시 그리게 한다.
+//!
 //! 옆 패널 상태 아이콘은 [`crate::status`].
 
 use crate::fx::{self, Emu, Fx, Geom, Pix, Video};
+use msx_core::msx::CartView;
 use msx_core::v9990::{self, V9990};
 use msx_core::vdp::{self, VDP_H, VDP_W, Vdp};
 
@@ -114,6 +118,8 @@ pub struct Screen {
     shadow_eo: [bool; VDP_H],
     shadow_bd: [u8; VDP_H],
     margin_bd: i16,
+    /// 여백을 검정으로 (동영상이 보이는 동안: 위·아래 검은 띠와 같은 색)
+    black_border: bool,
     /// 여백을 통째로 다시 칠한 횟수 (옆 패널 아이콘이 다시 그려야 할 때를 안다)
     margin_epoch: u32,
     force: bool,
@@ -121,6 +127,10 @@ pub struct Screen {
     over_on: u8,
     /// 지금 V9990 화면을 보이는 중 (9.0.23 `vsrc_cur == VSRC_V9990`)
     pub v9_on: bool,
+    /// 지금 카트리지 자체 화면을 보이는 중 ([`Screen::present_cart`])
+    pub cart_on: bool,
+    /// 마지막으로 그린 자체 화면의 `seq` (없으면 아직 안 그림)
+    cart_seq: Option<u32>,
     /// 9.0.23 `vcomp`: 0 하나만 보임, 1 겹치기 (V9990 을 MSX 위에 50 %), 2 나란히 (왼쪽 MSX · 오른쪽 V9990), 3 Video9000 겹치기 (투명 색 점만 MSX)
     pub vcomp: u8,
     /// 뒤 버퍼에 Video9000 겹치기의 V9990 점이 얹혀 있음
@@ -521,10 +531,13 @@ impl Screen {
             shadow_eo: [false; VDP_H],
             shadow_bd: [0; VDP_H],
             margin_bd: -1,
+            black_border: false,
             margin_epoch: 0,
             force: true,
             over_on: 0,
             v9_on: false,
+            cart_on: false,
+            cart_seq: None,
             vcomp: 0,
             v9_over: false,
             v9x: 0,
@@ -584,7 +597,9 @@ impl Screen {
         if margin * 2 + FRAME_LINES > h {
             margin = 0;
         }
-        if self.v9_on && self.vcomp == 0 {
+        // 자체 화면이 켜져 있으면 Gfx9000 겹치기·나란히 배치(`vcomp`)는 무시 (자체 화면은 늘 그림 칸 하나)
+        let vcomp = if self.cart_on { 0 } else { self.vcomp };
+        if (self.v9_on || self.cart_on) && vcomp == 0 {
             margin = 0; // 9.0.23 8.0.133: V9990 만 보일 때는 위아래 여백 없이 화면 높이 전부
         }
         let mut out_h = h - 2 * margin;
@@ -605,7 +620,7 @@ impl Screen {
         if out_h < FRAME_LINES {
             out_h = FRAME_LINES;
         }
-        if self.vcomp == 2 {
+        if vcomp == 2 {
             // 나란히 — 왼쪽 반 = MSX, 오른쪽 반 = V9990. 각 그림은 반쪽 폭에 비율을 지켜 맞춤
             let half = w / 2;
             if out_w > half {
@@ -644,7 +659,7 @@ impl Screen {
     /// 9.0.23 `msx_pic_bottom`: 아래 아이콘 기준선 = MSX 그림 아래 끝 (192줄이면 위아래 테두리 안쪽)
     pub fn pic_bottom(&self) -> u32 {
         let mut b = self.y0 + self.out_h;
-        if !self.v9_on && self.disp_lines != 0 && self.voff + self.disp_lines <= FRAME_LINES {
+        if !self.v9_on && !self.cart_on && self.disp_lines != 0 && self.voff + self.disp_lines <= FRAME_LINES {
             let e = self.row_y[(self.voff + self.disp_lines) as usize];
             if e > self.y0 && e < b {
                 b = e;
@@ -681,7 +696,7 @@ impl Screen {
 
     /// MSX 색 `c` 로 칠하기 (9.0.23 `fill_msx`). 화면 밖은 자름.
     fn fill(&self, back: &mut [u32], x: u32, y: u32, w: u32, h: u32, c: u8) {
-        let px = self.pal32[usize::from(c & 15)];
+        let px = if self.black_border { 0 } else { self.pal32[usize::from(c & 15)] };
         let x1 = (x + w).min(self.w);
         let y1 = (y + h).min(self.h);
         for yy in y..y1 {
@@ -731,7 +746,7 @@ impl Screen {
         self.shadow_bd = v.line_bd;
         self.fill_side_margins(back, v);
         let dl = self.disp_lines as usize;
-        let (tb, bb) = if self.v9_on {
+        let (tb, bb) = if self.v9_on || self.cart_on {
             (bd, bd)
         } else {
             (v.line_bd[0], v.line_bd[if dl > 0 { dl - 1 } else { 0 }])
@@ -749,7 +764,7 @@ impl Screen {
                 bb,
             );
         }
-        if self.voff > 0 && !self.v9_on {
+        if self.voff > 0 && !self.v9_on && !self.cart_on {
             let v0 = self.voff as usize;
             self.fill(
                 back,
@@ -800,7 +815,7 @@ impl Screen {
                 }
                 v.line_bd[i]
             };
-            let px = self.pal32[usize::from(c & 15)];
+            let px = if self.black_border { 0 } else { self.pal32[usize::from(c & 15)] };
             let row = (y * self.w) as usize;
             // 그림 칸 가운데(위·아래 여백 줄은 그림 칸 폭도 칠해 줘야 하지만 아이콘은 옆 여백만 쓴다)
             for (a, b) in [(rx0, rx1.min(pic0)), (rx0.max(pic1), rx1)] {
@@ -837,6 +852,7 @@ impl Screen {
         let (top, bottom) = (self.row_y[0], self.row_y[FRAME_LINES as usize]);
         if mode == 0
             || self.v9_on
+            || self.cart_on
             || self.vcomp != 0
             || sw == 0
             || sh == 0
@@ -894,7 +910,16 @@ impl Screen {
     /// 화면 밖에서 다른 글자가 덮어썼다(메뉴 등) — 다음 `present` 에서 여백까지 전부 다시 그린다.
     pub fn invalidate(&mut self) {
         self.force = true;
+        self.cart_seq = None;
         self.margin_bd = -1;
+    }
+
+    /// 여백(좌우·위아래)을 테두리색 대신 검정으로 칠할지. 바뀌면 여백을 다시 그림
+    pub fn set_black_border(&mut self, on: bool) {
+        if self.black_border != on {
+            self.black_border = on;
+            self.margin_bd = -1;
+        }
     }
 
     /// 여백만 다시 그리게 한다 (옆 패널 아이콘이 바뀌었을 때 — 9.0.23 `margin_bd = -1`). 그림 칸은 바뀐 줄만.
@@ -971,6 +996,11 @@ impl Screen {
         crate::damage::touched(back); // 뒤 버퍼의 창 위에 덮어 그림
         if back.len() < (self.w * self.h) as usize {
             return d;
+        }
+        // MSX(또는 V9990)를 그리면 뒤 버퍼의 영상 자리가 덮이므로, 자체 화면은 다음에 같은 장이어도 다시 올려야 함 (창·메뉴를 연 뒤 일시정지 중일 때)
+        self.cart_seq = None;
+        if self.cart_on {
+            self.set_cart(false);
         }
         // 9.0.23 5.2.19 화면 출력 층 (`present_impl` + `msx_vsrc_pick`): 화면 소스 자동이면 V9990 이 화면을 내보낼 때 V9990, 아니면 MSX(VDP).
         // V9990 을 고르면 꽂혀 있는 동안 늘 V9990 (표시가 꺼져 있으면 검은 화면). 겹치기·나란히는 Gfx9000 이 꽂혀 있을 때만 (아니면 MSX)
@@ -1125,7 +1155,7 @@ impl Screen {
         if !d.any() {
             return None;
         }
-        let x1 = if self.vcomp == 2 {
+        let x1 = if self.vcomp == 2 && !self.cart_on {
             (self.v9x + self.v9w).max(self.x0 + self.out_w)
         } else {
             self.x0 + self.out_w
@@ -1361,6 +1391,115 @@ impl Screen {
             }
         }
         d.add_rows(from as u32, to as u32);
+    }
+
+    /// 카트리지 자체 화면을 켜거나 끈다. 바뀌면 배치(위아래 여백 없음)를 다시 잡고 다음 그리기에서 여백까지 전부 다시 그린다 (끌 때는 MSX 화면이 통째로 다시 나옴)
+    pub fn set_cart(&mut self, on: bool) {
+        if self.cart_on != on {
+            self.cart_on = on;
+            let dl = self.disp_lines;
+            self.layout(dl);
+            self.force = true;
+            self.margin_bd = -1;
+            self.cart_seq = None;
+            self.v9_over = false;
+        }
+    }
+
+    /// 카트리지 자체 화면을 그림 칸(`out_w`×`out_h`, 위아래 여백 없음)에 늘려 올린다. MSX 는 그리지 않는다(`v` 는 여백 칠하기용). 새 장(`seq` 가 바뀜)이 아니고 다시 칠할 것도 없으면 아무것도 안 한다.
+    /// 줄 띠를 `par` 의 일꾼 코어와 나눈다 (결과는 혼자 할 때와 같음). 화면 조절·모니터 종류(`tint`)는 V9990 길과 같이 적용
+    pub fn present_cart<P: Par>(&mut self, back: &mut [u32], v: &Vdp<'_>, cart: &CartView<'_>, par: &P) -> Dirty {
+        let mut d = Dirty::default();
+        crate::damage::touched(back); // 뒤 버퍼의 창 위에 덮어 그림
+        if back.len() < (self.w * self.h) as usize {
+            return d;
+        }
+        self.set_cart(true);
+        self.set_black_border(true); // 영상 바깥 띠는 검정 (설계 §9 ⑥)
+        if self.margin_bd != 1 {
+            self.draw_margins(back, v, 1);
+            d.full = true;
+        }
+        let (sw, sh) = (cart.w as usize, cart.h as usize);
+        let (vx0, vy0) = (self.x0 as usize, self.y0 as usize);
+        let (vw, vh) = (self.out_w as usize, self.out_h as usize);
+        let ok = (1..=1280).contains(&sw)
+            && sh >= 1
+            && cart.pix.len() >= sw * sh
+            && (1..=4096).contains(&vw)
+            && vh >= 1
+            && vx0 + vw <= self.w as usize
+            && vy0 + vh <= self.h as usize;
+        if !ok {
+            if self.force {
+                self.fill(back, self.x0, self.y0, self.out_w, self.out_h, 1);
+                d.add_rows(self.y0, self.y0 + self.out_h);
+                self.force = false;
+            }
+            return d;
+        }
+        if !self.force && !d.full && self.cart_seq == Some(cart.seq) {
+            return d; // 새 장이 아님: 손대지 않음
+        }
+        let mut xs = [0u16; 4096];
+        for (x, o) in xs[..vw].iter_mut().enumerate() {
+            *o = (x * sw / vw) as u16;
+        }
+        let xs = &xs[..vw];
+        let (tint_on, bgr, fx) = (self.fx.tint_on(), self.bgr, &self.fx);
+        let pix = &cart.pix[..sw * sh];
+        // 줄 띠: 일꾼 수만큼 (최대 4), 각 띠가 서로 다른 뒷버퍼 줄만 만짐
+        let stride = self.w as usize;
+        let nb = par.lanes().clamp(1, 4).min(vh);
+        let per = vh.div_ceil(nb);
+        struct Band<'a> {
+            y_first: usize,
+            rows: &'a mut [u32],
+        }
+        let region = &mut back[vy0 * stride..(vy0 + vh) * stride];
+        let mut bands: [Option<Band<'_>>; 4] = [None, None, None, None];
+        for (i, ch) in region.chunks_mut(per * stride).enumerate().take(4) {
+            bands[i] = Some(Band { y_first: i * per, rows: ch });
+        }
+        let mut list: [&mut Option<Band<'_>>; 4] = {
+            let [a, b, c, e] = &mut bands;
+            [a, b, c, e]
+        };
+        let items: &mut [&mut Option<Band<'_>>] = &mut list[..nb];
+        par.each(items, &|_, slot| {
+            let Some(b) = slot.as_mut() else { return };
+            let mut tmp = [0u32; 1280];
+            let nrows = b.rows.len() / stride;
+            let mut prev_sy = usize::MAX;
+            let mut prev_row = 0usize;
+            for r in 0..nrows {
+                let y = b.y_first + r;
+                let sy = (y * sh / vh).min(sh - 1);
+                let dst = r * stride + vx0;
+                if r > 0 && sy == prev_sy {
+                    b.rows.copy_within(prev_row..prev_row + vw, dst);
+                    continue;
+                }
+                let src = &pix[sy * sw..sy * sw + sw];
+                for (o, &c) in tmp[..sw].iter_mut().zip(src) {
+                    let mut c = c & 0x00FF_FFFF;
+                    if tint_on {
+                        let t = fx.tint([(c >> 16) as u8, (c >> 8) as u8, c as u8]);
+                        c = (u32::from(t[0]) << 16) | (u32::from(t[1]) << 8) | u32::from(t[2]);
+                    }
+                    *o = if bgr { c } else { ((c & 0xFF) << 16) | (c & 0xFF00) | (c >> 16) };
+                }
+                for (o, &sx) in b.rows[dst..dst + vw].iter_mut().zip(xs) {
+                    *o = tmp[usize::from(sx)];
+                }
+                prev_sy = sy;
+                prev_row = dst;
+            }
+        });
+        d.add_rows(vy0 as u32, (vy0 + vh) as u32);
+        self.cart_seq = Some(cart.seq);
+        self.force = false;
+        d
     }
 
     /// 9.0.23 `present_v9990_draw(mode)`: 출력 버퍼(640 × rows)를 그림 칸에 늘려 그림.

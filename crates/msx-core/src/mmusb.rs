@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-21
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! X86 Multimedia 의 USB 직접 접근 (9.0.23 `src/mmusb.c`·`mmusb.h`, 읽기 전용): 영상 포트 24h~27h 의 명령 20h~29h.
 //! USB 를 MSX-DOS 드라이브로 붙이지 않고, MSX 쪽 재생기(X86MP3·X86MV)가 카트리지에게 "USB 목록 → 폴더 목록 → 파일 열기·읽기"를 시킨다.
 //! 명령은 24h 에 쓰고, 인자는 26h 로 차례로(작은 바이트부터), 결과는 25h 에서 차례로 읽는다 ([`crate::mmvid`] 가 포트를 맡고 이 모듈을 부른다).
@@ -192,6 +192,10 @@ pub trait UsbHost {
     fn disk_find(&mut self, _drive: usize, _path: &[u8], _out: &mut [u8]) -> DiskFind {
         DiskFind::NotVhd
     }
+    /// MSX DOS 드라이브(`drive`, A: = 0) 안 `path` 의 긴 이름(UTF-8)을 `out` 에 (소리 쪽 07h → 08h·0Dh). `None` = DOS 드라이브가 아님, `Some(0)` = 긴 이름 없음. 기본: DOS 드라이브를 모름
+    fn disk_lfn(&mut self, _drive: usize, _path: &[u8], _out: &mut [u8]) -> Option<usize> {
+        None
+    }
 }
 
 /// [`UsbHost::disk_find`] 의 결과 (9.0.23 은 1·0·-1)
@@ -270,7 +274,16 @@ impl<H: UsbHost + ?Sized> crate::mvsnd::MvFile for UsbFile<'_, H> {
         let (n, f) = crate::mmfind::resolve(self.host, dos, out)?;
         (!f.is_dir).then_some((n, f.size))
     }
+    /// 긴 이름의 찾는 곳: 드라이브 글자가 붙은 경로이고 그 글자가 MSX DOS 드라이브면 **거기서만** 찾는다 — 못 찾거나 아직 읽지 못해도 USB 루트를 다시 보지 않고 길이 0.
+    /// 글자가 없거나 DOS 드라이브가 아니면 USB 루트 ([`crate::mmfind::resolve`])
     fn lfn(&mut self, dos: &[u8], out: &mut [u8]) -> Option<usize> {
+        // 드라이브 글자가 MSX DOS 드라이브면 거기서만 (USB 에서 같은 이름을 잘못 집지 않게)
+        if let [d, b':', ..] = dos
+            && d.is_ascii_alphabetic()
+            && let Some(n) = self.host.disk_lfn(usize::from(d.to_ascii_uppercase() - b'A'), dos, out)
+        {
+            return (n > 0).then_some(n);
+        }
         let mut p = [0u8; 1024];
         let (_, f) = crate::mmfind::resolve(self.host, dos, &mut p)?;
         if f.nlen == 0 || f.nlen > out.len() {
@@ -323,7 +336,7 @@ fn pass_filter(e: &UsbEnt, f: u8) -> bool {
     let n = &e.name[..];
     let audio = ext_is(n, "mp3") || ext_is(n, "wav") || ext_is(n, "flac");
     let mv2 = ext_is(n, "mv2");
-    let mp4 = ext_is(n, "mp4") || ext_is(n, "m4v") || ext_is(n, "mov") || ext_is(n, "avi");
+    let mp4 = ext_is(n, "mp4") || ext_is(n, "m4v") || ext_is(n, "mov") || ext_is(n, "avi") || ext_is(n, "mkv");
     let mvx = ext_is(n, "mv5") || ext_is(n, "mv8") || ext_is(n, "mvc");
     ((f & 1 != 0) && audio)
         || ((f & 2 != 0) && mv2)

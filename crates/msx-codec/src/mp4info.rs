@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-07
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! MP4/M4V/MOV 상자 구조만 읽어 길이·크기·코덱을 알아냄 (9.0.23 `mp4info.c`·`mp4info.h`). 해독은 안 한다.
 //! 표(stts·stsz 등)는 통째로 읽지 않고 머리만 읽으므로 몇 GB 파일도 빠르다. 파일은 [`Mp4Read`] 로만 접근한다.
 //! 9.0.23 과 같은 결과가 나오도록 C 의 검사·한계(상자 4096 개·깊이 6·잘린 파일 처리)를 그대로 따른다.
@@ -31,6 +31,10 @@ pub const MP4E_TOOLONG: u8 = 12;
 /// 파일 읽기: `off` 에서 `buf.len()` 바이트를 채운다. 성공하면 `true` (9.0.23 `Mp4Read` 가 0 을 돌려주는 것)
 pub trait Mp4Read {
     fn read(&mut self, off: u32, buf: &mut [u8]) -> bool;
+    /// 기다리지 않는 읽기: 끝났으면 `Some(성공)`, 아직이면 `None` (받아 두기는 걸어 둠 — 나중에 같은 읽기를 다시). 기본: 기다리는 읽기
+    fn read_nb(&mut self, off: u32, buf: &mut [u8]) -> Option<bool> {
+        Some(self.read(off, buf))
+    }
     /// 시계(ms). 없으면 `None` — 해독 시간 제한(`Player::frame` 의 `budget_ms`)이 꺼진다 (9.0.23 `mmusb_ms`)
     fn now_ms(&mut self) -> Option<u32> {
         None
@@ -63,6 +67,8 @@ pub struct Mp4Info {
     pub fragmented: u8,
     /// AVI 파일 (vcodec = MJPG)
     pub avi: u8,
+    /// MKV 파일 (위치 표 없이 재생하면서 블록을 걸어감, [`crate::mkv`])
+    pub mkv: u8,
     /// 진단: 마지막 최상위 상자 4글자, 최상위 상자 수, mvhd 시간 단위, 읽은 상자 수
     pub dbg_last: u32,
     pub dbg_top: u32,
@@ -452,7 +458,7 @@ impl Ctx<'_> {
     }
 }
 
-/// 이름이 `.mp4` `.m4v` `.mov` `.avi` 이면 `true` (9.0.23 `mp4_name_is`)
+/// 이름이 `.mp4` `.m4v` `.mov` `.avi` `.mkv` 이면 `true` (9.0.23 `mp4_name_is`)
 pub fn name_is(name: &[u8]) -> bool {
     let l = name.iter().position(|&c| c == 0).unwrap_or(name.len());
     if l < 5 || name[l - 4] != b'.' {
@@ -460,7 +466,7 @@ pub fn name_is(name: &[u8]) -> bool {
     }
     let u = |c: u8| c.to_ascii_uppercase();
     let (a, b, d) = (u(name[l - 3]), u(name[l - 2]), u(name[l - 1]));
-    (a == b'M' && b == b'P' && d == b'4') || (a == b'M' && b == b'4' && d == b'V') || (a == b'M' && b == b'O' && d == b'V') || (a == b'A' && b == b'V' && d == b'I')
+    (a == b'M' && b == b'P' && d == b'4') || (a == b'M' && b == b'4' && d == b'V') || (a == b'M' && b == b'O' && d == b'V') || (a == b'A' && b == b'V' && d == b'I') || (a == b'M' && b == b'K' && d == b'V')
 }
 
 /// 파일을 훑어 `out` 을 채운다. 성공 시 [`MP4E_NONE`], 아니면 오류 코드 (`out` 은 읽은 만큼 채워 둠) (9.0.23 `mp4_probe`)
@@ -493,6 +499,9 @@ pub fn probe(rd: &mut dyn Mp4Read, size: u32, out: &mut Mp4Info) -> u8 {
             return MP4E_VCODEC;
         }
         return MP4E_NONE;
+    }
+    if crate::mkv::is(rd, size) {
+        return probe_mkv(rd, size, out);
     }
     *out = Mp4Info::default();
     let mut c = Ctx {
@@ -567,6 +576,51 @@ pub fn probe(rd: &mut dyn Mp4Read, size: u32, out: &mut Mp4Info) -> u8 {
     if o.width == 0 || o.height == 0 || o.nframes == 0 {
         return MP4E_READ;
     }
+    MP4E_NONE
+}
+
+/// MKV: 머리만 읽음. 영상 샘플 수(`nframes`)는 길이와 프레임 길이로 어림
+fn probe_mkv(rd: &mut dyn Mp4Read, size: u32, out: &mut Mp4Info) -> u8 {
+    *out = Mp4Info::default();
+    let Some(h) = crate::mkv::head(rd, size) else { return MP4E_READ };
+    out.mkv = 1;
+    if h.video.num == 0 {
+        return MP4E_NOVIDEO;
+    }
+    out.vcodec = h.video.codec;
+    out.width = h.width.min(65535) as u16;
+    out.height = h.height.min(65535) as u16;
+    out.timescale = 1000;
+    out.dur_ms = h.dur_ms;
+    let ns = if h.video.frame_ns != 0 { h.video.frame_ns } else { 33_366_667 };
+    out.fps100 = (100_000_000_000 / ns).min(100_000) as u32;
+    out.nframes = (u64::from(h.dur_ms) * 1_000_000 / ns).clamp(1, u64::from(u32::MAX)) as u32;
+    if h.audio.num != 0 {
+        out.has_audio = 1;
+        out.acodec = h.audio.codec;
+        out.channels = h.channels.min(65535) as u16;
+        out.rate = h.rate;
+        out.a_timescale = h.rate;
+        out.ta_asc = h.audio.cp;
+        out.ta_asc_len = h.audio.cp_len;
+        if h.audio.codec == fourcc(b'm', b'p', b'4', b'a') {
+            out.aac_obj = 0x40;
+        }
+    }
+    if out.vcodec != fourcc(b'a', b'v', b'c', b'1') {
+        return MP4E_VCODEC;
+    }
+    if h.video.cp_len < 8 || out.width == 0 || out.height == 0 {
+        return MP4E_READ;
+    }
+    let mut a = [0u8; 4];
+    if !rd.read(h.video.cp, &mut a) {
+        return MP4E_READ;
+    }
+    out.avc_profile = a[1];
+    out.avc_level = a[3];
+    out.tb_avcc = h.video.cp;
+    out.tb_avcc_len = h.video.cp_len;
     MP4E_NONE
 }
 

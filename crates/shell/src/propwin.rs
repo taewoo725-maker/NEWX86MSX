@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-20
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! 속성 창 (F10 → 옵션 → 에뮬레이션·비디오·소리·출력 장치·MIDI, 도구 → 입력 장치, 옵션 → 네트워크) — 9.0.23 `kernel/fe.c` 의 `open_props`·`props_items`·
 //! `props_change` 와 설정 표 `fe_opts[]` 의 속성 창 줄(`prop` 번호) 가운데 R 에 기능이 있는 것만, 9.0.23 탭·줄 차례대로.
 //!
@@ -162,6 +162,10 @@ pub struct Props {
     pub v9990: bool,
     /// VDP 종류 설정 (`VdpKind`: 0 자동 · 1 V9968 · 2 기종 VDP) — 바꾸면 기종을 다시 시작
     pub vdp_kind: u8,
+    /// V9968 고속 스위치 (`V9968Fast`, 기본 켬) — 실제 VDP 가 V9968 일 때만 줄이 보임, 다시 시작 없이 바로
+    pub v9968_fast: bool,
+    /// 동영상: 화질 보정
+    pub vid_sharp: bool,
     /// 기종 원래 VDP (0 TMS9918 · 1 V9938 · 2 V9958 · 3 V9968) — "기종 VDP" 칩에 이름을 보임
     pub vdp_own: u8,
     /// 소리 탭의 칸들 (부르는 쪽이 [`sndsw::view`] 로 채움)
@@ -315,7 +319,10 @@ enum Row {
     VAspect,
     /// VDP 종류: 자동 · V9968 · 기종 VDP (바꾸면 기종 다시 시작)
     VVdp,
-    VVsrc,
+    /// V9968 고속 on/off (VDP 종류 바로 옆, [`fast_shown`] 일 때만)
+    VFast,
+    /// 동영상 칸: 화질 보정
+    VSharp,
     VdpTiming,
     /// 화면 저장·녹화에 담을 것
     ShotArea,
@@ -617,6 +624,8 @@ fn is_switch(r: Row) -> bool {
             | Row::BootCtrl
             | Row::DiskAccel
             | Row::FwSwitch
+            | Row::VFast
+            | Row::VSharp
             | Row::SprShow
             | Row::SprNoLimit
             | Row::Stereo
@@ -735,21 +744,40 @@ fn grp_help() -> &'static str {
     )
 }
 
-/// 화면 소스 가짓수: Gfx9000 이 없으면 자동·본체 VDP 둘, 있으면 V9990·겹치기·나란히까지
-fn vsrc_count(p: &Props) -> u8 {
-    if p.v9990 { crate::fx::VSRC_N } else { 2 }
-}
-
-/// 창에 켜 보일 화면 소스. 꽂혀 있지 않은 것이 저장돼 있으면 "자동" (저장 값은 두어 다시 꽂으면 돌아옴)
-fn vsrc_shown(p: &Props) -> u8 {
-    if p.vid.vsrc < vsrc_count(p) {
-        p.vid.vsrc
+/// "기종 VDP" 칩의 글: 기종이 쓰는 VDP 이름을 괄호로
+/// VDP 종류 칸: "자동" · "기종 VDP" · "V9968" (2026-12-22 마스터님 "현재 기종의 vdp, v9968", 뒤에 자동 칸은 "있는것이 더 이뻐").
+/// 기종 원래 VDP 가 V9968 이면 "기종 VDP" 칸은 "V9968" 과 같아 숨김. 돌려주는 것: (이름, 설정 값, 칸 수)
+pub(crate) fn vdp_chips(own: u8) -> ([&'static str; 3], [u8; 3], usize) {
+    let auto = tr(S::VsrcAuto);
+    if own == 3 {
+        ([auto, "V9968", ""], [0, 1, 0], 2)
     } else {
-        0
+        ([auto, vdp_machine_label(own), "V9968"], [0, 2, 1], 3)
     }
 }
 
-/// "기종 VDP" 칩의 글: 기종이 쓰는 VDP 이름을 괄호로
+/// 켜져 보일 칸 번호
+pub(crate) fn vdp_shown(p: &Props) -> u8 {
+    let (_, vals, n) = vdp_chips(p.vdp_own);
+    let kind = if p.vdp_own == 3 && p.vdp_kind == 2 { 1 } else { p.vdp_kind };
+    vals[..n].iter().position(|&v| v == kind).unwrap_or(0) as u8
+}
+
+/// 칸 `k` 의 설정 값
+pub(crate) fn vdp_pick(p: &Props, k: u8) -> u8 {
+    let (_, vals, n) = vdp_chips(p.vdp_own);
+    vals[usize::from(k).min(n - 1)]
+}
+
+/// 고른 VDP 종류가 실제로 V9968 인가 (자동 = 기종 VDP 가 TMS 계열이 아니면 V9968)
+pub(crate) fn fast_shown(p: &Props) -> bool {
+    match p.vdp_kind {
+        1 => true,
+        0 => p.vdp_own != 0,
+        _ => p.vdp_own == 3,
+    }
+}
+
 pub(crate) fn vdp_machine_label(own: u8) -> &'static str {
     let o = usize::from(own.min(3));
     [
@@ -758,11 +786,6 @@ pub(crate) fn vdp_machine_label(own: u8) -> &'static str {
         l3("기종 VDP (V9958)", "Machine VDP (V9958)", "機種のVDP (V9958)"),
         l3("기종 VDP (V9968)", "Machine VDP (V9968)", "機種のVDP (V9968)"),
     ][o]
-}
-
-/// VDP 종류 칩 셋의 글 (자동 · V9968 · 기종 VDP)
-pub(crate) fn vdp_labels(own: u8) -> [&'static str; 3] {
-    [tr(S::VsrcAuto), "V9968", vdp_machine_label(own)]
 }
 
 /// 탭의 줄들 (9.0.23 `props_items` 차례, R 에 없는 줄은 뺌)
@@ -802,8 +825,9 @@ fn rows(t: Tab, p: &Props) -> Rows {
             .for_each(&mut add);
         }
         // 화면에 해당하는 것은 화면 묶음에: 화면 탭 = 화면 출력·조정·VDP, 효과 탭 = 효과·스프라이트
-        self::Tab::Video => [T, VAspect, VVdp, VVsrc, VdpTiming, ShotArea]
+        self::Tab::Video => [T, VAspect, VVdp, VFast, VSharp, VdpTiming, ShotArea]
             .into_iter()
+            .filter(|&r| r != VFast || fast_shown(p))
             .for_each(&mut add),
         self::Tab::Effects => [
             T, VMonitor, VMonEmu, VGamma, VBright, VContrast, VSatur, VReset, VScan, VBlur, VGlow,
@@ -1649,8 +1673,7 @@ impl PropWin {
             HitAct::Video { i, k } => {
                 match rows(self.tab, p).as_slice().get(usize::from(i)) {
                     Some(Row::VAspect) => p.vid.aspect = k.min(2),
-                    Some(Row::VVdp) => p.vdp_kind = k.min(2),
-                    Some(Row::VVsrc) => p.vid.vsrc = k.min(vsrc_count(p) - 1),
+                    Some(Row::VVdp) => p.vdp_kind = vdp_pick(p, k),
                     Some(Row::ShotArea) => p.shot_full = k == 0,
                     Some(Row::VMonitor) => p.vid.monitor = k & 3,
                     Some(Row::Icons) => {
@@ -1806,6 +1829,7 @@ impl PropWin {
             Row::R800 => return l3("R800 속도", "R800 speed", "R800 速度"),
             Row::Quality => return l3("품질", "Quality", "品質"),
             Row::ShotArea => return l3("화면 저장 · 녹화에 담을 것", "Screenshot & video area", "画面保存・録画の範囲"),
+            Row::VSharp => return l3("화질 보정 (선명도·색)", "Picture correction", "画質補正 (鮮明さ・色)"),
             Row::OutJack(0) => {
                 return l3("MSX-MIDI", "MSX-MIDI", "MSX-MIDI");
             }
@@ -1826,7 +1850,8 @@ impl PropWin {
             Row::DiskAccel => S::PrDiskAccel,
             Row::VAspect => S::FxAspect,
             Row::VVdp => S::VdpKind,
-            Row::VVsrc => S::Vsrc,
+            Row::VFast => S::VdpFast,
+            Row::VSharp => S::VdpFast, // 위에서 먼저 돌려줌
             Row::VdpTiming => S::PrVdpTiming,
             Row::ShotArea => S::PrVdpTiming, // 위에서 먼저 돌려줌
             Row::VMonitor => S::FxMonitor,
@@ -2029,21 +2054,14 @@ impl PropWin {
             Row::AutoCtrl => b.write_str(tr(on_off(p.auto_ctrl))),
             Row::BootCtrl => b.write_str(tr(on_off(p.boot_ctrl))),
             Row::DiskAccel => b.write_str(tr(on_off(p.disk_accel))),
+            Row::VFast => b.write_str(tr(on_off(p.v9968_fast))),
+            Row::VSharp => b.write_str(tr(on_off(p.vid_sharp))),
             Row::Resume1 => b.write_str(tr(on_off(p.resume1))),
             Row::Resume2 => b.write_str(tr(on_off(p.resume2))),
             Row::VAspect => b
                 .write_str(tr([S::FxAspectSq, S::FxAspectTv, S::FxAspectFull]
                     [usize::from(p.vid.aspect.min(2))])),
-            Row::VVdp => b.write_str(vdp_labels(p.vdp_own)[usize::from(p.vdp_kind.min(2))]),
-            Row::VVsrc => b.write_str(
-                [
-                    tr(S::VsrcAuto),
-                    "MSX (VDP)",
-                    "V9990 (Gfx9000)",
-                    tr(S::VsrcBlend),
-                    tr(S::VsrcSide),
-                ][usize::from(vsrc_shown(p))],
-            ),
+            Row::VVdp => b.write_str(vdp_chips(p.vdp_own).0[usize::from(vdp_shown(p))]),
             Row::VMonitor => b.write_str(
                 [
                     tr(S::FxMonColor),
@@ -2546,6 +2564,8 @@ impl PropWin {
             Row::AutoCtrl => p.auto_ctrl = !p.auto_ctrl,
             Row::BootCtrl => p.boot_ctrl = !p.boot_ctrl,
             Row::DiskAccel => p.disk_accel = !p.disk_accel,
+            Row::VFast => p.v9968_fast = !p.v9968_fast,
+            Row::VSharp => p.vid_sharp = !p.vid_sharp,
             Row::VdpTiming => p.vdp_timing = !p.vdp_timing,
             Row::SprShow => p.spr_hide = !p.spr_hide,
             Row::SprNoLimit => p.spr_nolimit = !p.spr_nolimit,
@@ -2766,8 +2786,7 @@ impl PropWin {
                 return PropEvent::MidiFx;
             }
             Row::VAspect => p.vid.aspect = cyc(p.vid.aspect, 3),
-            Row::VVdp => p.vdp_kind = cyc(p.vdp_kind.min(2), 3),
-            Row::VVsrc => p.vid.vsrc = cyc(vsrc_shown(p), vsrc_count(p)),
+            Row::VVdp => p.vdp_kind = vdp_pick(p, cyc(vdp_shown(p), vdp_chips(p.vdp_own).2 as u8)),
             Row::ShotArea => p.shot_full = !p.shot_full,
             Row::VMonitor => p.vid.monitor = cyc(p.vid.monitor, 4),
             Row::VMonEmu => p.vid.mon_emu = cyc(p.vid.mon_emu, crate::fx::MON_EMU_N),
@@ -4795,6 +4814,8 @@ impl PropWin {
             Row::AutoCtrl => (Kind::Toggle(p.auto_ctrl), ""),
             Row::BootCtrl => (Kind::Toggle(p.boot_ctrl), ""),
             Row::DiskAccel => (Kind::Toggle(p.disk_accel), ""),
+            Row::VFast => (Kind::Toggle(p.v9968_fast), ""),
+            Row::VSharp => (Kind::Toggle(p.vid_sharp), ""),
             Row::Resume1 => (Kind::Toggle(p.resume1), ""),
             Row::Resume2 => (Kind::Toggle(p.resume2), ""),
             Row::FxOn => (Kind::Toggle(p.fx.on), ""),

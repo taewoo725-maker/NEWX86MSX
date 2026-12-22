@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-09
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! 가상 하드 — USB 폴더를 FAT12·FAT16 하드 디스크(MBR + 파티션 하나)로 보이게 한다 (9.0.23 `kernel\vfat.c`·`vfat.h`, `msxfat.c` 의 `mf_make83`).
 //!
 //! 이미지 파일을 만들지 않는다. 마운트할 때 폴더를 훑어 부트 섹터·FAT·디렉터리를 메모리에 만들고, 파일 내용 섹터는 읽을 때마다
@@ -2019,7 +2019,32 @@ impl<'a> Vf<'a> {
 
     /// DOS 짧은 경로의 파일 → 호스트 전체 경로·크기 (X86MV 소리 파일 재생). 찾으면 경로 길이
     pub fn find_file(&self, path: &[u8], out: &mut [u8]) -> Option<(usize, u32)> {
-        if !self.mounted || out.len() < 2 {
+        if out.len() < 2 {
+            return None;
+        }
+        let Node::File(i) = self.locate(path)? else { return None };
+        let mut p = Path::new();
+        self.file_path(i, &mut p);
+        let n = p.n.min(out.len() - 1);
+        out[..n].copy_from_slice(&p.b[..n]);
+        out[n] = 0;
+        Some((n, self.a.files[i].size))
+    }
+
+    /// DOS 짧은 경로의 파일·폴더 → 호스트의 이름(긴 이름, UTF-8)을 `out` 에. 못 찾거나 `out` 이 작으면 `None`
+    pub fn long_name(&self, path: &[u8], out: &mut [u8]) -> Option<usize> {
+        let off = match self.locate(path)? {
+            Node::File(i) => self.a.files[i].host,
+            Node::Dir(i) => self.a.dirs[i].host,
+        };
+        let name = self.host_name(off);
+        out.get_mut(..name.len())?.copy_from_slice(name);
+        Some(name.len())
+    }
+
+    /// DOS 짧은 경로가 가리키는 항목 (마지막 마디는 파일 먼저, 없으면 폴더)
+    fn locate(&self, path: &[u8]) -> Option<Node> {
+        if !self.mounted {
             return None;
         }
         let mut path = path;
@@ -2040,15 +2065,9 @@ impl<'a> Vf<'a> {
                 for i in 0..self.nfiles {
                     let f = &self.a.files[i];
                     if f.alive && f.parent as usize == cur && f.n83 == k {
-                        let mut p = Path::new();
-                        self.file_path(i, &mut p);
-                        let n = p.n.min(out.len() - 1);
-                        out[..n].copy_from_slice(&p.b[..n]);
-                        out[n] = 0;
-                        return Some((n, f.size));
+                        return Some(Node::File(i));
                     }
                 }
-                return None;
             }
             let mut dirhit: Option<usize> = None;
             for i in 1..self.ndirs {
@@ -2057,6 +2076,9 @@ impl<'a> Vf<'a> {
                     dirhit = Some(i);
                     break;
                 }
+            }
+            if e == path.len() {
+                return dirhit.map(Node::Dir);
             }
             cur = dirhit?;
             path = &path[e + 1..];
@@ -2068,6 +2090,12 @@ impl<'a> Vf<'a> {
             }
         }
     }
+}
+
+/// [`Vf::locate`] 가 찾은 것 (표의 번호)
+enum Node {
+    File(usize),
+    Dir(usize),
 }
 
 /// DOS 경로 한 마디 → 8.3 11 바이트 (대문자, 마지막 점 뒤가 확장자)

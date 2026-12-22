@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-09
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! 가상 하드 볼륨 묶음 — USB 폴더 여섯 개(C~H)를 [`crate::vfat::Vf`] 로 마운트해 두고 [`crate::vhd::VhdHost`] 로 내준다 (9.0.23 `fe_vhd.inc` 의
 //! `vhd_vol[]`·`vhd_mount_all`·`vhd_sync_all`·`vhd_unmount_all`·`vhd_sector`).
 //!
@@ -211,6 +211,11 @@ impl<'a> VhdVols<'a> {
     /// 가상 하드 `i` 안의 짧은 이름 경로의 파일 → 호스트 전체 경로·크기 (9.0.23 `vf_find_file(&vhd_vol[i], …)`, `vhd_dfind` 가 씀)
     pub fn find_in(&self, i: usize, path: &[u8], out: &mut [u8]) -> Option<(usize, u32)> {
         self.vf.get(i)?.find_file(path, out)
+    }
+
+    /// 가상 하드 `i` 안의 짧은 이름 경로(파일·폴더)의 긴 이름 (소리 쪽 긴 이름 조회)
+    pub fn long_name_in(&self, i: usize, path: &[u8], out: &mut [u8]) -> Option<usize> {
+        self.vf.get(i)?.long_name(path, out)
     }
 
     /// MSX-DOS2 방식(매퍼 RAM 필요)으로 올라올 볼륨이 마운트돼 있는가 (9.0.23 `dos2_needed` 의 폴더 쪽: DOS1 형식이 아니고 DOS1 모양 FAT12 도 아님)

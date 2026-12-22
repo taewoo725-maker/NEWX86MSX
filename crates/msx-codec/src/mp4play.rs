@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-21
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! MP4 재생기 (9.0.23 `mp4play.c` 의 영상 쪽): 표 읽기(샘플 크기·위치·시각·키프레임) → H.264 해독([`H264Dec`] 로 부름) → MSX 비트맵([`crate::mp4conv`]).
 //! 열기·찾기·프레임 고르기(1초 넘게 뒤처지면 키프레임으로 건너뜀, 최대 fps 제한)를 9.0.23 과 같은 규칙으로 옮겼다.
 //! H.264 해독기는 이 모듈이 모른다: Baseline 은 `h264bsd` 이식([`H264Dec`] 구현), Main/High 는 OpenH264 이식([`crate::oh264`])을 [`H264Dec`] 의 `open_oh` 계열 메서드로 부른다
@@ -7,16 +7,20 @@
 
 #![allow(clippy::needless_range_loop, clippy::manual_checked_ops)] // 9.0.23 C 의 반복 모양을 그대로 따름
 
+use crate::mkv;
 use crate::mp4conv::{Conv, Duo, Pic};
+use crate::hipic;
 use msx_types::Rgb32;
 use crate::mp4info::{self, MP4E_NONE, MP4E_PROFILE, MP4E_READ, MP4E_SCREEN, MP4E_TOOLONG, MP4E_VCODEC, Mp4Info, Mp4Read};
 
 /// 한 샘플 최대 크기 (8.0.140: 1080p 키프레임)
 pub const MAXSMP: u32 = 2 << 20;
-/// 고정 표 용량 (샘플 수)
-pub const MAXS: usize = 262_144;
+/// 고정 표 용량 (샘플 수). 30장/초로 9.7 시간 — 262,144 로는 3.5 시간짜리(379,184 장) 영상이 안 열렸음
+pub const MAXS: usize = 1 << 20;
 /// `decode_sample` 이 "읽기가 아직" 으로 돌려주는 값 (`soft_read` 가 켜졌을 때만)
 const SOFT_WAIT: i32 = -2;
+/// MKV: 그림 순서(B 프레임)를 풀어 해독 시각을 정할 때 앞을 내다보는 프레임 수
+const MKV_AHEAD: u32 = 24;
 
 /// 읽기 기억의 덩어리 크기·칸 수: 한 덩어리 32 KiB × 64칸 = 2 MiB (= [`MAXSMP`], 샘플 읽기 칸을 열기 동안 빌려 씀)
 pub const MEMO_CHUNK: usize = 32 << 10;
@@ -47,11 +51,11 @@ impl Default for Memo {
 }
 
 /// `inner` 읽기를 덩어리로 받아 `arena` 에 기억하며 답하는 읽기 (결과 바이트는 `inner` 를 곧장 부를 때와 같다)
-struct MemoRd<'a> {
-    inner: &'a mut dyn Mp4Read,
-    arena: &'a mut [u8],
-    memo: &'a mut Memo,
-    fsize: u32,
+pub(crate) struct MemoRd<'a> {
+    pub(crate) inner: &'a mut dyn Mp4Read,
+    pub(crate) arena: &'a mut [u8],
+    pub(crate) memo: &'a mut Memo,
+    pub(crate) fsize: u32,
 }
 
 impl Mp4Read for MemoRd<'_> {
@@ -264,6 +268,19 @@ pub struct Player<'a, D: H264Dec> {
     soft_read: bool,
     /// `open_memo` 가 여는 동안만 켬: 열기 끝의 "첫 키프레임을 해독해 보기"를 건너뜀 (해독은 썸네일의 `frame` 몫 — 샘플 읽기 칸을 기억 칸으로 빌려 쓰는 동안 샘플을 읽지 않으려고)
     light_open: bool,
+    /// MKV: 블록을 걸어가는 자리. `None` 이면 MKV 아님. 이때 `n` 은 시각까지 정해진 샘플 수, `mkv_raw` 는 표에 넣은 수
+    mkv: Option<mkv::Walker>,
+    mkv_head: mkv::Head,
+    mkv_raw: u32,
+    mkv_eof: bool,
+    /// 읽기가 늦어 아직 못 한 탐색(ms) — `frame` 이 마저 함
+    mkv_want: Option<u32>,
+    /// 일꾼에 맡긴 해독: 이 샘플 번호 앞까지만 해독 (읽어 둔 것이 거기까지). 보통은 끝없음
+    lim: u32,
+    /// 화질 보정([`hipic::enhance`])을 놓는 자리, 켬, 마지막 그림이 거기 있음
+    enh: Option<&'a mut [u8]>,
+    enh_on: bool,
+    enh_ok: bool,
 }
 
 impl<'a, D: H264Dec> Player<'a, D> {
@@ -303,8 +320,42 @@ impl<'a, D: H264Dec> Player<'a, D> {
             skip_nonref: false,
             pic_sample: 0,
             soft_read: false,
-            light_open: false,
+            light_open: false, mkv: None, mkv_head: mkv::Head::default(), mkv_raw: 0, mkv_eof: false, mkv_want: None, lim: u32::MAX,
+            enh: None,
+            enh_on: false,
+            enh_ok: false,
         }
+    }
+
+    /// 방금 나온 그림을 화질 보정 자리에 (꺼져 있거나 자리가 모자라면 안 함)
+    fn enhance_now(&mut self) {
+        let yuv: &[u8] = if self.mj { &*self.b.nal } else { self.dec.picture() };
+        let pic = Pic { yuv, mbw: self.mbw, mbh: self.mbh, cw: self.cw, ch: self.ch, cl: self.cl, ct: self.ct };
+        self.enh_ok = self.enh_on && self.enh.as_deref_mut().is_some_and(|e| hipic::enhance(&pic, e));
+    }
+
+    /// 화질 보정에 쓸 자리 (원본 그림 크기 이상이어야 보정됨)
+    pub fn set_enhance_buf(&mut self, buf: &'a mut [u8]) {
+        self.enh = Some(buf);
+    }
+
+    /// 화질 보정을 켜고 끔 (다음에 만드는 그림부터)
+    pub fn set_enhance(&mut self, on: bool) {
+        self.enh_on = on;
+    }
+
+    /// 마지막 그림을 원래 화질 그대로 `w`×`h` 점에 ([`hipic::scale_hi`] — MSX 그림 전체 자리)
+    pub fn hi_pic(&self, dst: &mut [u32], w: usize, h: usize) -> bool {
+        if !self.yuv_ok || self.cw == 0 || self.ch == 0 {
+            return false;
+        }
+        let yuv: &[u8] = match &self.enh {
+            Some(e) if self.enh_ok => e,
+            _ if self.mj => &*self.b.nal,
+            _ => self.dec.picture(),
+        };
+        let pic = Pic { yuv, mbw: self.mbw, mbh: self.mbh, cw: self.cw, ch: self.ch, cl: self.cl, ct: self.ct };
+        hipic::scale_hi(&pic, &self.conv.area(&pic), dst, w, h)
     }
 
     /// 빠른 화면 처리를 켜고 끔 (9.0.23 `mp4p_fast`)
@@ -349,7 +400,11 @@ impl<'a, D: H264Dec> Player<'a, D> {
         if !self.yuv_ok || self.cw == 0 || self.ch == 0 || dw < 2 || dh < 2 {
             return false;
         }
-        let yuv: &[u8] = if self.mj { &*self.b.nal } else { self.dec.picture() };
+        let yuv: &[u8] = match &self.enh {
+            Some(e) if self.enh_ok => e,
+            _ if self.mj => &*self.b.nal,
+            _ => self.dec.picture(),
+        };
         let pic = Pic { yuv, mbw: self.mbw, mbh: self.mbh, cw: self.cw, ch: self.ch, cl: self.cl, ct: self.ct };
         rgb32_pic_par(&pic, dst, dw as u32, dh as u32, stride, quick, fill, duo);
         true
@@ -765,6 +820,114 @@ impl<D: H264Dec> Player<'_, D> {
         MP4E_NONE
     }
 
+    /// MKV 열기: 머리를 다시 읽고 앞 샘플을 표에 넣음
+    fn mkv_start(&mut self, rd: &mut dyn Mp4Read) -> u8 {
+        let Some(h) = mkv::head(rd, self.fsize) else { return MP4E_READ };
+        self.mkv_head = h;
+        self.dur_ms = h.dur_ms;
+        self.mkv_reset(h.first);
+        self.mkv_fill(rd, 0);
+        if self.n == 0 && !self.light_open {
+            return MP4E_READ;
+        }
+        MP4E_NONE
+    }
+
+    /// 표를 비우고 `at`(Cluster)부터 다시
+    fn mkv_reset(&mut self, at: u32) {
+        self.mkv = Some(mkv::Walker::new(at, self.fsize, &self.mkv_head.video, self.mkv_head.scale));
+        self.n = 0;
+        self.mkv_raw = 0;
+        self.cur = 0;
+        self.mkv_eof = false;
+        self.mkv_want = None;
+    }
+
+    /// 표에 다 들어왔고 더 걸어갈 것이 없는가 (MKV 가 아니면 늘 참)
+    fn at_file_end(&self) -> bool {
+        self.mkv.is_none() || (self.mkv_eof && self.n == self.mkv_raw)
+    }
+
+    /// MKV: `cur` 뒤로 32 샘플 넘게, `until_ms` 까지 표를 채움. 한 번에 2048 블록까지 (남으면 다음 부름에)
+    fn mkv_fill(&mut self, rd: &mut dyn Mp4Read, until_ms: u32) {
+        let cap = self.b.off.len().min(self.b.size.len()).min(self.b.dts.len()) as u32;
+        let ahead = MKV_AHEAD.min(cap / 2);
+        for _ in 0..2048 {
+            // 뒤의 것을 충분히 본 샘플부터 해독 시각 확정: 남은 것 중 가장 이른 시각을 앞으로
+            while self.n < self.mkv_raw && (self.mkv_raw - self.n >= ahead || self.mkv_eof) {
+                let a = self.n as usize;
+                let end = (self.n + ahead.max(1)).min(self.mkv_raw) as usize;
+                let mut m = a;
+                for j in a + 1..end {
+                    if self.b.dts[j] < self.b.dts[m] {
+                        m = j;
+                    }
+                }
+                self.b.dts.swap(a, m);
+                self.n += 1;
+            }
+            if self.mkv_eof || (self.n > self.cur + 32 && self.b.dts[self.n as usize - 1] >= until_ms) {
+                return;
+            }
+            if self.mkv_raw >= cap {
+                self.mkv_compact();
+                if self.mkv_raw >= cap {
+                    return;
+                }
+            }
+            let Some(w) = self.mkv.as_mut() else { return };
+            match w.next(rd) {
+                mkv::Step::Frame(f) => {
+                    let i = self.mkv_raw as usize;
+                    if i == 0 && !f.key {
+                        continue; // 키 프레임부터
+                    }
+                    self.b.off[i] = f.off;
+                    self.b.size[i] = f.size;
+                    self.b.dts[i] = f.ms;
+                    let bit = 1u8 << (i & 7);
+                    if f.key {
+                        self.b.key[i >> 3] |= bit;
+                    } else {
+                        self.b.key[i >> 3] &= !bit;
+                    }
+                    self.mkv_raw += 1;
+                }
+                mkv::Step::End => self.mkv_eof = true,
+                mkv::Step::Wait => return,
+            }
+        }
+    }
+
+    /// 표가 찼을 때: 지금 자리 앞의 마지막 키 프레임보다 앞은 버림
+    fn mkv_compact(&mut self) {
+        let mut k = self.cur.min(self.n);
+        while k > 0 && !self.is_key(k) {
+            k -= 1;
+        }
+        if k == 0 {
+            k = self.cur.min(self.n);
+        }
+        if k == 0 {
+            return;
+        }
+        let (s, r) = (k as usize, self.mkv_raw as usize);
+        self.b.off.copy_within(s..r, 0);
+        self.b.size.copy_within(s..r, 0);
+        self.b.dts.copy_within(s..r, 0);
+        for i in 0..r - s {
+            let on = (self.b.key[(i + s) >> 3] >> ((i + s) & 7)) & 1;
+            self.b.key[i >> 3] = self.b.key[i >> 3] & !(1 << (i & 7)) | on << (i & 7);
+        }
+        self.mkv_raw -= k;
+        self.n -= k;
+        self.cur -= k;
+        self.pic_sample = self.pic_sample.saturating_sub(k);
+        if self.lim != u32::MAX {
+            self.lim = self.lim.saturating_sub(k);
+        }
+    }
+
     fn is_key(&self, i: u32) -> bool {
         (self.b.key[(i >> 3) as usize] >> (i & 7)) & 1 != 0
     }
@@ -956,7 +1119,7 @@ impl<D: H264Dec> Player<'_, D> {
         if self.mi.tb_avcc == 0 || self.mi.tb_avcc_len < 8 {
             return self.pwhy(3);
         }
-        let e = self.build_tables(rd);
+        let e = if self.mi.mkv != 0 { self.mkv_start(rd) } else { self.build_tables(rd) };
         if e != MP4E_NONE {
             self.reset_state();
             return e;
@@ -1167,10 +1330,12 @@ impl<D: H264Dec> Player<'_, D> {
         self.skipped = 0;
         self.mj = false;
         self.yuv_ok = false;
+        self.enh_ok = false;
         self.open = false;
         self.n = 0;
         self.cur = 0;
         self.have_pic = false;
+        self.mkv = None;
     }
 
     /// 닫기 (9.0.23 `mp4p_close`)
@@ -1183,9 +1348,44 @@ impl<D: H264Dec> Player<'_, D> {
     }
 
     /// `t_ms` 이하의 가장 가까운 키프레임으로 옮긴다. 그 시각(ms)을 돌려줌 (9.0.23 `mp4p_seek`)
-    pub fn seek(&mut self, _rd: &mut dyn Mp4Read, t_ms: u32) -> u32 {
+    pub fn seek(&mut self, rd: &mut dyn Mp4Read, t_ms: u32) -> u32 {
         if !self.open {
             return 0;
+        }
+        if self.mkv.is_some() {
+            // 표에 있는 범위 밖이면 그 근처 Cluster 부터 다시 채움
+            let inside = self.n != 0 && t_ms >= self.b.dts[0] && (t_ms < self.b.dts[self.n as usize - 1] || self.at_file_end());
+            if !inside {
+                let Some(at) = mkv::seek(rd, self.fsize, &self.mkv_head, t_ms) else {
+                    self.mkv_reset(self.mkv_head.first);
+                    self.mkv_want = Some(t_ms);
+                    self.have_pic = false;
+                    self.ended = false;
+                    if self.oh {
+                        self.oh_drain();
+                    }
+                    return t_ms;
+                };
+                self.mkv_reset(at);
+                for _ in 0..64 {
+                    self.cur = self.n.saturating_sub(1);
+                    self.mkv_fill(rd, t_ms);
+                    if self.mkv_eof || (self.n != 0 && self.b.dts[self.n as usize - 1] > t_ms) {
+                        break;
+                    }
+                }
+                self.cur = 0;
+            }
+            // 아직 거기까지 못 걸었으면(읽기가 덜 옴) 시각만 돌려주고 `frame` 이 이어서 채움
+            if self.n == 0 || (!self.at_file_end() && self.b.dts[self.n as usize - 1] < t_ms) {
+                self.cur = 0;
+                self.have_pic = false;
+                self.ended = false;
+                if self.oh {
+                    self.oh_drain();
+                }
+                return t_ms;
+            }
         }
         let mut i = 0;
         let mut k = 0;
@@ -1209,13 +1409,7 @@ impl<D: H264Dec> Player<'_, D> {
         self.frame_par(rd, t_ms, budget_ms, None)
     }
 
-    /// [`Player::frame`] 의 화면 변환(줄이기)을 일꾼과 함께 (`duo` 가 `None` 이면 혼자 — 결과는 같음)
-    pub fn frame_par(&mut self, rd: &mut dyn Mp4Read, t_ms: u32, budget_ms: u32, duo: Option<&dyn Duo>) -> i32 {
-        if !self.open {
-            return -1;
-        }
-        let t0 = rd.now_ms().unwrap_or(0);
-        let mut decoded = false;
+    fn catch_up(&mut self, t_ms: u32) {
         // 너무 뒤처지면(1초 넘게) 가장 가까운 키프레임으로 건너뜀
         if self.cur < self.n && t_ms > self.b.dts[self.cur as usize].wrapping_add(1000) {
             let mut k = self.cur;
@@ -1234,8 +1428,73 @@ impl<D: H264Dec> Player<'_, D> {
                 }
             }
         }
+    }
+
+    /// [`Player::frame`] 을 일꾼에 맡기기 앞서 이 코어가 할 일: `frame(t_ms)` 가 읽을 샘플의 (위치, 길이)를 `out` 에 담고 (개수, 샘플 끝 번호)를 돌려줌.
+    /// 합이 `room` 바이트를 넘지 않게. `index` 에는 샘플 번호. MKV 는 여기서 표를 채운다 (일꾼은 파일을 못 읽음)
+    pub fn upcoming(&mut self, rd: &mut dyn Mp4Read, t_ms: u32, out: &mut [(u32, u32)], index: &mut [u32], room: usize) -> (usize, u32) {
+        if !self.open {
+            return (0, 0);
+        }
+        if self.mkv.is_some() {
+            if let Some(want) = self.mkv_want {
+                let Some(at) = mkv::seek(rd, self.fsize, &self.mkv_head, want) else { return (0, 0) };
+                self.mkv_reset(at);
+            }
+            self.mkv_fill(rd, t_ms.saturating_add(2000));
+        }
+        self.catch_up(t_ms);
+        let (mut k, mut used, mut i) = (0usize, 0usize, self.cur);
+        while k < out.len() && i < self.n && self.b.dts[i as usize] <= t_ms.wrapping_add(self.lag_ms) {
+            let (off, sz) = (self.b.off[i as usize], self.b.size[i as usize]);
+            if sz != 0 && sz <= MAXSMP {
+                if used + sz as usize > room {
+                    break;
+                }
+                used += sz as usize;
+                out[k] = (off, sz);
+                index[k] = i;
+                k += 1;
+            }
+            i += 1;
+        }
+        (k, i)
+    }
+
+    /// 다음 `frame` 이 해독할 끝 샘플 번호 (`u32::MAX` = 제한 없음)
+    pub fn set_limit(&mut self, end: u32) {
+        self.lim = end;
+    }
+
+    /// 샘플이 없어도 `frame` 을 불러야 하는가: 아직 안 바꾼 그림이 있거나, 끝까지 해독하고 끝 처리(남은 그림·끝 표시)를 안 함
+    pub fn needs_frame(&self) -> bool {
+        self.open && (self.have_pic || (!self.ended && self.cur >= self.n && self.at_file_end()))
+    }
+
+    /// 파일을 못 읽음 = 끝 (이 코어가 대신 읽다가 실패했을 때)
+    pub fn fail_end(&mut self) {
+        self.cur = self.n;
+        self.mkv = None;
+        self.ended = true;
+    }
+
+    /// [`Player::frame`] 의 화면 변환(줄이기)을 일꾼과 함께 (`duo` 가 `None` 이면 혼자 — 결과는 같음)
+    pub fn frame_par(&mut self, rd: &mut dyn Mp4Read, t_ms: u32, budget_ms: u32, duo: Option<&dyn Duo>) -> i32 {
+        if !self.open {
+            return -1;
+        }
+        let t0 = rd.now_ms().unwrap_or(0);
+        let mut decoded = false;
+        if self.mkv.is_some() {
+            if let Some(want) = self.mkv_want {
+                let Some(at) = mkv::seek(rd, self.fsize, &self.mkv_head, want) else { return 0 };
+                self.mkv_reset(at);
+            }
+            self.mkv_fill(rd, t_ms.saturating_add(2000));
+        }
+        self.catch_up(t_ms);
         // 순서 바꾸기로 늦게 나오는 만큼(`lag_ms`) 미리 해독
-        while self.cur < self.n && self.b.dts[self.cur as usize] <= t_ms.wrapping_add(self.lag_ms) {
+        while self.cur < self.n.min(self.lim) && self.b.dts[self.cur as usize] <= t_ms.wrapping_add(self.lag_ms) {
             // 이 샘플이 이번 호출의 마지막이 아니면 건너뛸 수 있음
             self.later_in_window = self.cur + 1 < self.n && self.b.dts[self.cur as usize + 1] <= t_ms.wrapping_add(self.lag_ms);
             let r = self.decode_sample(rd, self.cur);
@@ -1257,14 +1516,15 @@ impl<D: H264Dec> Player<'_, D> {
                 break; // 시간 제한: 나머지 해독은 다음 프레임에
             }
         }
-        if self.cur >= self.n && self.oh {
+        let at_end = self.cur >= self.n && self.at_file_end();
+        if at_end && self.oh {
             // 끝: 해독기에 남은 그림
             while self.dec.flush_pic() {
                 self.oh_take();
             }
             decoded = true;
         }
-        if self.cur >= self.n {
+        if at_end {
             self.ended = true;
         }
         if self.have_pic && self.maxfps != 0 && self.shown_ms != 0 && t_ms < self.shown_ms + 1000 / self.maxfps {
@@ -1272,12 +1532,18 @@ impl<D: H264Dec> Player<'_, D> {
         }
         if self.have_pic && self.raw {
             // V9990 으로 내보낼 때는 변환 없이 (`rgb32` 가 해독 그림에서 직접)
+            self.enhance_now();
             self.have_pic = false;
             self.shown_ms = t_ms;
             return 1;
         }
         if self.have_pic {
+            self.enhance_now();
             let yuv: &[u8] = if self.mj { &*self.b.nal } else { self.dec.picture() };
+            let yuv: &[u8] = match &self.enh {
+                Some(e) if self.enh_ok => e,
+                _ => yuv,
+            };
             let pic = Pic { yuv, mbw: self.mbw, mbh: self.mbh, cw: self.cw, ch: self.ch, cl: self.cl, ct: self.ct };
             if self.fast {
                 self.conv.convert_fast(&pic);
@@ -1288,7 +1554,7 @@ impl<D: H264Dec> Player<'_, D> {
             self.shown_ms = t_ms;
             return 1;
         }
-        if self.ended && self.cur >= self.n && !decoded { -1 } else { 0 }
+        if self.ended && at_end && !decoded { -1 } else { 0 }
     }
 }
 

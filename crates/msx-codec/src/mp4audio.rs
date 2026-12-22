@@ -1,10 +1,11 @@
-// made in Kim.T.W. 수정일 : 2026-11-28
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! MP4·MOV 의 소리 재생 (9.0.23 `mp4play.c` 의 소리 쪽 — `mp4p_audio_open/next/seek`): MOV 의 PCM(sowt·twos·raw·in24·in32)·ALAC([`crate::alac`])·AAC(해독기는 [`AacDec`] 로 부름).
 //! 조각 표(위치·크기)를 만들고 패킷을 차례로 읽어 16비트 소리로 돌려준다. AVI 의 PCM 소리(9.0.23 `avi_audio_*`)도 여기서 한다.
 
 #![allow(clippy::needless_range_loop)] // 9.0.23 C 의 반복 모양을 그대로 따름
 
 use crate::alac::Alac;
+use crate::mkv;
 use crate::mp4info::{Mp4Info, Mp4Read};
 use crate::mp4play::Seq;
 
@@ -105,11 +106,16 @@ pub struct Audio<'a, A: AacDec> {
     pi: u32,
     po: u32,
     bits: u32,
+    /// MKV: 블록을 걸어가는 자리 (`None` 이면 MKV 아님). 표는 256 개씩의 창이고 `cum` 에는 시각(ms)
+    mkv: Option<mkv::Walker>,
+    mkv_head: mkv::Head,
+    /// MKV 탐색: 소리 읽기는 `rd` 가 없어 다음 [`Audio::next`] 에서 옮김
+    mkv_seek: Option<u32>,
 }
 
 impl<'a, A: AacDec> Audio<'a, A> {
     pub fn new(b: AudioBufs<'a>, alac: &'a mut Alac, aac: A) -> Self {
-        Self { b, alac, aac, kind: Kind::None, open: false, n: 0, cur: 0, delta: 0, ts: 0, rate: 0, frames: 0, ch: 0, prime: false, bf: 0, pi: 0, po: 0, bits: 0 }
+        Self { b, alac, aac, kind: Kind::None, open: false, n: 0, cur: 0, delta: 0, ts: 0, rate: 0, frames: 0, ch: 0, prime: false, bf: 0, pi: 0, po: 0, bits: 0, mkv: None, mkv_head: mkv::Head::default(), mkv_seek: None }
     }
 
     /// 해독한 프레임 수 (진단)
@@ -130,6 +136,8 @@ impl<'a, A: AacDec> Audio<'a, A> {
         }
         self.kind = Kind::None;
         self.open = false;
+        self.mkv = None;
+        self.mkv_seek = None;
     }
 
     fn reset(&mut self) {
@@ -157,6 +165,9 @@ impl<'a, A: AacDec> Audio<'a, A> {
         self.reset();
         if mi.avi != 0 {
             return self.avi_open(rd, fsize);
+        }
+        if mi.mkv != 0 {
+            return self.mkv_open(rd, fsize);
         }
         if mi.has_audio != 0 && pcm_kind(mi.acodec) != 0 {
             return self.pcm_open(rd, mi, fsize);
@@ -453,11 +464,135 @@ impl<'a, A: AacDec> Audio<'a, A> {
         true
     }
 
+    // ---- MKV (AAC, PCM 16비트) ----
+
+    fn mkv_open(&mut self, rd: &mut dyn Mp4Read, fsize: u32) -> bool {
+        let Some(h) = mkv::head(rd, fsize) else { return false };
+        let a = h.audio;
+        if a.num == 0 {
+            return false;
+        }
+        match &a.codec.to_be_bytes() {
+            b"mp4a" => {
+                let mut asc = [0u8; 32];
+                let len = a.cp_len as usize;
+                if !(2..=32).contains(&len) || !Self::rdb(rd, fsize, a.cp, &mut asc[..len]) {
+                    return false;
+                }
+                let aot = asc[0] >> 3;
+                if aot != 2 && aot != 5 && aot != 29 {
+                    return false;
+                }
+                let Some((hz, ch)) = self.aac.open(&asc[..len]) else { return false };
+                if !(8000..=96000).contains(&hz) || !(1..=8).contains(&ch) {
+                    self.aac.close();
+                    return false;
+                }
+                self.kind = Kind::Aac;
+                self.rate = hz;
+                self.ch = u32::from(ch);
+            }
+            b"sowt" => {
+                if !(1..=2).contains(&h.channels) || !(8000..=65535).contains(&h.rate) {
+                    return false;
+                }
+                self.kind = Kind::Pcm(1);
+                self.rate = h.rate;
+                self.ch = h.channels;
+                self.bf = self.ch * 2;
+            }
+            _ => return false,
+        }
+        self.mkv_head = h;
+        self.mkv = Some(mkv::Walker::new(h.first, fsize, &a, h.scale));
+        self.open = true;
+        self.mkv_fill(rd, 0);
+        true
+    }
+
+    /// 다음 창을 채움. `from_ms` 앞의 프레임은 버림
+    fn mkv_fill(&mut self, rd: &mut dyn Mp4Read, from_ms: u32) {
+        self.n = 0;
+        self.cur = 0;
+        let cap = self.b.off.len().min(self.b.size.len()).min(self.b.cum.len()).min(256);
+        let pcm = matches!(self.kind, Kind::Pcm(_));
+        let mut n = 0;
+        let mut skipped = 0;
+        while n < cap && skipped < 1 << 16 {
+            let Some(w) = self.mkv.as_mut() else { break };
+            let mkv::Step::Frame(f) = w.next(rd) else { break };
+            if f.ms < from_ms {
+                skipped += 1;
+                continue;
+            }
+            if f.size == 0 || f.size as usize > MAXSMP {
+                // PCM 큰 덩어리는 잘라 넣음
+                if !pcm || f.size == 0 {
+                    continue;
+                }
+                let step = MAXSMP as u32 / self.bf * self.bf;
+                let mut at = 0;
+                while at < f.size && n < cap {
+                    self.b.off[n] = f.off + at;
+                    self.b.size[n] = (f.size - at).min(step);
+                    self.b.cum[n] = f.ms;
+                    at += step;
+                    n += 1;
+                }
+                continue;
+            }
+            self.b.off[n] = f.off;
+            self.b.size[n] = if pcm { f.size / self.bf * self.bf } else { f.size };
+            self.b.cum[n] = f.ms;
+            n += 1;
+        }
+        self.n = n as u32;
+    }
+
+    /// 창이 비었거나 탐색을 미뤄 두었으면 채움
+    fn mkv_more(&mut self, rd: &mut dyn Mp4Read, fsize: u32) {
+        if self.mkv.is_none() {
+            return;
+        }
+        if let Some(t) = self.mkv_seek.take() {
+            let at = mkv::seek(rd, fsize, &self.mkv_head, t).unwrap_or(self.mkv_head.first);
+            self.mkv = Some(mkv::Walker::new(at, fsize, &self.mkv_head.audio, self.mkv_head.scale));
+            // 첫 덩어리는 해독기 덥히기로 버리므로 조금 앞에서
+            self.prime = self.kind == Kind::Aac && t != 0;
+            self.mkv_fill(rd, if self.prime { t.saturating_sub(30) } else { t });
+        } else if self.cur >= self.n {
+            self.mkv_fill(rd, 0);
+        }
+    }
+
+    /// [`Audio::next`] 가 읽을 자료가 와 있는가 (기다리지 않는 읽기로 물음). 읽을 것이 없으면 `true`
+    pub fn ready(&mut self, rd: &mut dyn Mp4Read, fsize: u32) -> bool {
+        if !self.open {
+            return true;
+        }
+        self.mkv_more(rd, fsize);
+        let (off, len) = match self.kind {
+            Kind::Pcm(_) | Kind::Alac | Kind::Aac if self.cur < self.n => (self.b.off[self.cur as usize], self.b.size[self.cur as usize]),
+            Kind::Avi if self.pi < self.n => {
+                let (i, frame) = (self.pi as usize, self.bf.max(1));
+                let fr = (self.b.size[i].saturating_sub(self.po) / frame).min(4096);
+                (self.b.off[i].wrapping_add(self.po), fr * frame)
+            }
+            _ => return true,
+        };
+        let len = len as usize;
+        if len == 0 || len > self.b.buf.len() || off > fsize || len as u32 > fsize - off {
+            return true; // 못 쓰는 덩어리 — `next` 가 건너뜀
+        }
+        rd.read_nb(off, &mut self.b.buf[..len]).is_some()
+    }
+
     /// 다음 소리 덩어리: (소리 16비트 교차 배치, 프레임 수, 채널 수, 샘플율). 끝이면 `None` (9.0.23 `mp4p_audio_next`)
     pub fn next(&mut self, rd: &mut dyn Mp4Read, fsize: u32) -> Option<(&[i16], u32, u32, u32)> {
         if !self.open {
             return None;
         }
+        self.mkv_more(rd, fsize);
         match self.kind {
             Kind::Pcm(k) => {
                 while self.cur < self.n {
@@ -570,6 +705,10 @@ impl<'a, A: AacDec> Audio<'a, A> {
     pub fn seek(&mut self, t_ms: u32) -> u32 {
         if !self.open {
             return 0;
+        }
+        if self.mkv.is_some() {
+            self.mkv_seek = Some(t_ms);
+            return t_ms;
         }
         match self.kind {
             Kind::Pcm(_) => {

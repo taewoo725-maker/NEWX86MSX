@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-20
+// made in Kim.T.W. 수정일 : 2026-12-22
 // 만든 파일 — rust/tools/lang/mklang.py 가 tools/lang/strings.txt 와 9.0.23 kernel/lang.h·lang2.h 로 만든다. 고치지 말 것.
 // 칸 차례 = 9.0.23 언어 번호 (0 한국어 · 1 영어 · 2 일본어 · 3 독 · 4 프 · 5 스페인 · 6 스웨덴 · 7 러 · 8 포르투갈(브) · 9 에스토니아), 빈 칸 = 영어로.
 
@@ -256,6 +256,7 @@ pub enum S {
     VdpKind,
     VdpMachine,
     VdpRestart,
+    VdpFast,
     MbInputDev,  // 9.0.23 S_INPUT_DEV
     MbHelpMenu,  // 9.0.23 S_HELP_MENU
     MbMSystem,  // 9.0.23 S_M_SYSTEM
@@ -1020,7 +1021,7 @@ pub enum S {
     HtTrouble,  // 9.0.23 S_HT_TROUBLE
 }
 
-pub const N: usize = 1007;
+pub const N: usize = 1008;
 
 pub static TAB: [[&str; LANGS]; N] = [
     ["계속", "Resume", "続ける", "", "", "", "", "", "", ""],
@@ -1268,6 +1269,7 @@ pub static TAB: [[&str; LANGS]; N] = [
     ["VDP 종류", "VDP type", "VDPの種類", "", "", "", "", "", "", ""],
     ["기종 VDP", "Machine VDP", "機種のVDP", "", "", "", "", "", "", ""],
     ["VDP 종류를 바꿨습니다 - 기종을 다시 시작합니다", "VDP type changed - restarting the machine", "VDPの種類を変更しました - マシンを再起動します", "", "", "", "", "", "", ""],
+    ["고속", "Fast", "高速", "", "", "", "", "", "", ""],
     ["입력장치", "Input Devices", "入力デバイス", "", "", "", "", "", "", ""],
     ["도움말...", "Help...", "ヘルプ...", "", "", "", "", "", "", ""],
     ["시스템", "System", "システム", "", "", "", "", "", "", ""],

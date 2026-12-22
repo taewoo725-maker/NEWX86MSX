@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-20
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! X86 Multimedia 카트리지의 소리 쪽 (9.0.23 `src/mvsnd.c`·`mvsnd.h`, `MAPPER_MMEDIA`) — 메모리 창 없음, I/O 2Ch~2Fh.
 //!
 //! MSX 쪽 재생기(X86MV 의 MV2 등)가 MP3 바이트를 2Dh 로 흘려 보내면 이 장치가 해독해 믹서의 `MMX` 채널로 낸다.
@@ -8,7 +8,7 @@
 //!
 //! 포트: 읽기 2Ch 상태(비트 7 = 1 항상, 3 = 재생 중, 1 = FIFO 빈자리 2 KB 이상, 0 = 끊김(읽으면 0)) · 2Dh 식별 `M V S 01h`(IDENT 뒤부터 차례로, 5·6번째는 기능 비트 = 0) ·
 //! 2Eh 위치 아래 8비트(읽는 순간 16비트를 붙잡음) · 2Fh 붙잡은 값의 위 8비트. 쓰기 2Ch 명령(00 IDENT·01 OPEN·02 PLAY·03 PAUSE·04 STOP·05 SETFPS·06 SETVOL·07 LFN_PATH·08 LFN_READ·
-//! 09 OPEN_FILE·0A FILE_INFO·0B SEEK·0C OPEN_USB_MP3·0D LFN_READ_UTF8, 모르는 명령은 무시) · 2Dh MP3 바이트 → FIFO · 2Eh/2Fh 매개값.
+//! 09 OPEN_FILE·0A FILE_INFO·0B SEEK·0C OPEN_USB_MP3·0D LFN_READ_UTF8·0E LEVEL, 모르는 명령은 무시) · 2Dh MP3 바이트 → FIFO · 2Eh/2Fh 매개값.
 //! 위치 = OPEN 의 첫 프레임 번호 + 내보낸 48 kHz 표본 수 × fps / 48000.
 //!
 //! 이번에 옮기지 않은 것(기획안 §8-20 "뒤로"): 파일 직접 재생(09h·0Bh·0Ch — USB 파일 서비스 필요; 이 명령들은 **파일 연산이 없는 호스트**처럼 무시, 0Ah 는 정보 블록 0 을 돌려줌)·
@@ -111,6 +111,11 @@ pub struct MvSnd {
     fps10: u32,
     vol: i32,
     ident_pos: i32,
+    /// 0Eh LEVEL: 직전 0Eh 뒤로 내보낸 표본(음량 적용 뒤)의 절댓값 최대 (L, R)
+    peak: [u16; 2],
+    /// 0Eh 가 붙잡은 값과 읽은 수 (2 = 읽을 것 없음)
+    level: [u8; 2],
+    level_pos: u8,
     id3_chk: bool,
     id3_skip: u32,
     lfn_mode: bool,
@@ -198,6 +203,9 @@ impl MvSnd {
             fps10: 0,
             vol: 0,
             ident_pos: 0,
+            peak: [0; 2],
+            level: [0; 2],
+            level_pos: 2,
             id3_chk: false,
             id3_skip: 0,
             lfn_mode: false,
@@ -310,6 +318,8 @@ impl MvSnd {
         self.fps10 = 150;
         self.vol = 100;
         self.ident_pos = 6;
+        self.peak = [0; 2];
+        self.level_pos = 2;
     }
 
     fn stream_clear(&mut self) {
@@ -1278,6 +1288,7 @@ impl MvSnd {
         if c != 0x00 {
             self.ident_pos = 6; // IDENT 읽기는 다른 명령이 오면 끝
         }
+        self.level_pos = 2; // LEVEL 읽기도 다른 명령이 오면 끝
         if self.lfn_mode && c != 0x07 {
             self.lfn_mode = false; // 경로를 받던 중 다른 명령이 오면 받기를 끝냄
         }
@@ -1292,6 +1303,12 @@ impl MvSnd {
             0x08 => {
                 self.rd_mode = false;
                 self.lfn_lookup(f);
+            }
+            // LEVEL: 지금까지의 최대를 붙잡고 비움 (재생 중이 아니면 0,0). 다른 읽기 흐름은 그대로
+            0x0E => {
+                let peak = core::mem::take(&mut self.peak);
+                self.level = if self.play { peak.map(|p| (p >> 7).min(255) as u8) } else { [0; 2] };
+                self.level_pos = 0;
             }
             0x00 => {
                 self.ident_pos = 0;
@@ -1387,8 +1404,8 @@ impl MvSnd {
                     return match i {
                         0..=2 => b"MVS"[i as usize],
                         3 => 0x01,
-                        // 5번째 = 기능 비트 (bit0 = 긴 이름 조회, bit1 = 파일 직접 재생, bit2 = MP3 직접 재생, bit3 = 0Dh 긴 이름 UTF-8)
-                        4 => (if self.lfn_cap { 0x09 } else { 0 }) | (if self.file_cap { 0x02 } else { 0 }) | (if self.usb_cap { 0x04 } else { 0 }),
+                        // 5번째 = 기능 비트 (bit0 = 긴 이름 조회, bit1 = 파일 직접 재생, bit2 = MP3 직접 재생, bit3 = 0Dh 긴 이름 UTF-8, bit4 = 0Eh LEVEL)
+                        4 => 0x10 | (if self.lfn_cap { 0x09 } else { 0 }) | (if self.file_cap { 0x02 } else { 0 }) | (if self.usb_cap { 0x04 } else { 0 }),
                         // 6번째 = 파일 형식 (bit0 WAV, bit1 FLAC)
                         _ => {
                             if self.file_cap {
@@ -1398,6 +1415,11 @@ impl MvSnd {
                             }
                         }
                     };
+                }
+                if self.level_pos < 2 {
+                    let v = self.level[usize::from(self.level_pos)];
+                    self.level_pos += 1;
+                    return v;
                 }
                 if self.rd_mode {
                     let b = if self.finfo_pos < 96 { self.finfo[self.finfo_pos] } else { 0 };
@@ -1506,6 +1528,8 @@ impl MvSnd {
             let r = 2 * (s * self.vol / 100) - l;
             out_l[i] = l.clamp(-32768, 32767) as i16;
             out_r[i] = r.clamp(-32768, 32767) as i16;
+            self.peak[0] = self.peak[0].max(out_l[i].unsigned_abs());
+            self.peak[1] = self.peak[1].max(out_r[i].unsigned_abs());
         }
         if self.src != 0 && self.dec_done && self.pr == self.pw {
             self.play = false; // 파일 끝: 소리가 다 나간 뒤 상태 비트 3 = 0

@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-07
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! MP4 해독 그림 → MSX 비트맵 (9.0.23 `mp4play.c` 의 "색 줄이기" 부분: `scale_to_rgb`·`make_pic`·`make_palette`·`quantize`·`quantize_yjk`).
 //! 화면 크기로 줄이고(상자 평균, 위아래/좌우 검은 띠) → 3비트 RGB 512칸 히스토그램에서 팔레트(중앙값 자르기 + k-평균 2번) → 오차 확산(Floyd-Steinberg, SCREEN 8·12 는 자체 방식).
 //! 팔레트는 새 것이 15% 넘게 좋아질 때만 바꿈(깜박임 방지). 해독기와 무관한 순수 정수 계산 — 해독 그림은 [`Pic`] 으로 받는다.
@@ -116,6 +116,20 @@ fn dist3(r1: i32, g1: i32, b1: i32, r2: i32, g2: i32, b2: i32) -> i32 {
     2 * dr * dr + 4 * dg * dg + 3 * db * db
 }
 
+/// [`Conv::area`] 의 결과: 원본 `cl`·`ct` 부터 `sw`×`sh` 점이 화면(256×`hh`)의 `dx`·`dy` 부터 `dw`×`dh` 칸에 놓임
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Area {
+    pub cl: u32,
+    pub ct: u32,
+    pub sw: u32,
+    pub sh: u32,
+    pub dx: u32,
+    pub dy: u32,
+    pub dw: u32,
+    pub dh: u32,
+    pub hh: u32,
+}
+
 /// 변환 상태. 약 500 KB 라 호출 쪽이 0 으로 채운 메모리에 놓는다(모든 필드가 0 으로 유효).
 pub struct Conv {
     scr: i32,
@@ -197,13 +211,11 @@ impl Conv {
         &self.rgb[..(self.w * self.h * 3) as usize]
     }
 
-    /// [`Conv::scale_to_rgb`] 를 줄 띠 둘로 갈라 일꾼과 함께 (`duo` 가 `None` 이면 혼자 — 결과는 같음)
-    pub fn scale_to_rgb_par(&mut self, p: &Pic<'_>, duo: Option<&dyn Duo>) {
-        let (w_i, h_i) = (self.w, self.h);
-        let wx = w_i / if w_i > 256 { 2 } else { 1 }; // 256 기준 가로
+    /// 원본에서 쓰는 곳과 화면(가로 256 · 세로 `hh` 칸)에서 놓이는 자리 — `fit` 에 따름 (0 가득 채움 · 1 비율 지킴 · 2 늘이기)
+    pub fn area(&self, p: &Pic<'_>) -> Area {
         let (mut sw, mut sh, mut cl, mut ct) = (p.cw, p.ch, p.cl, p.ct);
-        let hh = h_i as u32;
-        let (dw, dh): (u32, u32); // 256 기준
+        let hh = self.h as u32;
+        let (dw, dh): (u32, u32);
         if self.fit == 2 {
             dw = 256;
             dh = hh;
@@ -246,6 +258,15 @@ impl Conv {
             dw = x;
             dh = y;
         }
+        Area { cl, ct, sw, sh, dx: (256u32.wrapping_sub(dw)) / 2, dy: (hh.wrapping_sub(dh)) / 2, dw, dh, hh }
+    }
+
+    /// [`Conv::scale_to_rgb`] 를 줄 띠 둘로 갈라 일꾼과 함께 (`duo` 가 `None` 이면 혼자 — 결과는 같음)
+    pub fn scale_to_rgb_par(&mut self, p: &Pic<'_>, duo: Option<&dyn Duo>) {
+        let (w_i, h_i) = (self.w, self.h);
+        let wx = w_i / if w_i > 256 { 2 } else { 1 }; // 256 기준 가로
+        let hh = h_i as u32;
+        let Area { cl, ct, sw, sh, dw, dh, .. } = self.area(p);
         let mul = w_i / wx; // 512 폭이면 2
         let dw_all = dw * mul as u32;
         let ox = (w_i as u32).wrapping_sub(dw_all) / 2;

@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-21
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! X86 Multimedia 의 USB 직접 접근(`msx_core::mmusb`)과 USB MP3 직접 재생(`mvsnd` 0Ch)이 쓰는 실제 USB: 넘겨받은 부팅 USB 의 **IO 코어 파일 서비스**(`io_svc`)로
 //! 폴더 목록과 파일 읽기를 한다. 부팅 USB **한 개**를 한 드라이브("USB (boot)", 키 `0:`)로 보이고, 루트 = USB 루트, 경로 구분은 `/`.
 //!
@@ -25,7 +25,7 @@ pub static STOLEN_BYTES: AtomicU64 = AtomicU64::new(0);
 /// 요청 하나를 기다리는 최대 시간 (초)
 const WAIT_SECS: u64 = 2;
 
-use shell::usbahead::{AHEAD, Look, PRE, RING, Seq, Slot};
+use shell::usbahead::{AHEAD, Look, PRE, RING, Seq, Slot, VRING};
 
 /// 메인 코어 한 줄기에서만 만지는 칸 (기계가 프레임을 도는 중의 `UsbDirect`, 그 사이의 `pump`)
 struct MainOnly<T>(core::cell::UnsafeCell<T>);
@@ -39,8 +39,10 @@ const STREAM: usize = RING;
 /// 영상 재생(X86MV)의 화면 읽기·소리 조각 읽기 칸 — 둘이 서로(그리고 소리 흐름·가상 하드와) 받은 덩어리를 밀어내지 않게 따로 둔다
 const VID_DRAW: usize = RING + 1;
 const VID_FEED: usize = RING + 2;
+/// 영상 재생의 화면 읽기가 받아 두는 창 ([`VRING`] 칸). [`VID_DRAW`] 는 시간 재기에만 씀
+const VID_RING: usize = RING + 3;
 /// 칸 수
-const SLOTS: usize = RING + 3;
+const SLOTS: usize = VID_RING + VRING;
 
 static AHEAD_BOX: MainOnly<[Slot; SLOTS]> = MainOnly(core::cell::UnsafeCell::new([const { Slot::new() }; SLOTS]));
 /// 가상 하드 읽기가 같은 파일을 이어서 읽는지의 기억
@@ -669,6 +671,9 @@ impl UsbDirect {
         if slot == VHD {
             return self.vhd_ring(path, p, off, buf);
         }
+        if slot == VID_DRAW {
+            return self.vid_ring(path, p, off, buf);
+        }
         // 걸어 둔 요청이 있으면 큐를 한 번 훑어 받는다 (남의 완료는 임자에게)
         if ahead(slot).tag != 0 {
             let st = self.st;
@@ -752,6 +757,55 @@ impl UsbDirect {
         let r = self.vhd_post(v, p, start);
         self.vhd_follow(p, key, start);
         r
+    }
+
+    /// 영상 화면 읽기: 지금 덩어리를 답하고 앞의 덩어리들을 늘 미리 받아 둠 (한 번에 걸린 요청 2 개까지 — IO 코어의 읽기 결과 칸 3 개 중)
+    fn vid_ring(&mut self, path: &[u8], p: &str, off: u32, buf: &mut [u8]) -> Option<bool> {
+        use shell::usbahead::{plan_window, ring_hit, ring_owner};
+        let pbytes = p.as_bytes();
+        if aheads()[VID_RING..].iter().any(|a| a.tag != 0) {
+            let st = self.st;
+            // SAFETY: `storage()` 와 같은 이유
+            let c = unsafe { &mut *st }.client();
+            while let Some(d) = c.poll(self.scratch) {
+                route(&d, self.scratch, &mut StaticSinks);
+                if aheads()[VID_RING..].iter().all(|a| a.tag == 0) {
+                    break;
+                }
+            }
+        }
+        let start = off - off % AHEAD as u32;
+        if buf.len() > AHEAD || u64::from(off) + buf.len() as u64 > u64::from(start) + AHEAD as u64 {
+            return Some(UsbHost::read_at(self, path, off, buf));
+        }
+        let mut answer = None;
+        if ring_hit(&aheads()[VID_RING..], pbytes, off, buf).is_some() {
+            answer = Some(true);
+        } else if let Some(i) = ring_owner(&aheads()[VID_RING..], pbytes, start) {
+            match ahead(VID_RING + i).look(pbytes, off, buf, hal::time::tsc(), self.tsc_hz * WAIT_SECS) {
+                Look::Hit => answer = Some(true),
+                Look::Fail => {
+                    self.timeouts += 1;
+                    return Some(false);
+                }
+                Look::Straddle => return Some(UsbHost::read_at(self, path, off, buf)),
+                Look::Pending | Look::Request(_) => {}
+            }
+        }
+        let mut plan = [(0usize, 0u32); 2];
+        let n = plan_window(&aheads()[VID_RING..], pbytes, start, plan.len(), &mut plan);
+        for &(i, s) in &plan[..n] {
+            let tag = self.next_tag();
+            match self.storage().client().read(tag, p, u64::from(s), AHEAD) {
+                Ok(()) => {
+                    self.reqs += 1;
+                    ahead(VID_RING + i).requested(tag, pbytes, s, hal::time::tsc());
+                }
+                Err(io_svc::PostError::Busy) => break,
+                Err(_) => return Some(answer.unwrap_or(false)),
+            }
+        }
+        answer
     }
 
     /// 묶음 칸 `i` 에 덩어리 `start` 의 읽기를 IO 코어에 건다 (걸렸으면 `None` = 아직)

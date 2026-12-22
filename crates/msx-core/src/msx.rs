@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-21
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! MSX 기계 (단계 2b + S1c + D1 + D2). 정답지: 9.0.23 `msx.c` 의 `msx_setup`(+ `regions.inc` 의 `rg_rom`·`rg_ram`·`rg_mapram`)·
 //! `msx_exp_layout`(카트리지 슬롯 배치)·`reset_common`·`msx_reset`·`mapper_map`, I/O `ior_*`/`iow_*`(VDP·RTC·시스템 ID·PSG·PPI·매퍼),
 //! `sync_int`, 줄 고리의 VDP 걸이, `msx_run_frame` 의 소리 섞기, 카트리지(`msx_insert_cart`·`memdev.inc` 의 SCC·쓰기 걸이),
@@ -504,6 +504,8 @@ pub struct Video<'a> {
     pub v9: Option<V9990<'a>>,
     /// 영상을 V9990 으로 내보낼 때 쓰는 그림 작업 메모리(약 1.7 MB). 껍데기가 끼움 — 없으면 화면 13·14 는 오류 6. 상태 저장에는 안 들어감 ([`enable_mmv9`])
     pub v9w: Option<V9Mem<'a>>,
+    /// 카트리지 자체 화면(P4 = 15)의 그림 버퍼 (점 `0x00RRGGBB`, 작은 화면 [`crate::mmcart::SMALL_N`]·큰 화면 [`crate::mmcart::LARGE_N`] 점 이상). 껍데기가 끼움 — 없으면 P4 = 15 는 오류 6. 상태 저장에는 안 들어감 ([`enable_mmcart`])
+    pub cartw: Option<&'a mut [u32]>,
     /// 이번 프레임의 V9990 줄 수·돌린 줄 (9.0.23 `msx_run_frame` 의 `vt`·`vl`)
     pub v9_vt: i32,
     pub v9_vl: i32,
@@ -1237,10 +1239,8 @@ pub trait Fork {
     }
 }
 
-/// 일꾼에 맡겨 두는 일 ([`Fork::spawn`]). 일꾼 코어에서 [`Job::run`] 이 한 번 돈다.
-pub trait Job: Send {
-    fn run(&mut self);
-}
+/// 일꾼에 맡겨 두는 일 ([`Fork::spawn`]) — 영상 해독도 쓰므로 정의는 `mmplay` 에
+pub use crate::mmplay::Job;
 
 /// [`MidiPipe`] 가 쓰는 [`Fork`] 칸 (0 = MIDI 합성)
 const PIPE_SLOT: usize = 0;
@@ -3018,6 +3018,7 @@ impl<'a, O: IoObserver> Msx<'a, O> {
                 vdp_base: kind,
                 v9: None,
                 v9w: None,
+                cartw: None,
                 v9_vt: 0,
                 v9_vl: 0,
                 vdp_busy_until: Cycles::ZERO,
@@ -3271,6 +3272,8 @@ impl<'a, O: IoObserver> Msx<'a, O> {
         }
         if hard && self.cart_of(Mapper::Mmedia).is_some() {
             self.mmedia_reset();
+        } else if let Some(v) = self.ext.mm.mmv.as_deref_mut() {
+            v.cart_hide(); // 소프트 리셋: 영상 재생은 두되 카트리지 자체 화면이 MSX 를 가리지 않게
         }
         if hard {
             self.io.midi.reset(); // 9.0.23 msx_reset: midi_reset
@@ -5281,13 +5284,14 @@ impl<'a, O: IoObserver> Msx<'a, O> {
                         vid.note_vhd_write(self.media.vhd_vols.as_deref().map_or(0, |v| v.write_seq())); // MSX 가 가상 하드에 쓰면 썸네일 캐시를 비움
                         let text = self.ext.mm.text_font.map(|s| (s, self.ext.mm.text_font_big));
                         // 영상 화면 변환(줄이기·YUV→RGB)은 일꾼 코어와 줄 띠로 나눠 한다 (일꾼이 없거나 칸이 바쁘면 혼자 — 결과는 같음)
-                        let duo = self.ext.fork.0.map(ForkDuo);
+                        let fork = self.ext.fork.0;
+                        let duo = fork.map(ForkDuo);
                         let par = duo.as_ref().map(|d| d as &dyn crate::mp4conv::Duo);
                         // MSX 디스크 파일 길(`vhd_dfind`): 가상 하드 카트리지가 있으면 호스트를 감싸 `disk_find` 를 더함
                         let vols = if self.slots.carts.iter().flatten().any(|c| c.mapper == Mapper::Vhd) { self.media.vhd_vols.as_deref() } else { None };
                         match self.ext.mm.usb_host.as_deref_mut() {
-                            Some(h) => vid.tick(&mut VidDev { usb: u, host: &mut DiskHost { inner: h, vols, vhd: &self.media.vhd, img: &mut self.media.img_vol, fdc: &self.media.fdc, hd: self.media.img_io.as_deref_mut().map(|h| h as &mut dyn SectorIo) }, avail: true, vdp: &mut self.video.vdp, snd: Some(&mut *d), text, mp4: self.ext.mm.mp4e.as_deref_mut().map(|e| e as &mut dyn Mp4Engine), v9: mmv9::out(&mut self.video.v9, &mut self.video.v9w), par }),
-                            None => vid.tick(&mut VidDev { usb: u, host: &mut NoUsb, avail: false, vdp: &mut self.video.vdp, snd: Some(&mut *d), text, mp4: self.ext.mm.mp4e.as_deref_mut().map(|e| e as &mut dyn Mp4Engine), v9: mmv9::out(&mut self.video.v9, &mut self.video.v9w), par }),
+                            Some(h) => vid.tick(&mut VidDev { usb: u, host: &mut DiskHost { inner: h, vols, vhd: &self.media.vhd, img: &mut self.media.img_vol, fdc: &self.media.fdc, hd: self.media.img_io.as_deref_mut().map(|h| h as &mut dyn SectorIo) }, avail: true, vdp: &mut self.video.vdp, snd: Some(&mut *d), text, mp4: self.ext.mm.mp4e.as_deref_mut().map(|e| e as &mut dyn Mp4Engine), v9: mmv9::out(&mut self.video.v9, &mut self.video.v9w), cart: self.video.cartw.as_deref_mut(), par , fork }),
+                            None => vid.tick(&mut VidDev { usb: u, host: &mut NoUsb, avail: false, vdp: &mut self.video.vdp, snd: Some(&mut *d), text, mp4: self.ext.mm.mp4e.as_deref_mut().map(|e| e as &mut dyn Mp4Engine), v9: mmv9::out(&mut self.video.v9, &mut self.video.v9w), cart: self.video.cartw.as_deref_mut(), par , fork }),
                         }
                     }
                     if on && vm > 0 {
@@ -5855,8 +5859,8 @@ impl<O: IoObserver> Devices for Msx<'_, O> {
                 let text = self.ext.mm.text_font.map(|s| (s, self.ext.mm.text_font_big));
                 let vols = if self.slots.carts.iter().flatten().any(|c| c.mapper == Mapper::Vhd) { self.media.vhd_vols.as_deref() } else { None };
                 match self.ext.mm.usb_host.as_deref_mut() {
-                    Some(h) => vid.write(p, v, &mut VidDev { usb: u, host: &mut DiskHost { inner: h, vols, vhd: &self.media.vhd, img: &mut self.media.img_vol, fdc: &self.media.fdc, hd: self.media.img_io.as_deref_mut().map(|h| h as &mut dyn SectorIo) }, avail: true, vdp: &mut self.video.vdp, snd: self.ext.mm.mvs.as_deref_mut(), text, mp4: self.ext.mm.mp4e.as_deref_mut().map(|e| e as &mut dyn Mp4Engine), v9: mmv9::out(&mut self.video.v9, &mut self.video.v9w), par: None }),
-                    None => vid.write(p, v, &mut VidDev { usb: u, host: &mut NoUsb, avail: false, vdp: &mut self.video.vdp, snd: self.ext.mm.mvs.as_deref_mut(), text, mp4: self.ext.mm.mp4e.as_deref_mut().map(|e| e as &mut dyn Mp4Engine), v9: mmv9::out(&mut self.video.v9, &mut self.video.v9w), par: None }),
+                    Some(h) => vid.write(p, v, &mut VidDev { usb: u, host: &mut DiskHost { inner: h, vols, vhd: &self.media.vhd, img: &mut self.media.img_vol, fdc: &self.media.fdc, hd: self.media.img_io.as_deref_mut().map(|h| h as &mut dyn SectorIo) }, avail: true, vdp: &mut self.video.vdp, snd: self.ext.mm.mvs.as_deref_mut(), text, mp4: self.ext.mm.mp4e.as_deref_mut().map(|e| e as &mut dyn Mp4Engine), v9: mmv9::out(&mut self.video.v9, &mut self.video.v9w), cart: self.video.cartw.as_deref_mut(), par: None, fork: self.ext.fork.0 }),
+                    None => vid.write(p, v, &mut VidDev { usb: u, host: &mut NoUsb, avail: false, vdp: &mut self.video.vdp, snd: self.ext.mm.mvs.as_deref_mut(), text, mp4: self.ext.mm.mp4e.as_deref_mut().map(|e| e as &mut dyn Mp4Engine), v9: mmv9::out(&mut self.video.v9, &mut self.video.v9w), cart: self.video.cartw.as_deref_mut(), par: None, fork: self.ext.fork.0 }),
                 }
                 true
             }
@@ -5866,7 +5870,14 @@ impl<O: IoObserver> Devices for Msx<'_, O> {
                     return false;
                 }
                 let Some(d) = self.ext.mm.mvs.as_deref_mut() else { return false };
+                // 긴 이름 조회(08h·0Dh)는 MSX DOS 드라이브도 봄: 영상 쪽처럼 호스트를 감쌈 (다른 명령은 그대로)
+                let asks_name = p & 3 == 0 && matches!(v, 0x08 | 0x0D);
+                let vols = if asks_name && self.slots.carts.iter().flatten().any(|c| c.mapper == Mapper::Vhd) { self.media.vhd_vols.as_deref() } else { None };
                 match (self.ext.mm.mmu.as_deref(), self.ext.mm.usb_host.as_deref_mut()) {
+                    (Some(u), Some(h)) if asks_name => {
+                        let mut host = DiskHost { inner: h, vols, vhd: &self.media.vhd, img: &mut self.media.img_vol, fdc: &self.media.fdc, hd: self.media.img_io.as_deref_mut().map(|h| h as &mut dyn SectorIo) };
+                        d.write_f(p, v, Some(&mut UsbFile { mmu: u, host: &mut host } as &mut dyn MvFile));
+                    }
                     (Some(u), Some(h)) => d.write_f(p, v, Some(&mut UsbFile { mmu: u, host: h } as &mut dyn MvFile)),
                     _ => d.write(p, v),
                 }
@@ -7636,6 +7647,48 @@ pub fn enable_mmedia<'a, O: IoObserver>(m: &mut Machine<'a, Msx<'a, O>>, mem: Op
     m.io.invalidate();
 }
 
+/// 달려 있는 MP4 재생 엔진
+pub fn mp4_engine<'m, 'a, O: IoObserver>(m: &'m mut Machine<'a, Msx<'a, O>>) -> Option<&'m mut (dyn Mp4Engine + 'a)> {
+    m.dev.ext.mm.mp4e.as_deref_mut()
+}
+
+/// 재생하려고 연 동영상의 화면 번호 (없으면 `None`)
+pub fn mp4_video_scr<O: IoObserver>(m: &Machine<'_, Msx<'_, O>>) -> Option<i32> {
+    m.dev.ext.mm.mp4e.as_deref()?.video_scr()
+}
+
+/// 영상 소리가 귀에 들리기까지의 지연 (ms)을 알려 줌 — 그림을 그만큼 늦춤
+pub fn mp4_sound_lag<O: IoObserver>(m: &mut Machine<'_, Msx<'_, O>>, ms: u32) {
+    if let Some(v) = m.dev.ext.mm.mmv.as_deref_mut() {
+        v.set_sound_lag(ms);
+    }
+}
+
+/// 끝난 MP4 썸네일의 단계별 프레임 수 (시험판 로그)
+pub fn take_thumb_ticks<O: IoObserver>(m: &mut Machine<'_, Msx<'_, O>>) -> Option<[u16; 4]> {
+    m.dev.ext.mm.mmv.as_deref_mut()?.take_thumb_ticks()
+}
+
+/// 영상 명령 기록을 하나 가져감 (시험판 로그)
+pub fn take_video_note<O: IoObserver>(m: &mut Machine<'_, Msx<'_, O>>) -> Option<([u8; 16], u32)> {
+    m.dev.ext.mm.mmv.as_deref_mut()?.take_note()
+}
+
+/// 영상 명령 요약 (시험판 로그): [포트 쓰기, 명령 바이트, 받은 명령 합, OPEN 수, PLAY 수, 오류 수, 마지막 명령, 상태, TEXT 끝 수] — 영상 카트리지가 없으면 `None`
+pub fn video_summary<O: IoObserver>(m: &Machine<'_, Msx<'_, O>>) -> Option<[u32; 9]> {
+    Some(m.dev.ext.mm.mmv.as_deref()?.diag_summary())
+}
+
+/// 지금 연 영상이 OPEN P4 = 16 (SUPERIMPOSE) 인가 — 이때만 원래 화질 그림을 겹침
+pub fn mp4_superimpose<O: IoObserver>(m: &Machine<'_, Msx<'_, O>>) -> bool {
+    m.dev.ext.mm.mmv.as_deref().is_some_and(crate::mmvid::MmVid::superimpose)
+}
+
+/// 동영상 위에 겹쳐 그릴 원래 화질 그림 (없으면 `None`)
+pub fn mp4_overlay<'m, O: IoObserver>(m: &'m Machine<'_, Msx<'_, O>>) -> Option<crate::mmplay::Overlay<'m>> {
+    m.dev.ext.mm.mp4e.as_deref()?.overlay()
+}
+
 /// MP4 재생 엔진을 달거나 뗀다(`None`). 엔진이 있으면 IDENT 의 MP4 비트(08h)가 서고 MP4·MOV 열기가 해독으로 이어진다 — 엔진 메모리(수십 MB)는 호출 쪽이 따로 잡는다
 pub fn enable_mp4<'a, O: IoObserver>(m: &mut Machine<'a, Msx<'a, O>>, eng: Option<&'a mut dyn Mp4Engine>) {
     m.dev.ext.mm.mp4e = eng;
@@ -7650,6 +7703,39 @@ pub fn enable_text<'a, O: IoObserver>(m: &mut Machine<'a, Msx<'a, O>>, small: Op
 /// 영상의 V9990 출력용 작업 메모리를 달거나 뗀다(`None`). Gfx9000 도 켜져 있어야 화면 13·14 가 열리고 IDENT 의 V9990 비트(40h)가 선다
 pub fn enable_mmv9<'a, O: IoObserver>(m: &mut Machine<'a, Msx<'a, O>>, mem: Option<V9Mem<'a>>) {
     m.dev.video.v9w = mem;
+}
+
+/// 카트리지 자체 화면(P4 = 15)의 그림 버퍼를 달거나 뗀다(`None`). 뗄 때 자체 화면으로 내보내던 영상은 꺼진다 (다음 틱에 MSX 화면으로 돌아감)
+pub fn enable_mmcart<'a, O: IoObserver>(m: &mut Machine<'a, Msx<'a, O>>, mem: Option<&'a mut [u32]>) {
+    m.dev.video.cartw = mem;
+}
+
+/// 셸이 그리기 위해 읽는 카트리지 자체 화면: 켜짐·크기·`seq`·그림 점 (버퍼가 없으면 `None`)
+#[derive(Clone, Copy, Debug)]
+pub struct CartView<'m> {
+    pub active: bool,
+    pub w: u32,
+    pub h: u32,
+    pub seq: u32,
+    /// 이번에 연 영상이 자체 화면용 (화면이 꺼진 뒤에도 STOP 까지 참 — 이때 엔진은 VDP 용 겹치기·검정 띠를 쓰면 안 됨)
+    pub mode: bool,
+    pub pix: &'m [u32],
+}
+
+/// 카트리지 자체 화면을 읽기 전용으로 본다 (켜져 있지 않아도 `Some` — `active` 로 가림)
+pub fn cart_view<'m, O: IoObserver>(m: &'m Machine<'_, Msx<'_, O>>) -> Option<CartView<'m>> {
+    let pix = m.dev.video.cartw.as_deref()?;
+    let mmv = m.dev.ext.mm.mmv.as_deref()?;
+    let c = mmv.cart_screen();
+    let n = (c.w as usize) * (c.h as usize);
+    Some(CartView { active: c.active && n != 0 && pix.len() >= n, w: c.w, h: c.h, seq: c.seq, mode: mmv.cart_mode(), pix: &pix[..n.min(pix.len())] })
+}
+
+/// 셸이 알리는 그림 칸 크기 — 다음에 열 자체 화면 크기를 고르는 힌트 (0 = 모름)
+pub fn mm_cart_target<O: IoObserver>(m: &mut Machine<'_, Msx<'_, O>>, w: u32, h: u32) {
+    if let Some(v) = m.dev.ext.mm.mmv.as_deref_mut() {
+        v.set_cart_target(w, h);
+    }
 }
 
 /// Geo3D 를 켜거나(`mem` = 74 KiB 상태, 호출 쪽이 따로 잡음) 끈다(`None`) — 9.0.23 `msx_geo3d_enable`: 새로 켜면 엔진 리셋, 끄면 예약된 사건 취소, I/O 사슬 다시.

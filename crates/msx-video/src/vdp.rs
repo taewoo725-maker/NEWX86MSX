@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-08
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! VDP — TMS9918A · V9938 · V9958 (단계 2b + D3). 정답지: 9.0.23 `src/vdp.c`(V9968 확장 — 256 KiB VRAM·확장 팔레트·
 //! 스프라이트 모드 3·LRMM/LFMM/LFMC·포트 9Ch — 은 뺌, 뒤 단계) + 커널 `vdpk.inc`.
 //!
@@ -176,6 +176,9 @@ pub struct Vdp<'a> {
     pub vram_x: &'a mut [u8],
     /// 포트 9Ch 비트 7: 1 이면 R#20·R#21 쓰기 무시 (처음엔 0 = 풀림)
     pub lock_ext: bool,
+    /// V9968 실기 카트리지의 딥스위치 `force_highspeed`: 켜져 있으면 R#20 HS 가 0 이어도 VDP 명령이 고속 (2026-12-22 마스터님 "v9968모드면 고속모드로 해줘").
+    /// 보드 설정이라 리셋에도 남고 상태 파일에는 안 넣음
+    pub force_hs: bool,
     /// 확장 팔레트 세 번 쓰기 진행 (R, G, B 각 5비트)
     pal_ptr: u8,
     pal_r: u8,
@@ -303,6 +306,7 @@ impl<'a> Vdp<'a> {
             vram,
             vram_x: &mut [],
             lock_ext: false,
+            force_hs: true,
             pal_ptr: 0,
             pal_r: 0,
             pal_g: 0,
@@ -2318,7 +2322,7 @@ impl<'a> Vdp<'a> {
                     _ => 0,
                 };
                 // HS (R#20 비트 0): 호환 모드의 대기를 건너뜀 → 고속 엔진, 점·바이트당 3클럭 (9.0.23 8.0.102)
-                let cc = if self.v9968 && self.reg[20] & 1 != 0 {
+                let cc = if self.v9968 && (self.force_hs || self.reg[20] & 1 != 0) {
                     match cmd {
                         0xC0 | 0xD0 => 64u32.wrapping_add(u(bpl * ny).wrapping_mul(3)),
                         0xE0 => 64u32.wrapping_add(u(((w - (dx & 511)) / p + 1) * ny).wrapping_mul(3)),

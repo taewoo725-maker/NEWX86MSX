@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-20
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! 기다리지 않는 USB 읽기의 "받아 두는 칸" 하나의 판단 (`usbdirect.rs` 가 칸 4개를 들고 씀). 시계·IO 서비스를 모르는 순수한 부분이라 호스트에서 시험한다.
 //! 칸은 [`AHEAD`] 바이트 덩어리 하나를 요청해 두고 받는다. 같은 덩어리 안의 읽기는 바로 답하고, 덩어리가 파일 끝에서 짧게 오면 그 밖의 읽기는 실패로 답한다.
 
@@ -252,6 +252,39 @@ pub fn plan_ahead(slots: &[Slot], path: &[u8], start: u32, out: &mut [(usize, u3
             continue; // 지금 덩어리를 아무 칸도 안 쥠 — 계획은 앞쪽만
         }
         let Some(v) = ring_victim(slots, path, start, hi, taken) else { break };
+        taken |= 1 << v;
+        out[n] = (v, s);
+        n += 1;
+    }
+    n
+}
+
+/// 영상 재생이 쓰는 칸 수 ([`AHEAD`] × 24 = 768 KiB: 지나온 조금 + 앞의 것)
+pub const VRING: usize = 24;
+/// 영상 재생이 앞으로 받아 두는 덩어리 수 (640 KiB — 1080p 가 아니면 1 초 안팎)
+pub const VPRE: usize = 20;
+/// 뒤에 남겨 두는 덩어리 수 (여러 덩어리에 걸친 샘플을 다시 읽을 때, 소리와 영상의 자리 차이)
+pub const VBACK: usize = 3;
+
+/// 영상 창의 앞당겨 걸기: 지금 덩어리 `start` 와 그 앞쪽 [`VPRE`] 개 가운데 아직 없는 것을, 걸린 요청이 `flight` 개를 넘지 않게 (칸 번호, 덩어리 시작)으로 `out` 에 담음
+pub fn plan_window(slots: &[Slot], path: &[u8], start: u32, flight: usize, out: &mut [(usize, u32)]) -> usize {
+    let lo = start.saturating_sub((VBACK * AHEAD) as u32);
+    let hi = start.saturating_add((VPRE * AHEAD) as u32);
+    let busy = slots.iter().filter(|s| s.tag != 0).count();
+    let room = flight.saturating_sub(busy).min(out.len());
+    let (mut n, mut taken) = (0usize, 0u32);
+    for k in 0..=VPRE as u32 {
+        if n >= room {
+            break;
+        }
+        let Some(s) = start.checked_add(k * AHEAD as u32) else { break };
+        if let Some(i) = ring_owner(slots, path, s) {
+            if slots[i].ended() {
+                break;
+            }
+            continue;
+        }
+        let Some(v) = ring_victim(slots, path, lo, hi, taken) else { break };
         taken |= 1 << v;
         out[n] = (v, s);
         n += 1;

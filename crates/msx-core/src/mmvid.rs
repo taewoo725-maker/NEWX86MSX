@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-21
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! X86 Multimedia 의 영상 쪽 (9.0.23 `src/mmvid.c`·`mmvid.h`) — I/O 24h~27h. 규격: 쓰기 24h 명령 · 25h 글자 줄 자료 · 26h 인자(차례로), 읽기 24h 상태 · 25h 결과 바이트(차례로) · 26h/27h 위치(1/15초).
 //!   명령 01 IDENT('X','V','D',01h + 능력) 10 LIST 11 OPEN 03 PLAY 04 PAUSE 05 STOP 06 SEEK 07 VOL 08 INFO 09 POS 0D OVL 0E OVLON 30 TEXT, 02 EXTCAP 31 THUMB 32 THUMBGET 33 THUMBABORT([`crate::mmthumb`]), 그리고 USB 직접 접근 20h~29h([`crate::mmusb`]).
 //!
@@ -9,6 +9,7 @@
 //! MSX 디스크 파일 열기(P0P1 = FFFDh, SETPATH 2Ah)는 호스트가 [`UsbHost::disk_find`] 를 내줄 때(가상 하드 폴더) 동작하고, 플로피·하드 이미지 안 파일은 오류 9 이다. 진단 흔적(`crumb`)·시간 재기는 이 판에 없다. MP4·MOV·AVI 는 해독기([`Mp4Engine`])가 있으면 재생하고, Gfx9000(V9990)이 있으면 화면 13·14 로 V9990 에 내보낸다([`crate::mmv9`]).
 
 use crate::mmbar::{self, BarState};
+use crate::mmcart::{self, CartScreen};
 use crate::mmplay::Mp4Engine;
 use crate::mmthumb::{self, Thumb};
 use crate::mp4conv::Duo;
@@ -24,6 +25,8 @@ const MV2_HDR: u32 = 0x4000;
 const MV2_FRAME: u32 = 0x4000;
 const MV2_VID: usize = 0x3020;
 const MV2_SND: u32 = 0x3200;
+/// OPEN 의 P4 = 16 "SUPERIMPOSE": VRAM 출력·상태·명령은 P4 = 5 와 똑같고, 셸이 원래 화질 그림을 겹치는 것만 다름
+pub const P4_SUPER: u8 = 16;
 /// 소리를 위치보다 이만큼 앞(프레임)까지 먹여 둠 (3초)
 const AHEAD: u32 = 45;
 /// 한 프레임 끝에 먹이는 최대 프레임 수 (USB 읽기 시간 제한)
@@ -93,8 +96,12 @@ pub struct VidDev<'d, 'v> {
     pub text: Option<(&'d dyn TextFont, Option<&'d dyn TextFont>)>,
     /// MP4 재생 엔진. 없으면 MP4 열기는 오류 5(해독기 없음), IDENT 의 MP4 비트도 꺼짐
     pub mp4: Option<&'d mut dyn Mp4Engine>,
+    /// 일꾼 코어 (영상 해독을 맡김 — 없으면 이 코어에서)
+    pub fork: Option<&'d dyn crate::msx::Fork>,
     /// Gfx9000(V9990)과 그림 작업 메모리. 없으면 화면 13·14 는 오류 6, IDENT 의 V9990 비트(40h)도 꺼짐
     pub v9: Option<V9Out<'d, 'v>>,
+    /// 카트리지 자체 화면의 그림 버퍼 (`mmcart`, 점 `0x00RRGGBB`). 없으면 OPEN 의 P4 = 15 는 오류 6, EXTCAP caps2 bit0 도 꺼짐
+    pub cart: Option<&'d mut [u32]>,
     /// 영상 화면 변환(줄이기·YUV→RGB)을 일꾼 코어와 나눠 할 길 (구조조정 P6). `None` 이면 늘 혼자 — 결과는 같다
     pub par: Option<&'d dyn Duo>,
 }
@@ -183,11 +190,42 @@ pub struct MmVid {
     mp_aoff: bool,
     mp_base: u32,
     mp_el_last: u32,
+    /// 섞어 놓고 아직 소리 카드에서 안 나온 만큼 (ms) — 그림을 그만큼 늦춰 입 모양을 맞춤
+    snd_lag: u32,
+    /// `snd_lag` 를 고르게 하는 값 (ms × 64) — 대기 양은 순간마다 크게 흔들려 그대로 쓰면 그림이 들쭉날쭉
+    snd_lag_q: u32,
+    /// 시험판 기록: 영상 명령·오류·상태·출력 길 (셸이 가져가 로그에 남김, 바이트뿐 — 글자는 셸 쪽). 16 바이트 + 영상 시각.
+    /// 명령(`c < 0xE0`): [명령, 인자0~5, 상태, 열기 오류, 비트(`dbits`), 파일 확장자 3, 인자8·9·10]
+    /// 0xE1 오류 [E1, 줄(2), 코드, 이유, 상태, 인자4(P4), 화면, 비트, …] · 0xE2 상태 바뀜 [E2, 앞, 뒤, 까닭] · 0xE3 능력 [E3, 1 IDENT·2 EXTCAP, 능력, 비트]
+    /// 0xE4 출력 길 [E4, 플래그, P4, 쓴 화면, R#20, 길, VRAM 마스크>>12, R#25, 파일 크기(4)] · 0xE5 첫 그림 · 0xE6 첫 소리 · 0xE7 첫 포트 쓰기 [E7, 포트, 값] · 0xEE 끝남
+    notes: [([u8; 16], u32); 32],
+    note_n: u8,
+    /// 명령마다 받은 횟수와 마지막으로 적은 값의 지문 (되풀이를 줄여 적으려고), 포트 쓰기 수·명령 바이트 수·오류 수·마지막 명령
+    cmd_n: [u32; 64],
+    cmd_sig: [u32; 64],
+    n_wr: u32,
+    n_cw: u32,
+    n_err: u32,
+    last_cmd: u8,
+    /// 지금 명령을 받을 때의 장치 비트 (오류 기록에 붙임)
+    cmd_bits: u8,
+    /// 이번에 연 영상의 첫 그림·첫 소리를 이미 적었는가
+    first_pic: bool,
+    first_au: bool,
+    open_err: u8,
     mp_stall: u32,
     /// V9990 으로 내보내는 중이면 그 화면 번호(13·14), 첫 프레임을 이미 냈는가, 앞 프레임 오차 확산 결과 상태
     v9m: i32,
     v9_first: bool,
     v9prev: V9Prev,
+    /// 카트리지 자체 화면 (P4 = 15) 상태: 켜짐·크기·`seq` — 그림 점은 `VidDev.cart` 버퍼에
+    cart: CartScreen,
+    /// 이번에 연 MP4 가 자체 화면(P4 = 15)용인가 — 영상이 끝나 화면이 꺼진 뒤에도 VDP 를 쓰지 않고, 다시 PLAY 하면 자체 화면을 다시 켬
+    cart_mode: bool,
+    /// 이번에 연 MP4 를 P4 = 16 (SUPERIMPOSE) 으로 열었는가 — 겹침은 이 영상에서만
+    superimpose: bool,
+    /// 시험판 기록에 낸 TEXT 줄 수 (상한 [`TEXT_LOG_MAX`])
+    text_lines: u16,
     /// 영상 썸네일 (02h EXTCAP·31h THUMB·32h THUMBGET·33h THUMBABORT) — 재생 상태와 따로
     thumb: Thumb,
 }
@@ -210,6 +248,14 @@ struct BarCtx {
 
 fn slen(s: &[u8]) -> usize {
     s.iter().position(|&c| c == 0).unwrap_or(s.len())
+}
+
+/// TEXT(30h) 시험판 기록 줄의 총 상한 (이 판의 로그 폭주 방지)
+const TEXT_LOG_MAX: u16 = 40;
+
+/// 짧은 바이트열의 지문 (시험판 기록에서 같은 값이 되풀이되는지 보려고)
+fn fnv_sig(b: &[u8]) -> u32 {
+    b.iter().fold(0x811C_9DC5u32, |h, &x| (h ^ u32::from(x)).wrapping_mul(0x0100_0193))
 }
 
 /// 걸려 있는 화면 읽기가 없음
@@ -248,6 +294,9 @@ pub(crate) fn vrd_nb(host: &mut dyn UsbHost, which: u8, path: &[u8], off: u32, b
     Some(true)
 }
 
+/// 영상 해독을 맡기는 일꾼 칸 (화면 변환 분담과 같은 칸 — 그림을 올린 뒤에 맡기므로 겹치지 않음)
+const VID_SLOT: usize = 1;
+
 struct FileRd<'a> {
     host: &'a mut dyn UsbHost,
     path: &'a [u8],
@@ -259,6 +308,27 @@ impl Mp4Read for FileRd<'_> {
     }
     fn now_ms(&mut self) -> Option<u32> {
         self.host.now_ms()
+    }
+}
+
+/// 영상 재생 중의 읽기: 호스트가 받아 둔 것에서 읽고 ([`UsbHost::read_vid_nb`] — 앞을 미리 받아 둠), 아직이면 `read_nb` 는 `None`.
+/// 꼭 지금 필요한 `read` 는 아직일 때만 기다림
+struct StreamRd<'a>(FileRd<'a>);
+
+impl Mp4Read for StreamRd<'_> {
+    fn read(&mut self, off: u32, buf: &mut [u8]) -> bool {
+        match self.read_nb(off, buf) {
+            Some(r) => r,
+            None => self.0.read(off, buf),
+        }
+    }
+    fn read_nb(&mut self, off: u32, buf: &mut [u8]) -> Option<bool> {
+        // 받은 덩어리는 호스트에 남아 있으므로 `None` 뒤 다시 부를 때는 처음부터
+        let mut done = 0usize;
+        vrd_nb(&mut *self.0.host, 0, self.0.path, off, buf, &mut done)
+    }
+    fn now_ms(&mut self) -> Option<u32> {
+        self.0.now_ms()
     }
 }
 
@@ -638,10 +708,28 @@ impl MmVid {
             mp_aoff: false,
             mp_base: 0,
             mp_el_last: 0,
+            snd_lag: 0,
+            snd_lag_q: 0,
+            notes: [([0; 16], 0); 32],
+            cmd_n: [0; 64],
+            cmd_sig: [0; 64],
+            n_wr: 0,
+            n_cw: 0,
+            n_err: 0,
+            last_cmd: 0,
+            cmd_bits: 0,
+            first_pic: false,
+            first_au: false,
+            note_n: 0,
+            open_err: 0,
             mp_stall: 0,
             v9m: 0,
             v9_first: false,
             v9prev: V9Prev::default(),
+            cart: CartScreen::new(),
+            cart_mode: false,
+            superimpose: false,
+            text_lines: 0,
             thumb: Thumb::new(),
         }
     }
@@ -715,6 +803,9 @@ impl MmVid {
         self.v9m = 0;
         self.v9_first = false;
         self.v9prev = V9Prev::default();
+        self.cart.end(); // 자체 화면으로 내보내던 중이면 끔 (셸이 MSX 화면으로 돌아감)
+        self.cart_mode = false;
+        self.superimpose = false;
         self.thumb.reset();
     }
 
@@ -767,8 +858,40 @@ impl MmVid {
         }
     }
 
-    /// 영상 끝·정지·리셋: V9990 화면을 끄고 VDP 화면으로 (9.0.23 `v9_end`)
-    fn v9_end(&mut self, dev: &mut VidDev<'_, '_>) {
+    /// 카트리지 자체 화면의 상태 (셸이 켜짐·크기·`seq` 를 봄)
+    pub fn cart_screen(&self) -> &CartScreen {
+        &self.cart
+    }
+
+    /// 이번에 연 영상이 자체 화면(P4 = 15)용인가 (화면이 꺼진 뒤에도 STOP 까지 참)
+    pub fn cart_mode(&self) -> bool {
+        self.cart_mode
+    }
+
+    /// 지금 연 영상이 P4 = 16 (SUPERIMPOSE) 인가 — 셸은 이때만 원래 화질 그림을 겹침
+    pub fn superimpose(&self) -> bool {
+        self.superimpose && self.mp4 && self.opened
+    }
+
+    /// MSX 소프트 리셋: 자체 화면만 끔 (옛 길과 같이 영상·소리 재생은 그대로 두고 — 소프트 리셋은 `mmedia_reset` 을 안 부름 — MSX 화면을 가리지 않게).
+    /// 다시 PLAY 하면 자체 화면이 다시 켜짐
+    pub fn cart_hide(&mut self) {
+        self.cart.end();
+    }
+
+    /// 셸이 알리는 그림 칸 크기 (0 = 모름) — 다음 OPEN 때 자체 화면 크기를 고르는 데 씀
+    pub fn set_cart_target(&mut self, w: u32, h: u32) {
+        self.cart.target_w = w;
+        self.cart.target_h = h;
+    }
+
+    /// 일꾼 코어가 있어 영상 해독·화면 변환을 나눠 할 수 있나 (자체 화면 크기를 고르는 기준)
+    fn workers(dev: &VidDev<'_, '_>) -> bool {
+        dev.fork.is_some_and(|f| f.has_slot(VID_SLOT) && f.lanes() > 1)
+    }
+
+    /// 영상 끝·정지·리셋: V9990 화면·카트리지 자체 화면을 끄고 VDP 화면으로 (9.0.23 `v9_end`)
+    fn screen_end(&mut self, dev: &mut VidDev<'_, '_>) {
         if let Some(o) = dev.v9.as_mut()
             && self.v9m != 0
         {
@@ -776,9 +899,22 @@ impl MmVid {
         }
         self.v9m = 0;
         self.v9_first = false;
+        self.cart.end();
         if let Some(e) = dev.mp4.as_deref_mut() {
             e.set_raw(false);
         }
+    }
+
+    /// 끝난 MP4 썸네일의 단계별 프레임 수 (시험판 로그)
+    pub fn take_thumb_ticks(&mut self) -> Option<[u16; 4]> {
+        self.thumb.take_stage_ticks()
+    }
+
+    /// 소리가 나오기까지 걸리는 시간 (ms, 셸이 프레임마다 알려 줌)
+    pub fn set_sound_lag(&mut self, ms: u32) {
+        let ms = ms.min(300);
+        self.snd_lag_q = if self.snd_lag_q == 0 { ms * 64 } else { self.snd_lag_q - self.snd_lag_q / 64 + ms };
+        self.snd_lag = self.snd_lag_q / 64;
     }
 
     /// 지금 재생 중인가 (9.0.23 `mmvid_playing`)
@@ -1026,6 +1162,32 @@ impl MmVid {
 
     /// 마지막 그림 + 글자 줄 → VRAM·팔레트 (9.0.23 `mp4_present`; V9990 출력은 없음)
     fn mp4_present(&mut self, dev: &mut VidDev<'_, '_>) {
+        if dev.mp4.as_deref().is_some_and(|e| e.bg_busy()) {
+            return; // 일꾼이 그림을 만드는 중 — `shown` 을 그대로 두어 다음에
+        }
+        if self.mp4 && !self.first_pic && (self.v9m != 0 || self.cart.active || dev.mp4.as_deref().is_some_and(|e| e.pic().is_some())) {
+            self.first_pic = true;
+            self.push_note([0xE5, self.v9m as u8, u8::from(self.cart.active), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // 시험판: 첫 그림이 나옴
+        }
+        if self.cart_mode && !self.cart.active {
+            self.shown = 0;
+            return; // 자체 화면용으로 연 영상이 끝난 뒤: MSX 화면(VDP)에는 아무것도 쓰지 않음
+        }
+        if self.cart.active {
+            // 카트리지 자체 화면으로: VDP·VRAM·팔레트는 건드리지 않고 자기 버퍼에만 그림 (영상 둘레 띠·글자 줄 바탕은 검정)
+            let par = dev.par;
+            let (w, h) = (self.cart.w as usize, self.cart.h as usize);
+            if let (Some(buf), Some(eng)) = (dev.cart.as_deref_mut(), dev.mp4.as_deref()) {
+                let bs = BarState { hidden: !self.ov_on, paused: self.paused, level: self.bar_level, cur: (u64::from(self.mp_us) * 15 / 1_000_000) as u32, total: self.frames };
+                let ov = if self.ov_on { Some(&self.ov[..]) } else { None };
+                if mmcart::frame_cart(buf, w, h, ov, if self.bar { Some(&bs) } else { None }, eng, par) {
+                    self.cart.seq = self.cart.seq.wrapping_add(1);
+                }
+                self.bar_key = self.bar_key_now();
+            }
+            self.shown = 0;
+            return;
+        }
         if self.v9m != 0 {
             // V9990 으로 (글자 줄은 안 얹음). 위아래 띠 = 왼쪽·오른쪽 여백과 같은 MSX 테두리 색
             let p = dev.vdp.palette[usize::from(dev.vdp.backdrop() & 15)];
@@ -1095,6 +1257,10 @@ impl MmVid {
         } else {
             vram_put(dev.vdp, 0, &self.img[..bytes]);
         }
+        // 겹쳐 그릴 원래 화질 그림을 같이 잡아 둠
+        if let Some(e) = dev.mp4.as_deref_mut() {
+            e.latch();
+        }
         self.shown = 0;
     }
 
@@ -1104,9 +1270,9 @@ impl MmVid {
             return;
         }
         let (Some(eng), Some(snd)) = (dev.mp4.as_deref_mut(), dev.snd.as_deref_mut()) else { return };
-        let mut rd = FileRd { host: &mut *dev.host, path: &self.path };
+        let mut rd = StreamRd(FileRd { host: &mut *dev.host, path: &self.path });
         let mut k = 0;
-        while k < maxf && snd.ext_free() > 4096 {
+        while k < maxf && snd.ext_free() > 4096 && eng.audio_ready(&mut rd) {
             match eng.audio_next(&mut rd) {
                 None => {
                     snd.ext_finish();
@@ -1165,12 +1331,19 @@ impl MmVid {
 
     /// MP4 재생 중 프레임 끝마다 (9.0.23 `mp4_tick`): 소리 시계에 맞춰 영상 시계를 가게 하고 그림을 만들어 올림
     fn mp4_tick(&mut self, dev: &mut VidDev<'_, '_>) {
+        // 끝난 해독 일을 칸에서 비움 (재생을 멈춘 뒤 남아 있으면 끌 때 `join slots` 에 걸려 있었음)
+        if let Some(f) = dev.fork
+            && f.has_slot(VID_SLOT)
+        {
+            f.poll(VID_SLOT);
+        }
         if dev.mp4.is_none() {
             return;
         }
-        if dev.v9.is_none() && self.v9m != 0 {
-            self.v9_end(dev); // 내보내던 Gfx9000 이 없어짐
+        if (dev.v9.is_none() && self.v9m != 0) || (dev.cart.is_none() && self.cart.active) {
+            self.screen_end(dev); // 내보내던 Gfx9000 이나 자체 화면 버퍼가 없어짐
         }
+        let mut post = None;
         if self.playing && !self.paused {
             let tk = if dev.vdp.reg[9] & 2 != 0 { 20000u32 } else { 16667 };
             if self.mp_au && !self.mp_aoff && dev.snd.is_some() {
@@ -1179,10 +1352,16 @@ impl MmVid {
                 if !self.mp_aon {
                     snd.ext_play(true);
                     self.mp_aon = true;
+                    if !self.first_au {
+                        self.first_au = true;
+                        self.push_note([0xE6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // 시험판: 첫 소리가 나감
+                    }
                 }
                 let el = snd.ext_elapsed();
                 // 소리 시계(el)가 한꺼번에 뛰어도 그림이 뚝뚝 끊기지 않게, 화면 시계는 프레임마다 일정하게 가고 소리 시계 쪽으로 천천히 맞춤
-                let a_us = self.mp_base.wrapping_add((u64::from(el) * 1000 / 48000) as u32).wrapping_mul(1000);
+                // 귀에 들리는 위치 = 섞은 위치 - 대기 중인 소리
+                let heard = ((u64::from(el) * 1000 / 48000) as u32).saturating_sub(self.snd_lag);
+                let a_us = self.mp_base.wrapping_add(heard).wrapping_mul(1000);
                 let d = a_us.wrapping_sub(self.mp_us) as i32;
                 if !self.mp_clk || !(-250_000..=250_000).contains(&d) {
                     self.mp_us = a_us;
@@ -1208,21 +1387,34 @@ impl MmVid {
                 self.mp_us = self.mp_us.wrapping_add(tk);
             }
             let t = self.mp_us / 1000;
-            let r = self.eng_frame(dev, t, 12); // 해독은 한 프레임에 12 ms 까지 (9.0.23)
+            // 일꾼 코어가 있으면 해독은 거기서 (MSX 는 기다리지 않음): 다 된 그림을 거둬 올리고, 다음 것은 아래에서 맡김
+            let bg = dev.fork.is_some_and(|f| f.has_slot(VID_SLOT) && f.lanes() > 1) && dev.mp4.as_deref().is_some_and(|e| e.bg_ready());
+            let r = if bg {
+                dev.mp4.as_deref_mut().and_then(|e| e.bg_collect()).unwrap_or(0)
+            } else {
+                self.eng_frame(dev, t, 12) // 해독은 한 프레임에 12 ms 까지 (9.0.23)
+            };
             if r > 0 {
                 self.mp4_present(dev);
             }
+            post = bg.then_some(t);
             let ended = dev.mp4.as_deref().is_some_and(|e| e.ended());
             if (r < 0 || ended) && t >= self.mp_len_ms {
                 self.playing = false;
-                self.status |= ST_END;
+                if r < 0 {
+                    self.cmd_bits = self.dbits(dev);
+                    self.note_err(line!() as u16, 0xF3, r); // 해독기가 프레임을 못 냄 (음수)
+                }
+                self.st_set(ST_END, 1);
+                self.cmd_bits = self.dbits(dev);
+                self.note_cmd(0xEE, true);
                 if self.mp_au {
                     if let Some(s) = dev.snd.as_deref_mut() {
                         s.ext_play(false);
                     }
                     self.mp_aon = false;
                 }
-                self.v9_end(dev); // 영상이 끝나면 V9990 화면을 끄고 VDP 화면으로
+                self.screen_end(dev); // 영상이 끝나면 V9990 화면을 끄고 VDP 화면으로
             }
         }
         if self.bar && self.opened && self.shown >= 0 && self.bar_key_now() != self.bar_key {
@@ -1230,6 +1422,21 @@ impl MmVid {
         }
         if self.shown < 0 {
             self.mp4_present(dev);
+        }
+        // 그림을 다 올린 뒤에 맡김 (맡긴 동안은 엔진의 그림을 못 봄)
+        if let Some(t) = post
+            && self.playing
+        {
+            self.bg_post(dev, t);
+        }
+    }
+
+    fn bg_post(&mut self, dev: &mut VidDev<'_, '_>, t: u32) {
+        let (Some(eng), Some(fork)) = (dev.mp4.as_deref_mut(), dev.fork) else { return };
+        let mut rd = StreamRd(FileRd { host: &mut *dev.host, path: &self.path });
+        let spawned = eng.bg_post(&mut rd, t).map(|job| fork.spawn(VID_SLOT, job));
+        if spawned == Some(false) {
+            eng.bg_unpost(); // 앞에 물린 일이 아직 칸에 있음: 다음 프레임에
         }
     }
 
@@ -1255,7 +1462,8 @@ impl MmVid {
         match r {
             None => return None,
             Some(false) => {
-                self.status |= ST_ERR;
+                self.note_err(line!() as u16, 0xF4, -1); // 소리 조각 읽기 실패
+                self.st_set(ST_ERR, 3);
                 return Some(false);
             }
             Some(true) => {}
@@ -1296,8 +1504,16 @@ impl MmVid {
     }
 
     // ---- 열기 ----
+    #[track_caller]
     fn open_fail(&mut self, code: u8) {
-        self.status |= ST_ERR;
+        self.open_fail_at(core::panic::Location::caller().line() as u16, code, -1);
+    }
+
+    /// 열기 실패: `at` = 소스 줄 또는 0x8000+자리 번호(OPEN 의 검사 사슬), `why` = 해독기 이유(없으면 음수)
+    fn open_fail_at(&mut self, at: u16, code: u8, why: i32) {
+        self.open_err = code;
+        self.note_err(at, code, why);
+        self.st_set(ST_ERR, 2);
         self.res_clear();
         self.res_put(code);
     }
@@ -1351,12 +1567,13 @@ impl MmVid {
             return;
         }
         self.opened = true;
+        self.note_out(dev, scr, 2);
         self.res_clear();
     }
 
-    /// 열 수 있는 MP4 화면 번호인가 (5~8·10~12, 13·14 = V9990 은 Gfx9000 이 있을 때만)
-    fn scr_ok_mp4(scr: i32, v9: bool) -> bool {
-        (5..=8).contains(&scr) || scr == 12 || scr == 10 || scr == 11 || (mmv9::is(scr) && v9)
+    /// 열 수 있는 MP4 화면 번호인가 (5~8·10~12, 13·14 = V9990 은 Gfx9000 이 있을 때만, 15 = 카트리지 자체 화면은 그림 버퍼가 있을 때만)
+    fn scr_ok_mp4(scr: i32, v9: bool, cart: bool) -> bool {
+        (5..=8).contains(&scr) || scr == 12 || scr == 10 || scr == 11 || (mmv9::is(scr) && v9) || (scr == mmcart::P4_CART && cart)
     }
 
     fn cmd_open(&mut self, dev: &mut VidDev<'_, '_>) {
@@ -1372,7 +1589,16 @@ impl MmVid {
             }
             self.mp4 = false;
         }
-        self.v9_end(dev);
+        self.screen_end(dev);
+        self.first_pic = false;
+        self.first_au = false;
+        self.cart_mode = false;
+        // P4 = 16 은 여기부터 SCREEN 5 와 똑같이 다룸 (겹침 표시만 따로 적어 둠)
+        self.superimpose = false;
+        let superimpose = scr == i32::from(P4_SUPER);
+        if superimpose {
+            scr = 5;
+        }
         self.opened = false;
         self.playing = false;
         self.paused = false;
@@ -1431,45 +1657,66 @@ impl MmVid {
                 }
             }
         }
-        if scr != 2 && !Self::scr_ok_mp4(scr, dev.v9.is_some()) {
-            self.open_fail(MP4E_SCREEN); // MP4·MOV·M4V·AVI 는 설정 SCREEN 을 따름
+        if scr == mmcart::P4_CART && mmcart::pick(dev.cart.as_deref().map_or(0, <[u32]>::len), Self::workers(dev), (self.cart.target_w, self.cart.target_h)).is_none() {
+            self.open_fail_at(0x800E, MP4E_SCREEN, -1); // 자체 화면 메모리 없음 (오류 6 을 다시 씀)
+            return;
+        }
+        if scr != 2 && !Self::scr_ok_mp4(scr, dev.v9.is_some(), dev.cart.is_some()) {
+            self.open_fail_at(0x800B, MP4E_SCREEN, -1); // MP4·MOV·M4V·AVI 는 설정 SCREEN 을 따름
             return;
         }
         if scr != 2 {
             // MP4: 구조만 읽어 INFO·오류 코드
             let mut e = mp4info::probe(&mut FileRd { host: &mut *dev.host, path: &self.path }, self.fsize, &mut self.mi);
+            let mut at: u16 = if e == MP4E_NONE { 0 } else { 0x8001 }; // 시험판 기록: 어느 검사에서 걸렸는가
             self.mi_ok = e == MP4E_NONE;
             let (w, hh) = (u32::from(self.mi.width), u32::from(self.mi.height));
             if (e == MP4E_NONE || e == MP4E_NOMOOV) && w != 0 && !mp4info::lim_size_ok(w, hh) {
                 e = MP4E_TOOBIG; // 4K 는 조각 MP4 여도 "크기 초과" 로 안내
+                at = 0x8002;
             }
             if e == MP4E_NONE && self.mi.vcodec == 0x6176_6331 /* avc1 */ && self.mi.avc_profile != 66 && self.mi.avc_profile != 77 && self.mi.avc_profile != 100 {
                 e = MP4E_PROFILE;
+                at = 0x8003;
             }
             let v = &*dev.vdp;
             let v9o = mmv9::is(scr); // V9990 으로 내보냄
+            let cart = scr == mmcart::P4_CART; // 카트리지 자체 화면으로 내보냄 (VDP 를 안 씀: V9990 길과 같이 VDP 검사를 건너뜀)
+            let v9o_or_cart = v9o || cart;
             if e == MP4E_NONE && v9o && dev.v9.is_none() {
                 e = MP4E_SCREEN; // Gfx9000 없음 (AVI 도 V9990 으로 내보냄)
+                at = 0x8004;
             }
-            if e == MP4E_NONE && !v9o && (!v.v9938 || scr == 10 || scr == 11) {
+            if e == MP4E_NONE && !v9o_or_cart && (!v.v9938 || scr == 10 || scr == 11) {
                 e = MP4E_SCREEN; // MSX1·10/11
+                at = 0x8005;
             }
-            if e == MP4E_NONE && !v9o && scr == 12 && !v.v9958 {
+            if e == MP4E_NONE && !v9o_or_cart && scr == 12 && !v.v9958 {
                 e = MP4E_SCREEN; // YJK 는 V9958 이상만
+                at = 0x8006;
             }
-            if e == MP4E_NONE && !v9o && (scr == 8 || scr == 12) && v.vram_mask < 0x1FFFF {
+            if e == MP4E_NONE && !v9o_or_cart && (scr == 8 || scr == 12) && v.vram_mask < 0x1FFFF {
                 scr = 5; // VRAM 64KB 면 SCREEN 5(16색)로 대신
             }
-            if e == MP4E_NONE && !v9o && scr == 7 && v.vram_mask < 0x1FFFF {
+            if e == MP4E_NONE && !v9o_or_cart && scr == 7 && v.vram_mask < 0x1FFFF {
                 e = MP4E_SCREEN;
+                at = 0x8007;
             }
+            let mut why = -1i32;
             self.mp_clk = false;
             if e == MP4E_NONE {
                 let (lines, fit, dither, maxfps) = (i32::from(self.arg[5]), i32::from(self.arg[8]), i32::from(self.arg[9]), i32::from(self.arg[10]));
                 e = match dev.mp4.as_deref_mut() {
-                    None => MP4E_NODECODER, // 해독기가 없는 판
+                    None => {
+                        at = 0x8008;
+                        MP4E_NODECODER // 해독기가 없는 판
+                    }
                     Some(eng) => {
-                        let mut e = eng.open(&mut FileRd { host: &mut *dev.host, path: &self.path }, self.fsize, if v9o { 5 } else { scr }, lines, fit, dither, maxfps);
+                        let mut e = eng.open(&mut FileRd { host: &mut *dev.host, path: &self.path }, self.fsize, if v9o_or_cart { 5 } else { scr }, lines, fit, dither, maxfps);
+                        if e != MP4E_NONE {
+                            at = 0x8009;
+                            why = eng.why();
+                        }
                         if e == MP4E_PROFILE {
                             e = mp4info::lim_error_from_why(eng.why()); // 이유에 따라 4(프로파일) / 13(크기) / 14(해독 실패)
                         }
@@ -1478,15 +1725,33 @@ impl MmVid {
                 };
             }
             if e != MP4E_NONE {
-                self.open_fail(e);
+                self.open_fail_at(at, e, why);
                 return;
             }
+            self.note_out(dev, scr, if cart { 4 } else { u8::from(v9o) });
             self.mp4 = true;
+            self.superimpose = superimpose;
             self.mp_us = 0;
             self.mp_len_ms = dev.mp4.as_deref().map_or(0, |e| e.len_ms());
             let f = (u64::from(self.mp_len_ms) * 15 / 1000) as u32;
             self.frames = if f != 0 { f } else { 1 };
-            if v9o {
+            if cart {
+                // 15 는 VDP 도 V9990 도 건드리지 않고 카트리지 자기 버퍼에 (해독 그림은 변환 없이 `rgb32` 로 바로)
+                self.bar = true;
+                self.bar_level = 0;
+                self.bar_key = !0;
+                if let Some(e) = dev.mp4.as_deref_mut() {
+                    e.set_raw(true);
+                }
+                let len = dev.cart.as_deref().map_or(0, <[u32]>::len);
+                if let Some((w, h)) = mmcart::pick(len, Self::workers(dev), (self.cart.target_w, self.cart.target_h)) {
+                    if let Some(b) = dev.cart.as_deref_mut() {
+                        b[..w * h].fill(0); // 처음 한 장이 나오기 전엔 검정
+                    }
+                    self.cart.begin(w, h);
+                    self.cart_mode = true;
+                }
+            } else if v9o {
                 // 13·14 는 VDP 를 건드리지 않고 V9990 포트로
                 self.bar = true;
                 self.bar_level = 0;
@@ -1506,8 +1771,14 @@ impl MmVid {
             }
             self.eng_frame(dev, 0, 0);
             self.mp4_present(dev);
+            if dev.snd.is_none() {
+                self.note_err(0x800C, 0xF1, -1); // 소리 장치 없음 — 소리 없이 재생
+            }
             if dev.snd.is_some() {
                 let au = dev.mp4.as_deref_mut().is_some_and(|e| e.audio_open(&mut FileRd { host: &mut *dev.host, path: &self.path }));
+                if !au {
+                    self.note_err(0x800D, 0xF2, -1); // 소리 길이 없거나 열기 실패 — 소리 없이 재생
+                }
                 if au {
                     if let Some(s) = dev.snd.as_deref_mut() {
                         s.ext_open();
@@ -1543,6 +1814,7 @@ impl MmVid {
             return;
         }
         self.opened = true;
+        self.note_out(dev, 2, 3);
         self.res_clear(); // INFO 를 OPEN 직후에 읽어도 되게 미리 채움
     }
 
@@ -1567,6 +1839,8 @@ impl MmVid {
     }
 
     fn command(&mut self, c: u8, dev: &mut VidDev<'_, '_>) {
+        self.n_cw = self.n_cw.saturating_add(1);
+        self.last_cmd = c;
         self.cmd = c;
         self.argn = 0;
         self.txtm = false;
@@ -1577,6 +1851,8 @@ impl MmVid {
             if n == 0 {
                 self.ustat = dev.usb.run(dev.host, dev.avail, c, &self.arg);
                 self.cmd = 0;
+                self.cmd_bits = self.dbits(dev);
+                self.note_cmd(c, true);
             }
             return;
         }
@@ -1589,6 +1865,7 @@ impl MmVid {
                 for b in [b'X', b'V', b'D', 0x01, caps] {
                     self.res_put(b);
                 }
+                self.note_cap(1, caps, 0, dev);
             }
             0x08 => self.cmd_info(),
             // EXTCAP: 'E' 'X' 01h + 능력(bit0 썸네일 있음, bit1 느린 길 = 기다리지 않는 읽기가 없어 요청 동안 MSX 가 읽기를 기다림, bit2 대비 자동 조정) + 가로·세로(112·32).
@@ -1599,9 +1876,16 @@ impl MmVid {
                 let mp4_thumb = (self.mp4_caps || dev.mp4.is_some()) && io;
                 // MV 형식(MV2~MVC) 썸네일은 해독기 없이 되므로 읽을 길만 있으면 켠다 (bit3)
                 let caps = if io { (if mp4_thumb { mmthumb::CAP_THUMB } else { 0 }) | mmthumb::CAP_MV | mmthumb::CAP_CONTRAST | if dev.host.nb_chunk() == 0 { mmthumb::CAP_SLOW } else { 0 } } else { 0 };
-                for b in [b'E', b'X', mmthumb::EXT_VER, caps, mmthumb::TW as u8, mmthumb::TH as u8] {
+                // 끝 바이트 caps2 (옛 프로그램은 앞 6바이트만 읽어도 됨): bit0 카트리지 자체 화면 있음 · bit1 큰 화면 가능 · bit2 UI 층(꺼 둠) · bit3 SUPERIMPOSE(P4 = 16) 겹침 가능
+                let blen = dev.cart.as_deref().map_or(0, <[u32]>::len);
+                let caps2 = (if blen >= mmcart::SMALL_N { mmcart::CAP2_SCREEN } else { 0 }) | (if mmcart::large_ok(blen, Self::workers(dev)) { mmcart::CAP2_LARGE } else { 0 });
+                // 겹침은 일꾼 해독에서만 큰 그림이 나오고, SCREEN 5 라 MSX1 에는 없음
+                let over = dev.vdp.v9938 && Self::workers(dev) && dev.mp4.as_deref().is_some_and(|e| e.can_overlay());
+                let caps2 = caps2 | if over { mmcart::CAP2_SUPER } else { 0 };
+                for b in [b'E', b'X', mmthumb::EXT_VER, caps, mmthumb::TW as u8, mmthumb::TH as u8, caps2] {
                     self.res_put(b);
                 }
+                self.note_cap(2, caps, caps2, dev);
             }
             // TEXT: 인자(앞머리 5 + 글자)를 다 받으면 그림
             0x30 => {
@@ -1609,6 +1893,8 @@ impl MmVid {
                 self.tstat = 0;
                 self.txt_n = 0;
                 self.txt_pos = 0;
+                self.cmd_bits = self.dbits(dev);
+                self.note_cmd(0x30, true); // 시험판 기록: TEXT 시작 (처음 4 번만)
             }
             // OVL: 이후 25h 쓰기 4096 바이트가 글자 줄
             0x0D => self.ov_rx = 0,
@@ -1619,6 +1905,17 @@ impl MmVid {
         match c {
             // 인자 없는 명령은 바로 실행
             0x03 => {
+                if self.opened && self.mp4 && self.cart_mode && !self.cart.active {
+                    // 자체 화면용 영상이 끝난(또는 찾기만 한) 뒤 다시 재생: 자체 화면을 다시 켬
+                    let (w, h) = (self.cart.w as usize, self.cart.h as usize);
+                    if let Some(b) = dev.cart.as_deref_mut().filter(|b| b.len() >= w * h) {
+                        b[..w * h].fill(0);
+                        if let Some(e) = dev.mp4.as_deref_mut() {
+                            e.set_raw(true);
+                        }
+                        self.cart.begin(w, h);
+                    }
+                }
                 if self.opened && self.mp4 {
                     // 끝난 뒤 PLAY 면 처음부터
                     if self.status & ST_END != 0 {
@@ -1668,7 +1965,8 @@ impl MmVid {
                             e.close();
                         }
                         self.mp4 = false;
-                        self.v9_end(dev);
+                        self.screen_end(dev);
+                        self.cart_mode = false; // STOP: 자체 화면용 영상도 닫힘
                     } else {
                         Self::snd_cmd(dev, 0x04, 0);
                     }
@@ -1692,6 +1990,10 @@ impl MmVid {
             }
             _ => {}
         }
+        if Self::need_args(c) == 0 && !matches!(c, 0x01 | 0x02 | 0x2A | 0x30 | 0x0D) {
+            self.cmd_bits = self.dbits(dev); // 시험판 기록: 인자 없는 명령(PLAY·PAUSE·STOP·INFO·POS 따위)도 한 건씩
+            self.note_cmd(c, c >= 0x20);
+        }
     }
 
     /// TEXT(30h): 인자(앞머리 5 + 글자)를 다 받았을 때
@@ -1707,10 +2009,210 @@ impl MmVid {
         self.txt_pos = 0;
         self.txt_n = r;
         self.tstat = if r != 0 { 0 } else { ST_ERR };
+        self.note_text_done(n);
+    }
+
+    /// TEXT 줄 하나를 상한 안에서 넣음 (상한에 닿으면 알림 한 줄 0xE9)
+    fn text_note(&mut self, e: [u8; 16]) {
+        if self.text_lines < TEXT_LOG_MAX {
+            self.text_lines += 1;
+            self.push_note(e);
+        } else if self.text_lines == TEXT_LOG_MAX {
+            self.text_lines += 1;
+            self.push_note([0xE9, TEXT_LOG_MAX as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        }
+    }
+
+    /// 시험판 기록: TEXT 가 끝남 (글자 수·높이·너비·결과 상태·돌려줄 바이트 수 — 글자 내용은 적지 않음). 처음 4 번과 값이 바뀔 때만, 상태 오류면 오류 줄도
+    fn note_text_done(&mut self, chars: usize) {
+        let (h, mw) = (self.arg[1], u16::from(self.arg[2]) | u16::from(self.arg[3]) << 8);
+        let rn = self.txt_n.min(0xFFFF) as u16;
+        let mut e = [0u8; 16];
+        e[0] = 0xE8;
+        e[1] = chars.min(255) as u8;
+        e[2] = h;
+        e[3] = mw as u8;
+        e[4] = (mw >> 8) as u8;
+        e[5] = self.tstat;
+        e[6] = rn as u8;
+        e[7] = (rn >> 8) as u8;
+        e[8] = self.arg[0];
+        let k = 0x3F; // 쓰지 않는 칸을 TEXT 끝 횟수에
+        self.cmd_n[k] = self.cmd_n[k].saturating_add(1);
+        let sig = fnv_sig(&e[1..8]);
+        // 로그 폭주 방지: 처음 4 번과 값이 바뀔 때만, 그래도 TEXT 줄은 모두 합쳐 `TEXT_LOG_MAX` 줄까지 (넘으면 한 줄 알리고 그 뒤는 `diag_summary` 의 TEXT 수로만)
+        let log = self.cmd_n[k] <= 4 || sig != self.cmd_sig[k];
+        if log {
+            self.cmd_sig[k] = sig;
+            self.text_note(e);
+        }
+        if self.tstat & ST_ERR != 0 {
+            let k = 0x3E;
+            self.cmd_n[k] = self.cmd_n[k].saturating_add(1);
+            if self.cmd_n[k] <= 4 || sig != self.cmd_sig[k] {
+                self.cmd_sig[k] = sig;
+                self.cmd_bits = 0;
+                if self.text_lines < TEXT_LOG_MAX {
+                    self.note_err(line!() as u16, 0xF6, -1); // TEXT 가 상태 오류로 끝남
+                    self.text_lines += 1;
+                }
+            }
+        }
+    }
+
+    /// 장치 비트: 0 Gfx9000(V9990) 있음 · 1 열림 · 2 재생 · 3 멈춤 · 4 MP4 · 5 V9968 · 6 고속 고정(`force_hs`) · 7 V9958 이상
+    fn dbits(&self, dev: &VidDev<'_, '_>) -> u8 {
+        u8::from(dev.v9.is_some())
+            | u8::from(self.opened) << 1
+            | u8::from(self.playing) << 2
+            | u8::from(self.paused) << 3
+            | u8::from(self.mp4) << 4
+            | u8::from(dev.vdp.v9968) << 5
+            | u8::from(dev.vdp.force_hs) << 6
+            | u8::from(dev.vdp.v9958) << 7
+    }
+
+    /// 기록 하나를 줄에 넣음 (바로 앞 것과 같으면 안 적음, 다 차면 버림)
+    fn push_note(&mut self, e: [u8; 16]) {
+        let n = usize::from(self.note_n);
+        if n < self.notes.len() && (n == 0 || self.notes[n - 1].0 != e) {
+            self.notes[n] = (e, self.mp_us / 1000);
+            self.note_n += 1;
+        }
+    }
+
+    /// 파일 이름 끝의 확장자 3 글자 (소문자, 없으면 0)
+    fn ext3(&self) -> [u8; 3] {
+        let n = slen(&self.path);
+        let p = &self.path[..n];
+        let mut o = [0u8; 3];
+        if let Some(d) = p.iter().rposition(|&b| b == b'.')
+            && p.len() - d <= 4
+            && !p[d..].contains(&b'/')
+            && !p[d..].contains(&b'\\')
+        {
+            for (i, &b) in p[d + 1..].iter().enumerate().take(3) {
+                o[i] = b.to_ascii_lowercase();
+            }
+        }
+        o
+    }
+
+    /// 영상 명령 한 건 기록: 처음 4 번과, 상태·결과(되풀이 명령은 인자도)가 바뀐 때만 적음 (POS 같은 되풀이로 로그가 넘치지 않게). `quiet` = 처음 4 번만
+    fn note_cmd(&mut self, c: u8, quiet: bool) {
+        let mut e = [0u8; 16];
+        e[0] = c;
+        // 인자는 그 명령이 실제로 받은 수만 적음 (`arg` 는 명령이 바뀌어도 안 지워져 옛 TEXT 글자·경로가 남아 있을 수 있음). USB 직접 접근·TEXT·SETPATH·내부 기록은 인자를 적지 않음
+        let n = if (0x20..=0x2A).contains(&c) || c == 0x30 || c >= 0xE0 { 0 } else { self.argn.min(11) };
+        let mut a = [0u8; 11];
+        a[..n].copy_from_slice(&self.arg[..n]);
+        e[1..7].copy_from_slice(&a[..6]);
+        e[7] = self.status;
+        e[8] = self.open_err;
+        e[9] = self.cmd_bits | u8::from(self.opened) << 1 | u8::from(self.playing) << 2 | u8::from(self.paused) << 3 | u8::from(self.mp4) << 4;
+        e[10..13].copy_from_slice(&self.ext3());
+        e[13] = a[8];
+        e[14] = a[9];
+        e[15] = a[10];
+        if c == 0x2A {
+            // 경로 이름은 적지 않음: 드라이브와 길이만
+            e[1] = self.arg[0];
+            e[2] = slen(&self.dpath).min(255) as u8;
+            e[3..7].fill(0);
+            e[10..16].fill(0);
+        }
+        let k = usize::from(c & 0x3F);
+        self.cmd_n[k] = self.cmd_n[k].saturating_add(1);
+        let mut sig = 0x811C_9DC5u32;
+        let (from, to) = if c == 0x09 || c >= 0xE0 || quiet { (7, 10) } else { (1, 10) };
+        for &b in &e[from..to] {
+            sig = (sig ^ u32::from(b)).wrapping_mul(0x0100_0193);
+        }
+        let first = self.cmd_n[k] <= 4;
+        if first || (!quiet && sig != self.cmd_sig[k]) {
+            self.cmd_sig[k] = sig;
+            self.push_note(e);
+        }
+    }
+
+    /// 오류 한 건 기록: `at` = 소스 줄(1~) 또는 0x8000+자리 번호, `code` = 열기 오류 번호 또는 0xF0~, `why` = 해독기 이유(없으면 0xFF)
+    fn note_err(&mut self, at: u16, code: u8, why: i32) {
+        self.n_err = self.n_err.saturating_add(1);
+        let mut e = [0u8; 16];
+        e[0] = 0xE1;
+        e[1] = at as u8;
+        e[2] = (at >> 8) as u8;
+        e[3] = code;
+        e[4] = if why < 0 { 0xFF } else { why.min(254) as u8 };
+        e[5] = self.status;
+        e[6] = if self.cmd == 0x11 { self.arg[4] } else { 0 }; // 열기 오류에만 P4 (다른 명령의 옛 인자는 안 적음)
+        e[7] = self.cmd;
+        e[8] = self.cmd_bits;
+        e[9] = self.open_err;
+        e[10..13].copy_from_slice(&self.ext3());
+        self.push_note(e);
+    }
+
+    /// 상태 비트 설정 (END·ERR 가 서는 까닭을 기록): why 1 영상 끝남·해독 끝 2 열기 실패 3 소리 읽기 실패 4 그림 읽기 실패 5 MV 끝
+    fn st_set(&mut self, bit: u8, why: u8) {
+        let old = self.status;
+        self.status |= bit;
+        if old != self.status {
+            self.push_note([0xE2, old, self.status, why, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        }
+    }
+
+    /// 영상 출력 길 한 줄: 길 0 MP4→VDP 화면 · 1 MP4→V9990 · 2 MV5~MVC · 3 MV2 · 4 MP4→카트리지 자체 화면 (끝에 자체 화면 크기 가로·세로 u16 둘, 열 때 정함)
+    fn note_out(&mut self, dev: &VidDev<'_, '_>, scr: i32, path: u8) {
+        let v = &*dev.vdp;
+        let fl = u8::from(v.v9968) | u8::from(v.force_hs) << 1 | u8::from(v.v9958) << 2 | u8::from(v.v9938) << 3 | u8::from(dev.v9.is_some()) << 4 | u8::from(dev.snd.is_some()) << 5 | u8::from(dev.mp4.is_some()) << 6 | u8::from(dev.fork.is_some_and(|f| f.has_slot(VID_SLOT) && f.lanes() > 1)) << 7;
+        let z = self.fsize.to_le_bytes();
+        // 자체 화면이면 정한 크기(가로·세로 u16 둘)도 적음 (OPEN 이 곧 같은 값으로 켬)
+        let (cw, ch) = if path == 4 { mmcart::pick(dev.cart.as_deref().map_or(0, <[u32]>::len), Self::workers(dev), (self.cart.target_w, self.cart.target_h)).unwrap_or((0, 0)) } else { (0, 0) };
+        self.push_note([0xE4, fl, self.arg[4], scr as u8, v.reg[20], path, (v.vram_mask >> 12) as u8, v.reg[25], z[0], z[1], z[2], z[3], cw as u8, (cw >> 8) as u8, ch as u8, (ch >> 8) as u8]);
+    }
+
+    /// 능력 응답 기록 (IDENT·EXTCAP): 처음 4 번과 값이 바뀔 때
+    fn note_cap(&mut self, which: u8, caps: u8, caps2: u8, dev: &VidDev<'_, '_>) {
+        let k = usize::from(which);
+        self.cmd_n[k] = self.cmd_n[k].saturating_add(1);
+        let sig = u32::from(caps) | u32::from(dev.vdp.v9968) << 8 | u32::from(caps2) << 16;
+        if self.cmd_n[k] <= 4 || self.cmd_sig[k] != sig {
+            self.cmd_sig[k] = sig;
+            self.push_note([0xE3, which, caps, self.dbits(dev), caps2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        }
+    }
+
+    /// 시험판 요약: [포트 쓰기, 명령 바이트, 받은 명령 합, OPEN 수, PLAY 수, 오류 수, 마지막 명령, 상태, TEXT 끝 수]
+    pub fn diag_summary(&self) -> [u32; 9] {
+        let total = self.cmd_n.iter().fold(0u32, |a, &b| a.saturating_add(b));
+        [self.n_wr, self.n_cw, total, self.cmd_n[0x11], self.cmd_n[3], self.n_err, u32::from(self.last_cmd), u32::from(self.status), self.cmd_n[0x3F]]
+    }
+
+    /// 쌓인 기록을 하나씩 가져감
+    pub fn take_note(&mut self) -> Option<([u8; 16], u32)> {
+        if self.note_n == 0 {
+            return None;
+        }
+        let e = self.notes[0];
+        self.notes.copy_within(1.., 0);
+        self.note_n -= 1;
+        Some(e)
     }
 
     /// 인자를 다 받은 뒤
     fn run_with_args(&mut self, dev: &mut VidDev<'_, '_>) {
+        let c = self.cmd;
+        if c == 0x11 {
+            self.open_err = 0;
+        }
+        self.cmd_bits = self.dbits(dev);
+        self.run_cmd(dev);
+        self.cmd_bits = self.dbits(dev);
+        self.note_cmd(c, c >= 0x20);
+    }
+
+    fn run_cmd(&mut self, dev: &mut VidDev<'_, '_>) {
         if let Some(n) = MmUsb::args(self.cmd)
             && n > 0
         {
@@ -1830,6 +2332,10 @@ impl MmVid {
 
     /// 포트 쓰기 (24h~27h)
     pub fn write(&mut self, port: u8, v: u8, dev: &mut VidDev<'_, '_>) {
+        self.n_wr = self.n_wr.saturating_add(1);
+        if self.n_wr == 1 {
+            self.push_note([0xE7, port & 3, v, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // 시험판: 카트리지 포트에 처음 들어온 바이트
+        }
         match port & 3 {
             0 => self.command(v, dev),
             1 => {
@@ -1856,6 +2362,8 @@ impl MmVid {
                         let n = self.argn - 1;
                         self.dpath[..n].copy_from_slice(&self.arg[1..self.argn]);
                         self.dpath_ok = true;
+                        self.cmd_bits = self.dbits(dev);
+                        self.note_cmd(0x2A, true);
                         self.argn = 0;
                         self.cmd = 0;
                     } else if self.argn > 129 {
@@ -1869,6 +2377,8 @@ impl MmVid {
                     // TEXT: 글자 수(5번째)만큼 더 받음
                     if self.argn >= 5 && self.arg[4] > 200 {
                         self.tstat = ST_ERR;
+                        self.txt_n = 0;
+                        self.note_text_done(usize::from(self.arg[4])); // 글자 수가 너무 많아 거절
                         self.cmd = 0;
                     } else if self.argn >= 5 && self.argn >= 5 + usize::from(self.arg[4]) {
                         self.run_text(dev);
@@ -1932,7 +2442,10 @@ impl MmVid {
             } else {
                 match self.draw_try(dev, want as u32, true) {
                     Some(true) => {}
-                    Some(false) => self.status |= ST_ERR,
+                    Some(false) => {
+                        self.note_err(line!() as u16, 0xF5, -1); // 화면 읽기 실패
+                        self.st_set(ST_ERR, 4);
+                    }
                     None => self.late_draws += 1, // 화면 읽기가 아직 — 다음 프레임에 다시 (그때의 위치 프레임으로)
                 }
             }
@@ -1950,7 +2463,7 @@ impl MmVid {
                 Self::snd_cmd(dev, 0x04, 0);
                 self.playing = false;
                 self.snd_started = false;
-                self.status |= ST_END;
+                self.st_set(ST_END, 5);
                 self.stall = 0;
             }
         } else {

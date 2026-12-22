@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-07
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! 화면 효과·모니터 흉내·화면 조절 — 9.0.23 `kernel/fe.c`(`video_adjust`·`monitor_tint`·설정 표 `fe_opts`)·`kernel/libm.c`(`gamma_lut`)·
 //! `kernel/fe_monemu.inc`(모니터 에뮬레이션·번짐·잔상·잡음)의 픽셀 식을 그대로 옮김. 같은 입력 줄에서 같은 RGB 가 나온다
 //! (`tools/ui3/c_fx_ref.sh` 가 C 쪽 해시를 만들고 이 파일의 시험이 비교한다).
@@ -87,7 +87,7 @@ impl Video {
             } else {
                 d.scan_last
             },
-            vsrc: c.vsrc.unwrap_or(d.vsrc),
+            vsrc: d.vsrc, // 화면 소스는 고르는 칸이 없어 늘 자동 (2026-12-22) — 저장돼 있던 `VideoSource` 는 따르지 않음
         }
     }
 

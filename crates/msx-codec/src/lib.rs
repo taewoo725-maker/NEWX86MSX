@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-11-28
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! L3 영상·소리 코덱 — 순수 계산 (구조조정 P2 에서 msx-core 에서 기계적으로 떼어 냄, 동작은 그대로).
 //!
 //! msx-core 는 이 모듈들을 같은 이름으로 다시 내보낸다(`msx_core::mp4play` 등 — 셸·다른 크레이트의 길은 그대로).
@@ -15,8 +15,10 @@
 pub mod aac;
 pub mod alac;
 pub mod avi;
+pub mod mkv;
 pub mod gunzip;
 pub mod h264;
+pub mod hipic;
 pub mod jpegdec;
 pub mod jpegw;
 pub mod mmplay;

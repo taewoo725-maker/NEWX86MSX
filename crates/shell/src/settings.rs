@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-20
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! 설정 파일: USB 루트의 `x86msx.ini` (9.0.23 과 같은 파일) — 시험용 표식 파일(`MACHINE.TXT`·`USBIO.TXT`·`DISKWRITE.TXT`·`MOUSE.TXT`)을 대신한다.
 //!
 //! 꼴은 9.0.23 `x86msx.ini` 와 같다(`fe.c ini_parse_lines`): `키=값` 한 줄에 하나, `;` 로 시작하면 주석, `[구역]` 줄은 무시,
@@ -271,6 +271,10 @@ pub struct Settings {
     /// VDP 종류 (`VdpKind=`, 0 자동 · 1 V9968 · 2 기종 VDP — 옵션>화면, x86msx.ini 전체 공통, 없으면 0). 자동 = 기종 VDP 가 TMS 계열이면 원래대로, 아니면 V9968.
     /// 옛 V9968 카트리지(종류 71, `Cart<n>Special=171`)는 없어졌고 그 값은 읽어도 무시한다
     pub vdp_kind: Option<u8>,
+    /// V9968 고속 스위치 (`V9968Fast=`, 기본 켬 — 끄면 프로그램이 R#20 HS 를 켤 때만 고속, 실제 칩 기본 동작)
+    pub v9968_fast: Option<bool>,
+    /// 동영상 화질 보정 — 없으면 켬
+    pub vid_sharp: Option<bool>,
     /// FM Towns 음원 (YM2612 + RF5C68, MSX 포트 18h~1Dh) — 9.0.23 설정 키 `SwFMTowns` (0 따름·1 끔·2 켬, 켬일 때만 장치가 붙음). 슬롯 안 씀
     pub fm_towns: Option<u8>,
     /// 소리 탭의 장치 스위치 (9.0.23 `snd_sw_ovr`: 0 따름·1 끔·2 켬) — 키 [`SW_KEYS`], 차례 = `msx::SndDev::ALL`
@@ -1027,6 +1031,8 @@ impl Settings {
             exp: crate::expkeep::ExpKeep::new(),
             cart_special: [None; crate::envrec::SLOTS],
             vdp_kind: None,
+            v9968_fast: None,
+            vid_sharp: None,
             fm_towns: None,
             snd_sw: [None; 6],
             snd_env: [SndEnv::EMPTY; SND_ENV_N],
@@ -1664,6 +1670,9 @@ impl Settings {
             "DiskResetAfterInsert" => s.disk_reset_after_insert = Some(clong(v) != 0),
             "VdpCmdTiming" => s.vdp_cmd_timing = Some(clong(v) != 0),
             "ShotFull" => s.shot_full = Some(clong(v) != 0),
+            "V9968Fast" => s.v9968_fast = Some(clong(v) != 0),
+            "VidOverlay" => {} // 없앤 설정(2026-12-22, 겹침은 OPEN P4 = 16 만): 옛 ini 줄은 조용히 버림
+            "VidSharp" => s.vid_sharp = Some(clong(v) != 0),
             "SpriteHide" => s.sprite_hide = Some(clong(v) != 0),
             "DiskAccel" => s.disk_accel = Some(clong(v) != 0),
             "BootCtrl" => s.boot_ctrl = Some(clong(v) != 0),
@@ -2293,6 +2302,8 @@ impl Settings {
             ("DiskResetAfterInsert", self.disk_reset_after_insert),
             ("VdpCmdTiming", self.vdp_cmd_timing),
             ("ShotFull", self.shot_full),
+            ("V9968Fast", self.v9968_fast),
+            ("VidSharp", self.vid_sharp),
             ("SpriteHide", self.sprite_hide),
             ("DiskAccel", self.disk_accel),
             ("BootCtrl", self.boot_ctrl),

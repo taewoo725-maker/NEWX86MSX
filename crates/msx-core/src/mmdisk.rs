@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-20
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! X86 Multimedia 가 MSX 디스크의 파일을 드라이브 글자로 여는 길 (9.0.23 `fe_vhd.inc` 의 `vhd_dfind`·`vhd_dread`, `mmvid_set_disk(&vhd_mmdisk)`).
 //! MSX 쪽 재생기가 SETPATH(2Ah)로 "C:\VIDEO\A.MV5" 를 보내고 OPEN(P0P1 = FFFDh)을 하면, 지금 Nextor 가 보는 드라이브 문자 표(`Vhd::lay_lookup`)로
 //! 그 글자가 어느 장치인지 알아낸다:
@@ -70,6 +70,40 @@ impl SecRd for HdSrc<'_> {
     }
 }
 
+/// 이미지 볼륨의 시작 섹터: 플로피는 0, 하드는 파티션 표의 `idx` 번째 FAT 볼륨 (없으면 `None`)
+fn vol_start(src: ImgSrc, idx: usize, rd: &mut dyn SecRd) -> Option<u32> {
+    if let ImgSrc::Floppy(_) = src {
+        return Some(0);
+    }
+    let mut k = 0;
+    for n in 0..8 {
+        let (st, _) = imgfat::part(rd, n)?;
+        if !imgfat::is_fat(rd, st) {
+            continue; // FAT 이 아니면 건너뜀
+        }
+        if k == idx {
+            return Some(st);
+        }
+        k += 1;
+    }
+    None
+}
+
+/// 하드 이미지의 **기다리지 않는** 섹터 읽기 (긴 이름 조회 전용 — MSX 의 포트 쓰기 안에서 불리므로 USB 를 기다리면 안 됨).
+/// 아직 없으면 읽기를 걸어만 두고 실패로 답하며 `miss` 를 세움
+struct HdNbSrc<'a> {
+    io: &'a mut dyn SectorIo,
+    miss: bool,
+}
+
+impl SecRd for HdNbSrc<'_> {
+    fn rd(&mut self, lba: u32, b: &mut [u8; 512]) -> bool {
+        let r = self.io.try_read(lba, b);
+        self.miss |= r.is_none();
+        r == Some(true)
+    }
+}
+
 /// 진짜 USB 호스트를 감싸 `disk_find` 를 더한다 (영상 명령이 불릴 때 기계가 만들어 씀). 나머지는 모두 안쪽 호스트로 넘김
 pub struct DiskHost<'x> {
     pub inner: &'x mut dyn UsbHost,
@@ -114,25 +148,7 @@ impl DiskHost<'_> {
         self.img.src = src;
         // 열 볼륨의 시작 섹터: 플로피는 0, 하드는 파티션 표의 idx 번째 FAT 볼륨 (9.0.23 `vhd_img_vol` — 이미지 없음·FAT 아님·그 글자 없음은 -1 = 오류 9)
         let found = self.with_src(src, |fat, rd| {
-            let start = match src {
-                ImgSrc::Floppy(_) => 0,
-                _ => {
-                    let mut k = 0;
-                    let mut found = None;
-                    for n in 0..8 {
-                        let Some((st, _)) = imgfat::part(rd, n) else { break };
-                        if !imgfat::is_fat(rd, st) {
-                            continue; // FAT 이 아니면 건너뜀
-                        }
-                        if k == idx {
-                            found = Some(st);
-                            break;
-                        }
-                        k += 1;
-                    }
-                    found?
-                }
-            };
+            let start = vol_start(src, idx, rd)?;
             if !fat.open(rd, start) {
                 return None;
             }
@@ -192,6 +208,63 @@ impl DiskHost<'_> {
             return DiskFind::NotVhd;
         }
         self.find_img(ImgSrc::Hard, if i == n { 0 } else { i as usize }, path, out)
+    }
+
+    /// MSX DOS 드라이브 `drive`(A: = 0)의 `path` (파일·폴더)의 긴 이름을 `out` 에 (소리 쪽 07h → 08h·0Dh).
+    /// `None` = 그 글자는 DOS 드라이브가 아님(USB 루트에서 찾으라는 뜻). `Some(0)` = DOS 드라이브지만 긴 이름이 없음(못 찾음·읽을 수 없음 포함).
+    /// 가상 하드 폴더는 마운트 때 읽어 둔 표(메모리), 플로피는 메모리 이미지라 USB 를 기다리지 않는다. 하드 이미지는 섹터 길([`DiskHost::hd`])의 기다리지 않는 읽기만 씀:
+    /// 필요한 섹터가 아직 없으면 이번에는 `Some(0)` (읽기는 걸려 있어 다음에 물으면 나올 수 있음).
+    /// 영상이 열어 둔 이미지 볼륨([`ImgVol`])은 건드리지 않는다
+    pub fn lfn(&mut self, drive: usize, path: &[u8], out: &mut [u8]) -> Option<usize> {
+        let vols = self.vols;
+        let up = |k: usize| k < VHD_N && vols.is_some_and(|v| v.is_up(k));
+        let any_up = (0..VHD_N).any(up);
+        // i = 가상 하드 슬롯 (`VHD_N` = 하드 이미지, -1 = 플로피), fl = 플로피 번호 — [`DiskHost::find`] 와 같은 배정
+        let n = VHD_N as i64;
+        let (i, fl) = match self.vhd.lay_lookup(drive) {
+            Some(None) => return None, // 표에 없는 글자
+            Some(Some((1, lun))) => (-1, i64::from(lun) - 1),
+            Some(Some((2, _))) if self.vhd.img.on => (n, -1),
+            Some(Some((dv, _))) => (i64::from(dv) - 2, -1),
+            None if drive < 2 => {
+                self.fdc.drv.get(drive)?.data.as_deref()?; // 표가 없으면 디스크가 든 A:·B: 만
+                (-1, drive as i64)
+            }
+            None => {
+                let k = drive - 2;
+                if !up(k) && (any_up || !self.vhd.img.on || k >= VHD_N) {
+                    return None;
+                }
+                (k as i64, -1)
+            }
+        };
+        let (src, idx) = if i < 0 {
+            match u8::try_from(fl) {
+                Ok(d @ 0..=1) => (ImgSrc::Floppy(d), 0),
+                _ => return Some(0),
+            }
+        } else if i < n && up(i as usize) {
+            return Some(vols.and_then(|v| v.long_name_in(i as usize, path, out)).unwrap_or(0));
+        } else if i != n && any_up {
+            return Some(0); // 표에 있는 하드가 지금은 없음
+        } else {
+            (ImgSrc::Hard, if i == n { 0 } else { i as usize })
+        };
+        let path = if path.len() >= 2 && path[1] == b':' { &path[2..] } else { path };
+        let mut look = |rd: &mut dyn SecRd| vol_start(src, idx, rd).and_then(|st| imgfat::long_name(rd, st, path, out));
+        let found = match src {
+            ImgSrc::Floppy(d) => self.fdc.drv.get(usize::from(d)).and_then(|drv| {
+                let data = drv.data.as_deref()?;
+                look(&mut FdSrc(&data[..(drv.size as usize).min(data.len())]))
+            }),
+            _ => self.hd.as_deref_mut().and_then(|h| {
+                let mut nb = HdNbSrc { io: h, miss: false };
+                let r = look(&mut nb);
+                // 하나라도 못 읽었으면 버림: 파티션을 못 읽고 건너뛰면 다른 볼륨의 이름이 나올 수 있음
+                r.filter(|_| !nb.miss)
+            }),
+        };
+        Some(found.unwrap_or(0))
     }
 
     /// 9.0.23 `vhd_dread`: 열어 둔 이미지 안 파일의 `off` 부터 읽기
@@ -260,6 +333,9 @@ impl UsbHost for DiskHost<'_> {
     }
     fn has_disk(&self) -> bool {
         self.vols.is_some()
+    }
+    fn disk_lfn(&mut self, drive: usize, path: &[u8], out: &mut [u8]) -> Option<usize> {
+        self.lfn(drive, path, out)
     }
     fn disk_find(&mut self, drive: usize, path: &[u8], out: &mut [u8]) -> DiskFind {
         self.find(drive, path, out)

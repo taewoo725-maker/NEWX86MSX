@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-21
+// made in Kim.T.W. 수정일 : 2026-12-22
 //! X86 Multimedia 영상 썸네일(작은 장면 그림) — 명령 02h EXTCAP·31h THUMB·32h THUMBGET·33h THUMBABORT (설계 `docs\X86MM_영상썸네일_명령_설계_20261220.md`, 구현 결과는 그 문서 끝).
 //!
 //! X86MV 가 `파일 + 위치(전체 길이의 n/256)` 를 주면 카트리지가 **재생으로 열지 않고** 그 근처 키프레임 한 장을 풀어 112×32 점, 점마다 밝기 4비트(1792 바이트)로 돌려준다.
@@ -267,6 +267,9 @@ pub struct Thumb {
     pos: u8,
     flags: u8,
     memo: Memo,
+    /// 시험판 기록: 지금 MP4 요청이 단계마다 쓴 프레임 수 [열기, 자리 옮김, 해독, 줄이기]와 끝난 요청의 값
+    stage_ticks: [u16; 4],
+    done_ticks: Option<[u16; 4]>,
     key: (u32, usize),
     done: usize,
     len_ms: u32,
@@ -332,7 +335,7 @@ fn ext_kind(p: &[u8]) -> u8 {
     let l = [e[0] | 0x20, e[1] | 0x20, e[2] | 0x20];
     if l[0] == b'm' && l[1] == b'v' && matches!(l[2], b'2' | b'5' | b'6' | b'7' | b'8' | b'a' | b'b' | b'c') {
         1
-    } else if matches!(&l, b"mp4" | b"m4v" | b"mov" | b"avi") {
+    } else if matches!(&l, b"mp4" | b"m4v" | b"mov" | b"avi" | b"mkv") {
         2
     } else {
         0
@@ -354,6 +357,8 @@ impl Thumb {
             pos: 0,
             flags: 0,
             memo: Memo::new(),
+            stage_ticks: [0; 4],
+            done_ticks: None,
             key: NO_KEY,
             done: 0,
             len_ms: 0,
@@ -418,6 +423,11 @@ impl Thumb {
     /// 지금 캐시에 든 개수·쓸 수 있는 칸 수 (시험용)
     pub fn cache_used(&self) -> (usize, usize) {
         (self.cache.used(), self.cache.capacity())
+    }
+
+    /// 끝난 MP4 요청의 단계별 프레임 수 (시험판 로그)
+    pub fn take_stage_ticks(&mut self) -> Option<[u16; 4]> {
+        self.done_ticks.take()
     }
 
     /// 앞서 만드는 중이거나 이어서 할 것이 남았나 (시험용)
@@ -934,6 +944,13 @@ impl Thumb {
             return;
         };
         let (mut pend, mut fail) = (false, false);
+        let k = match self.stage {
+            S_OPEN => 0,
+            S_SEEK => 1,
+            S_DEC => 2,
+            _ => 3,
+        };
+        self.stage_ticks[k] = self.stage_ticks[k].saturating_add(1);
         match self.stage {
             S_OPEN => {
                 self.dirty = true;
@@ -996,7 +1013,10 @@ impl Thumb {
             S_SCALE => {
                 let letterbox = self.flags & 1 != 0;
                 match eng.luma_thumb(&mut self.luma, TW as u32, TH as u32, letterbox) {
-                    Some(rows) => self.finish(0, rows, Some(eng)),
+                    Some(rows) => {
+                        self.done_ticks = Some(core::mem::take(&mut self.stage_ticks));
+                        self.finish(0, rows, Some(eng));
+                    }
                     None => self.finish(ERR_NOSCENE, (0, 0), Some(eng)),
                 }
             }
