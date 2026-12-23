@@ -488,9 +488,9 @@ impl<'a, A: AacDec> Audio<'a, A> {
     }
 
     /// 더 받아야 하면 파일의 (위치, 길이). 받은 것은 `buf[a3.to..]` 에 놓고 [`Audio::ac3_got`]
-    fn ac3_need(&mut self) -> Option<(u32, usize)> {
-        // 자리를 맞추는 동안은 버릴 묶음까지 한 번에
-        let enough = if self.a3.align { 3 * ac3::MAX_FRAME } else { ac3::MAX_FRAME + 8 };
+    /// `ahead` = 미리 받기 ([`Audio::ready`]): 자리를 맞추는 동안은 버릴 묶음까지 한 번에. 풀 때는 한 묶음만 봐야 버릴 때마다 USB 를 기다리지 않음
+    fn ac3_need(&mut self, ahead: bool) -> Option<(u32, usize)> {
+        let enough = if ahead && self.a3.align { 4 * ac3::MAX_FRAME } else { ac3::MAX_FRAME + 8 };
         if self.a3.to - self.a3.from >= enough {
             return None;
         }
@@ -517,7 +517,7 @@ impl<'a, A: AacDec> Audio<'a, A> {
     /// 다음 AC3 묶음: 낼 소리의 범위 (`pcm` 안, 좌우 두 개씩)
     fn ac3_next(&mut self, rd: &mut dyn Mp4Read, fsize: u32) -> Option<core::ops::Range<usize>> {
         loop {
-            while let Some((off, len)) = self.ac3_need() {
+            while let Some((off, len)) = self.ac3_need(false) {
                 let to = self.a3.to;
                 if Self::rdb(rd, fsize, off, &mut self.b.buf[to..to + len]) {
                     self.ac3_got(len);
@@ -707,7 +707,7 @@ impl<'a, A: AacDec> Audio<'a, A> {
         }
         self.mkv_more(rd, fsize);
         if self.kind == Kind::Ac3 {
-            while let Some((off, len)) = self.ac3_need() {
+            while let Some((off, len)) = self.ac3_need(true) {
                 if off > fsize || len as u32 > fsize - off {
                     return true;
                 }
@@ -729,6 +729,16 @@ impl<'a, A: AacDec> Audio<'a, A> {
             }
             _ => return true,
         };
+        // AAC 는 자리를 옮긴 뒤(덥히기)와 연 뒤 맨 처음에 덩어리 하나를 소리 없이 넘기고 다음 것까지 이어 읽음
+        if self.kind == Kind::Aac {
+            let skip = u32::from(self.prime) + u32::from(self.frames == 0);
+            for i in self.cur + 1..(self.cur + 1 + skip).min(self.n) {
+                let (o, l) = (self.b.off[i as usize], self.b.size[i as usize] as usize);
+                if l != 0 && l <= self.b.buf.len() && o <= fsize && l as u32 <= fsize - o && rd.read_nb(o, &mut self.b.buf[..l]).is_none() {
+                    return false;
+                }
+            }
+        }
         let len = len as usize;
         if len == 0 || len > self.b.buf.len() || off > fsize || len as u32 > fsize - off {
             return true; // 못 쓰는 덩어리 — `next` 가 건너뜀

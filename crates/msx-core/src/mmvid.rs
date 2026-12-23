@@ -182,6 +182,8 @@ pub struct MmVid {
     mp4: bool,
     /// 영상 시각 (마이크로초). `u32` 이면 71 분에서 한 바퀴 돌아 그림이 처음으로 되돌아갔음
     mp_us: u64,
+    /// 일꾼이 첫 그림을 푸는 중인 넘기기
+    seek: Option<SeekWait>,
     mp_len_ms: u32,
     mp_clk: bool,
     /// MP4 소리: 소리 있음 / 소리 내는 중 / 다 넣음 / 소리 시계를 버리고 프레임 시계로, 소리 시계 기준(ms)·마지막 경과·멈춘 프레임 수
@@ -333,6 +335,27 @@ impl Mp4Read for StreamRd<'_> {
         self.0.now_ms()
     }
 }
+
+/// 일꾼에 맡긴 넘기기 하나 ([`MmVid::seek_step`])
+#[derive(Clone, Copy, Debug)]
+struct SeekWait {
+    /// 넘기기 전의 시각, 가려는 시각 (ms)
+    from: u32,
+    want: u32,
+    /// 엔진의 자리를 옮겼고 그림을 기다리는 중 (아니면 앞의 해독이 끝나기를 기다리는 중)
+    placed: bool,
+    /// 앞의 넘기기가 그림을 못 보인 채 또 넘김 (꾹 누르고 있어도 지나가는 그림이 보이게)
+    show: bool,
+    /// 기다린 프레임 수, 그 가운데 일꾼이 쉬는데도 그림이 안 나온 수
+    ticks: u16,
+    dry: u16,
+}
+
+/// 첫 그림이 안 나올 때마다 더 앞까지 풀어 보는 폭 (ms): 해독기에 따라 다음 샘플을 받아야 첫 그림을 내놓음
+const SEEK_DRY_MS: u32 = 33;
+
+/// 넘긴 뒤 첫 그림을 기다리는 한도 (프레임). 넘으면 그림 없이 이어서 재생
+const SEEK_WAIT_MAX: u16 = 120;
 
 /// 글자 줄 색 고르기: 그림 팔레트에서 초록에 가까운 칸 (초록다운 칸이 없으면 가장 가까운 칸을 진짜 초록으로 바꿈 → `forced`). `dark` 칸은 건드리지 않음 (9.0.23 `ov_green_entry`)
 fn ov_green_entry(n: usize, dark: i32, forced: &mut bool, rgb: &dyn Fn(usize, usize) -> i32) -> i32 {
@@ -702,6 +725,7 @@ impl MmVid {
             stall: 0,
             mp4: false,
             mp_us: 0,
+            seek: None,
             mp_len_ms: 0,
             mp_clk: false,
             mp_au: false,
@@ -793,6 +817,7 @@ impl MmVid {
         self.stall = 0;
         self.mp4 = false;
         self.mp_us = 0;
+        self.seek = None;
         self.mp_len_ms = 0;
         self.mp_clk = false;
         self.mp_au = false;
@@ -1297,6 +1322,12 @@ impl MmVid {
 
     /// 그 시각에서 소리를 멈춘 채 준비 (약 0.9초 미리 해독)
     fn au_start(&mut self, dev: &mut VidDev<'_, '_>, at_ms: u32) {
+        self.au_seek(dev, at_ms);
+        self.au_pump(dev, 40);
+    }
+
+    /// 소리 자리만 옮김 (해독은 안 함)
+    fn au_seek(&mut self, dev: &mut VidDev<'_, '_>, at_ms: u32) {
         if !self.mp_au {
             return;
         }
@@ -1312,7 +1343,6 @@ impl MmVid {
         if let Some(eng) = dev.mp4.as_deref_mut() {
             self.mp_base = eng.audio_seek(at_ms);
         }
-        self.au_pump(dev, 40);
     }
 
     fn au_close(&mut self, dev: &mut VidDev<'_, '_>) {
@@ -1344,6 +1374,64 @@ impl MmVid {
         eng.seek_ahead(&mut FileRd { host: &mut *dev.host, path: &self.path }, now, t)
     }
 
+    /// 넘기기를 일꾼에 맡길 수 있으면 걸어 두고 `true` (바로 돌아감). 원본은 첫 그림과 소리 0.9 초를 그 자리에서 풀어, 큰 영상은 넘길 때마다
+    /// 메인 고리가 0.1 초쯤 멈추고 MSX 소리가 끊겼다 (2026-12-23 80TV). 일꾼이 없으면 `false` — 부른 쪽이 원본처럼
+    fn seek_begin(&mut self, dev: &mut VidDev<'_, '_>, want: u32) -> bool {
+        if !Self::workers(dev) || !dev.mp4.as_deref().is_some_and(|e| e.bg_ready()) {
+            return false;
+        }
+        let now = (self.mp_us / 1000) as u32;
+        let (from, show) = match self.seek {
+            Some(s) if !s.placed => (s.from, s.show),
+            Some(_) => (now, true),
+            None => (now, false),
+        };
+        self.seek = Some(SeekWait { from, want, placed: false, show, ticks: 0, dry: 0 });
+        self.mp_us = u64::from(want) * 1000; // POS 는 곧 갈 자리를 알림
+        if self.mp_au {
+            if let Some(s) = dev.snd.as_deref_mut() {
+                s.ext_play(false);
+            }
+            self.mp_aon = false;
+        }
+        true
+    }
+
+    /// 걸어 둔 넘기기를 한 걸음 (프레임 끝마다, 기다리지 않음): 하던 해독이 끝나면 자리를 옮기고, 새 자리의 첫 그림이 나오면 보이고 끝냄
+    fn seek_step(&mut self, dev: &mut VidDev<'_, '_>, mut s: SeekWait) {
+        s.ticks += 1;
+        self.seek = Some(s);
+        if !s.placed {
+            let Some(eng) = dev.mp4.as_deref_mut() else { return };
+            if eng.bg_busy() {
+                return;
+            }
+            let old = eng.bg_collect(); // 옛 자리의 그림
+            if s.show && old.is_some_and(|r| r > 0) {
+                self.mp4_present(dev);
+            }
+            let ahead = s.want > s.from;
+            let a = if ahead { self.eng_seek_ahead(dev, s.from, s.want) } else { self.eng_seek(dev, s.want) };
+            self.mp_us = u64::from(a) * 1000;
+            self.au_seek(dev, a);
+            self.seek = if ahead && a == s.from { None } else { Some(SeekWait { placed: true, show: false, ticks: 0, ..s }) }; // 뒤에 갈 곳이 없으면 그 자리에서 이어서
+            self.bg_post(dev, a);
+            return;
+        }
+        self.au_pump(dev, 4);
+        let r = dev.mp4.as_deref_mut().and_then(|e| e.bg_collect()).unwrap_or(0);
+        if r > 0 {
+            self.mp4_present(dev);
+        }
+        if r != 0 || s.ticks >= SEEK_WAIT_MAX {
+            self.seek = None;
+        } else if !dev.mp4.as_deref().is_some_and(|e| e.bg_busy()) {
+            s.dry += 1;
+            self.seek = Some(s);
+            self.bg_post(dev, (self.mp_us / 1000) as u32 + u32::from(s.dry) * SEEK_DRY_MS);
+        }
+    }
+
     /// MP4 재생 중 프레임 끝마다 (9.0.23 `mp4_tick`): 소리 시계에 맞춰 영상 시계를 가게 하고 그림을 만들어 올림
     fn mp4_tick(&mut self, dev: &mut VidDev<'_, '_>) {
         // 끝난 해독 일을 칸에서 비움 (재생을 멈춘 뒤 남아 있으면 끌 때 `join slots` 에 걸려 있었음)
@@ -1357,6 +1445,10 @@ impl MmVid {
         }
         if (dev.v9.is_none() && self.v9m != 0) || (dev.cart.is_none() && self.cart.active) {
             self.screen_end(dev); // 내보내던 Gfx9000 이나 자체 화면 버퍼가 없어짐
+        }
+        if let Some(s) = self.seek {
+            self.seek_step(dev, s);
+            return;
         }
         let mut post = None;
         if self.playing && !self.paused {
@@ -1747,6 +1839,7 @@ impl MmVid {
             self.mp4 = true;
             self.superimpose = superimpose;
             self.mp_us = 0;
+            self.seek = None;
             self.mp_len_ms = dev.mp4.as_deref().map_or(0, |e| e.len_ms());
             let f = (u64::from(self.mp_len_ms) * 15 / 1000) as u32;
             self.frames = if f != 0 { f } else { 1 };
@@ -1935,7 +2028,7 @@ impl MmVid {
                 }
                 if self.opened && self.mp4 {
                     // 끝난 뒤 PLAY 면 처음부터
-                    if self.status & ST_END != 0 {
+                    if self.status & ST_END != 0 && !self.seek_begin(dev, 0) {
                         let a = self.eng_seek(dev, 0);
                         self.mp_us = u64::from(a) * 1000;
                         self.eng_frame(dev, a, 0);
@@ -1977,6 +2070,7 @@ impl MmVid {
                 self.thumb.interrupt(dev.mp4.as_deref_mut()); // 목록 화면에서 정지가 오면 진행 중인 썸네일도 버림
                 if self.opened {
                     if self.mp4 {
+                        self.seek = None;
                         self.au_close(dev);
                         if let Some(e) = dev.mp4.as_deref_mut() {
                             e.close();
@@ -2274,12 +2368,14 @@ impl MmVid {
                     let want = (u64::from(u32::from(self.arg[0]) | u32::from(self.arg[1]) << 8) * 1000 / 15) as u32;
                     // 앞으로 넘기기는 반드시 지금보다 뒤로 (키프레임 사이가 넘기는 5 초보다 긴 영상에서 제자리로 돌아오지 않게)
                     let now = (self.mp_us / 1000) as u32;
-                    let a = if want > now { self.eng_seek_ahead(dev, now, want) } else { self.eng_seek(dev, want) };
-                    self.mp_us = u64::from(a) * 1000;
                     self.status &= !ST_END;
-                    self.eng_frame(dev, a, 0);
-                    self.mp4_present(dev);
-                    self.au_start(dev, a);
+                    if !self.seek_begin(dev, want) {
+                        let a = if want > now { self.eng_seek_ahead(dev, now, want) } else { self.eng_seek(dev, want) };
+                        self.mp_us = u64::from(a) * 1000;
+                        self.eng_frame(dev, a, 0);
+                        self.mp4_present(dev);
+                        self.au_start(dev, a);
+                    }
                 } else if self.opened {
                     let mut t = u32::from(self.arg[0]) | u32::from(self.arg[1]) << 8;
                     if self.mv != 0 {

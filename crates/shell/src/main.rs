@@ -2248,14 +2248,14 @@ impl App<'_> {
                 )
             });
             if ctl.sram.failed > failed {
-                bootlog::rec(format_args!("usb grow result: could not save SRAM first"));
+                bootlog::rec_now(format_args!("usb grow result: could not save SRAM first"));
                 win.grow_event(GrowEv::End(GrowEnd::Failed("could not save SRAM first")));
                 return;
             }
         }
         let ptr = self.ptr_draw(sc);
         let Some(mem) = self.grow_mem.as_deref_mut() else {
-            bootlog::rec(format_args!("usb grow result: not enough memory"));
+            bootlog::rec_now(format_args!("usb grow result: not enough memory"));
             win.grow_event(GrowEv::End(GrowEnd::Failed("not enough memory")));
             return;
         };
@@ -2287,7 +2287,7 @@ impl App<'_> {
             fs::grow::GrowResult::Failed(why) => GrowEnd::Failed(why),
         };
         // 진단: 결과를 다음 부팅까지 남김 (늘리기 부팅은 로그 파일이 안 남을 수 있음 — 2026-12-22 "리턴을 누르면 오류 나")
-        bootlog::rec(format_args!("usb grow result: {end:?}"));
+        bootlog::rec_now(format_args!("usb grow result: {end:?}"));
         win.grow_event(GrowEv::End(end));
     }
     /// 볼륨이 필요 없는 도구 창(유선·무선 네트워크 창)의 한 프레임: 시계(`tick`)를 먹이고, 다시 그릴 일이 있으면 그리고, PC 키 하나를 날것으로 받아 창에 넘긴다.
@@ -4450,6 +4450,7 @@ impl App<'_> {
             msx::mp4_sound_lag(&mut self.m, (self.audio.snd.last_queue().max(0) as u32 / 48).saturating_sub(16));
             // 동영상이 보이는 동안 좌우 여백도 위·아래 띠와 같은 검정
             let video_black = cart_active
+                || (vid_can && v9_size.is_some()) // V9990 으로 나오는 영상
                 || (!self.disp.scr.v9_on
                     && !cart_mode
                     && self.disp.scr.vcomp == 0
@@ -7188,7 +7189,7 @@ impl App<'_> {
                     },
                 );
                 let go = growio::take_start_now();
-                bootlog::rec(format_args!("usb grow window: taken over {}, sizes {:?}, at boot {:?}, start now {go}", l.usbio.is_some(), sizes, growio::sizes()));
+                bootlog::rec_now(format_args!("usb grow window: taken over {}, sizes {:?}, at boot {:?}, start now {go}", l.usbio.is_some(), sizes, growio::sizes()));
                 if go && l.usbio.is_none() {
                     shell::toolwin::ToolWin::grow_event(&mut gr, shell::toolwin::GrowEv::StartNow);
                 }
@@ -7278,7 +7279,7 @@ impl App<'_> {
         if win.wants_grow_boot() {
             // 표시를 못 남기면 다시 시작해도 같은 화면이므로 알리고 그만둔다
             let ok = hal::uefi::nv::request_grow(t, win.grow_boot_starts());
-            bootlog::rec(format_args!("usb grow: restart mark written {ok}"));
+            bootlog::rec_now(format_args!("usb grow: restart mark written {ok}"));
             if ok {
                 self.grow_reboot = true;
             } else {
@@ -18057,7 +18058,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
     // USB 를 넘겨받기 전에 크기를 읽어 둔다: 안 늘린 USB 면 늘리기 창을 저절로 띄움 (2026-12-22 마스터님)
     growio::peek(t, grow_flag == 2);
     if grow_boot {
-        bootlog::rec(format_args!("usb grow boot: flag {grow_flag}, sizes {:?}", growio::sizes()));
+        bootlog::rec_now(format_args!("usb grow boot: flag {grow_flag}, sizes {:?}", growio::sizes()));
     }
     let usbio_wanted = !grow_boot;
     // 마우스 포트 설정은 펌웨어로 읽을 수 있을 때(넘겨받기 전)에 읽어 둔다
@@ -22210,6 +22211,8 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
         }
         if set_due != 0
             && f0 >= set_due
+            // USB 가 빠져 있으면 기다림: 되풀이해도 실패할 뿐이고, 다시 꽂으면 바로 쓴다 (설정 창에서 저장을 누른 때는 해 보고 알림)
+            && (set_toast.asked() || usbio.as_ref().is_none_or(|st| st.stick_present()))
             && !shell::doneroute::set_busy() // 값싼 검사를 앞에 (걸려 있는 동안 프레임마다 단축키 글을 만들지 않게)
             && (f0.saturating_sub(set_loud_at) >= tsc_hz
                 // 설정 창에서 저장을 눌렀고 IO 코어에 요청만 거는 길이면 소리 중에도 바로 건다 (그 길은 기다리지 않아 소리를 해치지 않음)
@@ -22753,7 +22756,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
             core::hint::spin_loop();
         }
         if exit_writes_pending() || disks_left {
-            bootlog::rec(format_args!(
+            bootlog::rec_now(format_args!(
                 "exit: writes still pending (state/sram/settings {}, disks {disks_left})",
                 exit_writes_pending()
             ));
@@ -22766,7 +22769,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
         let sram_bad = shell::doneroute::sram_take().is_some_and(|c| usbmenu::SaveRes::of_status(c).fail().is_some());
         let bg_bad = shell::doneroute::bg_take().is_some_and(|c| usbmenu::SaveRes::of_status(c).fail().is_some());
         if set_bad || sram_bad || bg_bad {
-            bootlog::rec(format_args!("exit: late write failed (settings {set_bad}, sram {sram_bad}, state {bg_bad})"));
+            bootlog::rec_now(format_args!("exit: late write failed (settings {set_bad}, sram {sram_bad}, state {bg_bad})"));
             say(t, format_args!("exit: a late write failed (settings {set_bad}, sram {sram_bad}, state {bg_bad})\n"));
         }
         // 설정만 한 번 더: USB 가 아직 있을 때만 (없으면 다시 써도 소용없음)
@@ -22799,10 +22802,10 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                 );
                 // 이 뒤 글은 파일에 못 남는다: 돌려준 USB 의 파일 길(SimpleFS)을 펌웨어가 다시 만들지 않음 (2026-12-21 usb1221k 실측: 펌웨어 쓰기 상태 2 = 볼륨 없음).
                 // 그래서 결과만 UEFI 변수로 → 다음 부팅의 `~ last run> exit: …` 줄
-                bootlog::rec(format_args!("exit: usb given back to firmware (stick present {present})"));
+                bootlog::rec_now(format_args!("exit: usb given back to firmware (stick present {present})"));
             }
             Err(e) => {
-                bootlog::rec(format_args!("exit: usb not given back ({e:?})"));
+                bootlog::rec_now(format_args!("exit: usb not given back ({e:?})"));
                 say(
                     t,
                     format_args!(

@@ -101,6 +101,7 @@ pub fn alive_ps2() {}
 pub fn usb_wait(_on: bool) {}
 
 pub fn rec(_args: core::fmt::Arguments<'_>) {}
+pub fn rec_now(_args: core::fmt::Arguments<'_>) {}
 pub fn rec_soft(_args: core::fmt::Arguments<'_>) {}
 
 pub fn boot_ok() {
