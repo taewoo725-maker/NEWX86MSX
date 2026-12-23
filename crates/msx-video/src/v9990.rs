@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-14
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! Yamaha V9990 (E-VDP-III) — Gfx9000 카트리지(포트 60h~6Fh) (장치 이관 2차 V1, 기획안 §8-14).
 //! 정답지: 9.0.23 `src/v9990.c`·`v9990.h` — 그 코드는 openMSX 의 V9990 *동작*을 참고해 새로 쓴 것(THIRD-PARTY-NOTICES 6.2)이고,
 //! 여기는 9.0.23 과 같은 결과가 나오게 그 코드를 줄 단위로 옮긴 것이다.
@@ -1232,6 +1232,15 @@ impl<'a> V9990<'a> {
         self.v9000 & 0x18 == 0x18 && self.regs[R_CTL] & 0x20 != 0
     }
 
+    /// 스크롤 없는 비트맵 화면이 나가는 중이면 (출력 점마다 원본 점 번호 — [`NO_DOT`] = 테두리, 출력 첫 줄의 원본 줄 번호, R#6). 동영상 위에 원래 화질 그림을 겹칠 자리를 찾는 데 씀
+    pub fn bitmap_view(&self) -> Option<(&[u16; FBW], i32, u8)> {
+        if !self.disp_en || !self.visible() || self.superimposing() || self.mode < B0 || self.regs[17..=20] != [0; 4] {
+            return None;
+        }
+        let (bl, b1, disp, _) = self.ver_timing();
+        Some((&self.scale.map, bl + b1 + (disp - 240) / 2 - self.top_line(), self.regs[R_SM0]))
+    }
+
     /// 화면을 V9990 으로 보여야 하나 (9.0.23 `v9990_visible`)
     pub fn visible(&self) -> bool {
         self.sysreset == 0 && self.shown
@@ -1766,6 +1775,8 @@ fn p2_layer(vr: &[u8; VRAM_BYTES], out: &mut [u8], sx0: u32, y: u32) {
 
 /// 가로 늘리기 표의 테두리 칸
 const SCALE_BORDER: u16 = u16::MAX;
+/// [`V9990::bitmap_view`] 의 테두리 칸
+pub const NO_DOT: u16 = SCALE_BORDER;
 
 /// 가로 늘리기 표와 그 열쇠 (cx, dw, tpp, srcw) — 열쇠가 같을 때만 다시 쓰는 계산 캐시.
 /// 기계 상태가 아니므로 상태 저장에도 Debug 에도 넣지 않는다(상태 비교 시험이 Debug 글로 견줌).

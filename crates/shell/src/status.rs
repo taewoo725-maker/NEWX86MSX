@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-13
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! 상태 표시 — 9.0.23 `kernel/icons.c`·`icons_hd.c`(그림 60개)·`badges.c`(기종 세대 배지)의 그림 데이터와 그리기,
 //! 그리고 2026-12-06 시안(`넓힌메뉴_상태판_시안_20261206.png` ②)의 게임 중 작은 단추.
 //!
@@ -1227,6 +1227,9 @@ impl Status {
                 y = by.saturating_sub(gap);
             }
         }
+        // 그림이 화면 아래 끝까지인 V9990·자체 화면에서는 단추 그림자가 화면 밖으로 나감 → 자름
+        let clip = |r: Rect| (r.0, r.1, r.2.min(g.w), r.3.min(g.h));
+        (self.left, self.right) = (self.left.map(clip), self.right.map(clip));
         [self.left, self.right]
     }
 

@@ -1,6 +1,7 @@
-// made in Kim.T.W. 수정일 : 2026-11-28
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! 영상 해독기 한 벌 [`AnyDec`] — Baseline(`h264bsd` 이식)과 Main/High(OpenH264 이식 [`crate::oh264`])를 [`H264Dec`] 하나로 묶는다.
 //! 9.0.23 `mp4play.c` 는 `mp4p_open` 이 avcC 프로파일(`av[1] != 66`)로 둘 중 하나를 고르고 두 해독기가 같은 작업 영역(`arena`)을 번갈아 쓴다. 여기서도 같다:
+//! AVI 의 MPEG-4 Part 2 (XviD, [`crate::mpeg4`])도 여기서 같은 그림 영역을 빌려 쓴다 ([`AnyDec::with_mpeg4`] 로 칸 정보 메모리를 주었을 때만).
 //! 빌린 메모리([`AnyMem`])는 한 번에 한 해독기만 쓴다 — `init()`(Baseline)·`open_oh()`(Main/High)가 지금 해독기를 버려 메모리를 돌려받은 뒤 새 해독기를 만든다
 //! (9.0.23 이 `h264bsdInit`·`oh264_open` 을 열 때마다 새로 부르는 것과 같다). 그림 영역(`arena`)은 Baseline 은 그대로, Main/High 는 `pix` 로 쓴다.
 //!
@@ -10,6 +11,7 @@ use crate::h264::adapter::H264bsd;
 use crate::h264::macroblock_layer::MbStorage;
 use crate::mp4info;
 use crate::mp4play::{DecStatus, H264Dec, MAXSMP};
+use crate::mpeg4::{self, Mb, Mpeg4, Pred};
 use crate::oh264::Oh264;
 use crate::oh264::types::{MbInfo, Mem, MemSizes, NalUnit, PicMb, Pps, Sps};
 
@@ -51,6 +53,7 @@ enum Cur<'a> {
     None,
     Bsd(H264bsd<'a>),
     Oh(Oh264<'a>),
+    M4(Mpeg4<'a>),
 }
 
 /// Baseline·Main/High 를 한 몸으로 (위 설명)
@@ -60,6 +63,7 @@ pub struct AnyDec<'a> {
     bsd_gm: Option<&'a mut [u32]>,
     arena: Option<&'a mut [u8]>,
     oh: Option<OhMem<'a>>,
+    m4: Option<(&'a mut [Mb], &'a mut [Pred])>,
     cur: Cur<'a>,
     /// `oh_take` 의 복사 자리
     ybuf: &'a mut [u8],
@@ -69,7 +73,13 @@ pub struct AnyDec<'a> {
 
 impl<'a> AnyDec<'a> {
     pub fn new(m: AnyMem<'a>) -> Self {
-        Self { bsd_mbs: Some(m.bsd_mbs), bsd_gm: Some(m.bsd_group_map), arena: Some(m.arena), oh: Some(m.oh), cur: Cur::None, ybuf: m.ybuf, ylen: 0 }
+        Self { bsd_mbs: Some(m.bsd_mbs), bsd_gm: Some(m.bsd_group_map), arena: Some(m.arena), oh: Some(m.oh), m4: None, cur: Cur::None, ybuf: m.ybuf, ylen: 0 }
+    }
+
+    /// MPEG-4 Part 2 해독에 쓸 칸 정보 메모리: `mbs` 는 칸 수의 두 배, `pred` 는 칸 수 (1080p = 8160 칸)
+    pub fn with_mpeg4(mut self, mbs: &'a mut [Mb], pred: &'a mut [Pred]) -> Self {
+        self.m4 = Some((mbs, pred));
+        self
     }
 
     /// 지금 해독기를 버리고 빌린 메모리를 되찾는다
@@ -81,6 +91,11 @@ impl<'a> AnyDec<'a> {
                 self.bsd_mbs = Some(mbs);
                 self.bsd_gm = Some(gm);
                 self.arena = Some(arena);
+            }
+            Cur::M4(d) => {
+                let m = d.into_mem();
+                self.arena = Some(m.pix);
+                self.m4 = Some((m.mbs, m.pred));
             }
             Cur::Oh(mut o) => {
                 let d = &mut o.dec;
@@ -127,7 +142,7 @@ impl H264Dec for AnyDec<'_> {
     fn picture(&self) -> &[u8] {
         match &self.cur {
             Cur::Bsd(b) => b.picture(),
-            Cur::Oh(_) => &self.ybuf[..self.ylen],
+            Cur::Oh(_) | Cur::M4(_) => &self.ybuf[..self.ylen],
             Cur::None => &[],
         }
     }
@@ -166,9 +181,32 @@ impl H264Dec for AnyDec<'_> {
     }
 
     fn close_oh(&mut self) {
-        if matches!(self.cur, Cur::Oh(_)) {
+        if matches!(self.cur, Cur::Oh(_) | Cur::M4(_)) {
             self.release();
         }
+    }
+
+    fn open_m4v(&mut self, xvid: bool) -> bool {
+        self.release();
+        let Some((mbs, pred)) = self.m4.take() else { return false };
+        let Some(pix) = self.arena.take() else {
+            self.m4 = Some((mbs, pred));
+            return false;
+        };
+        self.cur = Cur::M4(Mpeg4::new(mpeg4::Mem { pix, mbs, pred }, xvid));
+        self.ylen = 0;
+        true
+    }
+
+    fn decode_m4v(&mut self, data: &[u8]) -> bool {
+        match &mut self.cur {
+            Cur::M4(d) => d.decode(data),
+            _ => false,
+        }
+    }
+
+    fn m4v_lags(&self) -> bool {
+        matches!(&self.cur, Cur::M4(d) if d.lags())
     }
 
     fn decode_nal(&mut self, nal: &[u8], ts: u32) -> i32 {
@@ -181,7 +219,16 @@ impl H264Dec for AnyDec<'_> {
     fn flush_pic(&mut self) -> bool {
         match &mut self.cur {
             Cur::Oh(o) => o.flush(),
+            Cur::M4(d) => d.flush(),
             _ => false,
+        }
+    }
+
+    fn restart_oh(&mut self) {
+        match &mut self.cur {
+            Cur::Oh(o) => o.restart(),
+            Cur::M4(d) => d.restart(),
+            _ => {}
         }
     }
 
@@ -193,9 +240,17 @@ impl H264Dec for AnyDec<'_> {
     }
 
     fn oh_take(&mut self) -> Option<(u32, u32, u32, u32)> {
-        let Cur::Oh(o) = &self.cur else { return None };
-        let p = o.picture()?;
-        let (w, h) = (p.w.max(0) as u32, p.h.max(0) as u32);
+        let ([py, pu, pv], (sy, suv), (w, h)) = match &self.cur {
+            Cur::Oh(o) => {
+                let p = o.picture()?;
+                ([p.y, p.u, p.v], (p.sy.max(0) as usize, p.suv.max(0) as usize), (p.w.max(0) as u32, p.h.max(0) as u32))
+            }
+            Cur::M4(d) => {
+                let p = d.picture()?;
+                (p.planes, (p.stride, p.stride / 2), (p.w as u32, p.h as u32))
+            }
+            _ => return None,
+        };
         let (mw, mh) = ((w + 1) & !1, (h + 1) & !1);
         if !mp4info::lim_size_ok(mw, mh) {
             return None;
@@ -205,13 +260,12 @@ impl H264Dec for AnyDec<'_> {
         if self.ybuf.len() < total {
             return None;
         }
-        let (sy, suv) = (p.sy.max(0) as usize, p.suv.max(0) as usize);
         let (d, rest) = self.ybuf.split_at_mut(mw_u * mh_u);
         let (du, dv) = rest.split_at_mut((mw_u / 2) * (mh_u / 2));
         for y in 0..mh_u {
             let s = y.min(hu - 1);
             let row = &mut d[y * mw_u..(y + 1) * mw_u];
-            if let Some(src) = p.y.get(s * sy..s * sy + wu) {
+            if let Some(src) = py.get(s * sy..s * sy + wu) {
                 row[..wu].copy_from_slice(src);
             }
             if mw_u > wu {
@@ -221,10 +275,10 @@ impl H264Dec for AnyDec<'_> {
         let (cw, ch, cmw) = (wu.div_ceil(2), hu.div_ceil(2), mw_u / 2);
         for y in 0..mh_u / 2 {
             let s = y.min(ch - 1);
-            if let Some(src) = p.u.get(s * suv..s * suv + cw) {
+            if let Some(src) = pu.get(s * suv..s * suv + cw) {
                 du[y * cmw..y * cmw + cw].copy_from_slice(src);
             }
-            if let Some(src) = p.v.get(s * suv..s * suv + cw) {
+            if let Some(src) = pv.get(s * suv..s * suv + cw) {
                 dv[y * cmw..y * cmw + cw].copy_from_slice(src);
             }
         }

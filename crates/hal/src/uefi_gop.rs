@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-16
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! 화면 경계 — `EFI_GRAPHICS_OUTPUT_PROTOCOL`(GOP)·`EFI_EDID_ACTIVE_PROTOCOL` (S1a).
 //!
 //! 9.0.23 `uefi/main.c` 의 GOP 부분과 같은 규칙: 모드 = 화소 형식이 RGB/BGR 8비트이고 800×600~1920×1200 (9.0.23 은 640×480~, 뺌) 인 것 중
@@ -182,7 +182,7 @@ impl Gop {
     /// 뒷버퍼의 사각형을 화면으로 (`Blt(EfiBltBufferToVideo)`, 9.0.23 `present_rect`).
     /// `buf` = 화면 폭 `w` 짜리 32비트 화소 배열 전체, `r` = (x0, y0, x1, y1).
     pub fn blt(&self, _t: &BspToken, buf: &mut [u32], w: u32, r: (u32, u32, u32, u32)) {
-        let (x0, y0, x1, y1) = r;
+        let (x0, y0, x1, y1) = crate::clip_rect(r, w, (buf.len() / w.max(1) as usize) as u32);
         if x1 <= x0 || y1 <= y0 || (y1 as usize) * (w as usize) > buf.len() {
             return;
         }
@@ -239,8 +239,8 @@ fn count_upload() {
 /// 화면 메모리에 직접 복사 (9.0.23 `present_rect` 의 `g_direct` 길: `rep movsq` + `sfence`).
 /// 화면 메모리를 WC 로 바꾼 뒤에만 빠르다. `buf` = 화면 폭 `w` 짜리 뒷버퍼, `r` = (x0, y0, x1, y1).
 pub fn direct_copy(mode: &ModeNow, buf: &[u32], w: u32, r: (u32, u32, u32, u32)) {
-    let (x0, y0, x1, y1) = r;
-    if x1 <= x0 || y1 <= y0 || x1 > mode.w || y1 > mode.h || (y1 as usize) * (w as usize) > buf.len() || mode.fb_base == 0 {
+    let (x0, y0, x1, y1) = crate::clip_rect(r, w.min(mode.w), mode.h);
+    if x1 <= x0 || y1 <= y0 || (y1 as usize) * (w as usize) > buf.len() || mode.fb_base == 0 {
         return;
     }
     let pitch = mode.stride as usize * 4;

@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-07
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! FAT12/16/32 읽기 + 긴 이름(VFAT). 읽기 전용, 섹터 512바이트.
 
 use crate::DIR_RUN;
@@ -618,8 +618,16 @@ impl<R: BlockRead> Fat<R> {
     }
 
     /// 파일(첫 클러스터 `first`)의 `idx` 번째 클러스터. 캐시에서 가장 가까운 자리부터 따라간다.
-    pub(crate) fn seek_cluster(&mut self, first: u32, idx: u32) -> Result<u32, Error> {
+    /// `scratch` = 멀리 갈 때 FAT 를 묶음으로 읽을 버퍼 (곧 덮어쓸 읽기 버퍼를 빌려 줌, 4 KB 보다 작으면 안 씀)
+    pub(crate) fn seek_cluster(&mut self, first: u32, idx: u32, scratch: &mut [u8]) -> Result<u32, Error> {
         let (mut i, mut c) = self.chain.find(first, idx);
+        if self.kind != Kind::Fat12 && idx - i > crate::FAR {
+            let (width, mask) = if self.kind == Kind::Fat16 { (2, 0xFFFF) } else { (4, 0x0FFF_FFFF) };
+            let fat = crate::FatShape { lba: self.fat_lba, width, clusters: self.clusters, mask };
+            let mut small = [0u8; DIR_RUN as usize * 512];
+            let buf = if scratch.len() > small.len() { scratch } else { &mut small[..] };
+            return crate::follow(&mut self.r, &fat, c, idx - i, buf);
+        }
         while i < idx {
             c = self.next_cluster(c)?.ok_or(Error::BadChain)?;
             i += 1;
@@ -647,7 +655,7 @@ impl<R: BlockRead> Fat<R> {
             return Err(Error::Corrupt("file has no clusters"));
         }
         let file_first = c;
-        c = self.seek_cluster(file_first, (offset / csize) as u32)?;
+        c = self.seek_cluster(file_first, (offset / csize) as u32, &mut out[..want])?;
         let (mut pos, mut done) = (offset, 0usize);
         let mut last = (c, (offset / csize) as u32);
         while done < want {

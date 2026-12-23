@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-22
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! X86 Video 카트리지가 V9990(Gfx9000)에 영상을 내보내는 부분 (9.0.23 `mmv9.c`·`mmv9.h`). 실물 카트리지와 같은 규격: V9990 의 I/O 포트(60h~67h)로만 쓴다(레지스터·VRAM 모두 포트 쓰기).
 //!   OPEN 의 화면 번호: 13 = B2 384×240 16비트 색(32768색, 기본·빠름), 14 = B4 768×240 8비트 색(256색 직접색, 오차 확산).
 //!   순서: 소프트 리셋(67h=02h) → 해제(67h=01h, MCLK) → 레지스터(64h 번호|80h, 63h 값): R6 모드, R7=0, R8=C0h(화면 켬·커서 끔), R13 색 방식 →
@@ -6,7 +6,7 @@
 
 use crate::mmbar;
 use crate::mmosd;
-use crate::mmplay::Mp4Engine;
+use crate::mmplay::{Mp4Engine, V9_VIDEO};
 use crate::mp4conv::Duo;
 use crate::v9990::V9990;
 use msx_types::Rgb32;
@@ -199,6 +199,12 @@ pub fn frame_bar(v: &mut V9990<'_>, m: &mut V9Mem<'_>, prev: &mut V9Prev, scr: i
     let w = if scr == B2_16 { 384usize } else { 768 };
     if !eng.rgb32_par(msx_simd::as_rgb32_mut(m.rgb), w as i32, BH as i32, w, scr == B2_16, Rgb32::new(bg), par) {
         return;
+    }
+    if eng.can_overlay() {
+        // 영상 점 표시: 위에 그리는 표시줄·이름표가 지움 (원래 화질 그림을 겹칠 자리)
+        for p in &mut m.rgb[..w * BH] {
+            *p |= V9_VIDEO;
+        }
     }
     mmosd::paint(m.rgb, w, BH, ov, bar, Some(scr), bg); // 글자 줄·표시줄·이름표·일시정지 표시 (그리기는 `mmosd` — 240 줄이면 옛 그리기와 바이트까지 같음)
     let use_diffuse = scr == B4_256;

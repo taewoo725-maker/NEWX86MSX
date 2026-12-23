@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-22
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! 기다리지 않는 USB 읽기의 "받아 두는 칸" 하나의 판단 (`usbdirect.rs` 가 칸 4개를 들고 씀). 시계·IO 서비스를 모르는 순수한 부분이라 호스트에서 시험한다.
 //! 칸은 [`AHEAD`] 바이트 덩어리 하나를 요청해 두고 받는다. 같은 덩어리 안의 읽기는 바로 답하고, 덩어리가 파일 끝에서 짧게 오면 그 밖의 읽기는 실패로 답한다.
 
@@ -78,6 +78,11 @@ impl Slot {
     }
 
     /// 새 요청을 걸었다 (`tag`, 경로, 덩어리 시작 `start`, 시각 `now`)
+    /// 요청을 건 뒤 흐른 시간 (TSC)
+    pub fn age(&self, now: u64) -> u64 {
+        now.saturating_sub(self.t0)
+    }
+
     pub fn requested(&mut self, tag: u32, path: &[u8], start: u32, now: u64) {
         self.tag = tag;
         self.t0 = now;
@@ -230,7 +235,7 @@ pub fn ring_owner(slots: &[Slot], path: &[u8], start: u32) -> Option<usize> {
 }
 
 /// 새 요청을 받을 칸: 요청이 안 걸려 있고 `lo..=hi` 덩어리를 쥐지 않은 칸 (빈 칸 먼저). `taken` = 이미 고른 칸의 비트
-pub fn ring_victim(slots: &[Slot], path: &[u8], lo: u32, hi: u32, taken: u32) -> Option<usize> {
+pub fn ring_victim(slots: &[Slot], path: &[u8], lo: u32, hi: u32, taken: u64) -> Option<usize> {
     let ok = |i: &usize| slots[*i].tag == 0 && taken & (1 << *i) == 0 && !slots[*i].keeps(path, lo, hi);
     (0..slots.len()).find(|i| ok(i) && !slots[*i].holds()).or_else(|| (0..slots.len()).find(ok))
 }
@@ -239,7 +244,7 @@ pub fn ring_victim(slots: &[Slot], path: &[u8], lo: u32, hi: u32, taken: u32) ->
 /// 앞 덩어리가 파일 끝에서 잘렸거나 실패였으면 거기서 멈춘다. 걸지 못하면 부른 쪽이 멈추면 된다 (칸은 요청이 걸린 뒤에야 바뀜)
 pub fn plan_ahead(slots: &[Slot], path: &[u8], start: u32, out: &mut [(usize, u32); PRE]) -> usize {
     let hi = start.saturating_add((PRE * AHEAD) as u32);
-    let (mut n, mut taken) = (0usize, 0u32);
+    let (mut n, mut taken) = (0usize, 0u64);
     for k in 0..=PRE as u32 {
         let Some(s) = start.checked_add(k * AHEAD as u32) else { break };
         if let Some(i) = ring_owner(slots, path, s) {
@@ -259,20 +264,22 @@ pub fn plan_ahead(slots: &[Slot], path: &[u8], start: u32, out: &mut [(usize, u3
     n
 }
 
-/// 영상 재생이 쓰는 칸 수 ([`AHEAD`] × 24 = 768 KiB: 지나온 조금 + 앞의 것)
-pub const VRING: usize = 24;
+/// 영상 재생이 쓰는 칸 수 ([`AHEAD`] × 48 = 1.5 MiB: 화면 읽기와 소리 읽기가 저마다 지나온 조금 + 앞의 것 — 둘의 파일 자리가 멀어도 서로 밀어내지 않게 창 둘 몫)
+pub const VRING: usize = 2 * (VBACK + 1 + VPRE);
 /// 영상 재생이 앞으로 받아 두는 덩어리 수 (640 KiB — 1080p 가 아니면 1 초 안팎)
 pub const VPRE: usize = 20;
 /// 뒤에 남겨 두는 덩어리 수 (여러 덩어리에 걸친 샘플을 다시 읽을 때, 소리와 영상의 자리 차이)
 pub const VBACK: usize = 3;
 
-/// 영상 창의 앞당겨 걸기: 지금 덩어리 `start` 와 그 앞쪽 [`VPRE`] 개 가운데 아직 없는 것을, 걸린 요청이 `flight` 개를 넘지 않게 (칸 번호, 덩어리 시작)으로 `out` 에 담음
-pub fn plan_window(slots: &[Slot], path: &[u8], start: u32, flight: usize, out: &mut [(usize, u32)]) -> usize {
-    let lo = start.saturating_sub((VBACK * AHEAD) as u32);
-    let hi = start.saturating_add((VPRE * AHEAD) as u32);
+/// 영상 창의 앞당겨 걸기: 지금 덩어리 `start` 와 그 앞쪽 [`VPRE`] 개 가운데 아직 없는 것을, 걸린 요청이 `flight` 개를 넘지 않게 (칸 번호, 덩어리 시작)으로 `out` 에 담음.
+/// `other` = 같은 파일을 읽는 다른 줄(화면 ↔ 소리)의 지금 덩어리: 그 창 안의 칸은 밀어내지 않는다 (2026-12-23: 둘이 한 창을 쓰며 서로 밀어내 같은 덩어리를 초당 백 번 넘게 다시 읽어 그림이 초당 6 장으로 떨어졌음)
+pub fn plan_window(slots: &[Slot], path: &[u8], start: u32, other: Option<u32>, flight: usize, out: &mut [(usize, u32)]) -> usize {
+    let range = |s: u32| (s.saturating_sub((VBACK * AHEAD) as u32), s.saturating_add((VPRE * AHEAD) as u32));
+    let (lo, hi) = range(start);
+    let guard = other.map(range);
     let busy = slots.iter().filter(|s| s.tag != 0).count();
     let room = flight.saturating_sub(busy).min(out.len());
-    let (mut n, mut taken) = (0usize, 0u32);
+    let (mut n, mut taken) = (0usize, 0u64);
     for k in 0..=VPRE as u32 {
         if n >= room {
             break;
@@ -284,7 +291,9 @@ pub fn plan_window(slots: &[Slot], path: &[u8], start: u32, flight: usize, out: 
             }
             continue;
         }
-        let Some(v) = ring_victim(slots, path, lo, hi, taken) else { break };
+        // 다른 줄의 창에 든 칸은 이미 고른 것으로 쳐서 건너뜀
+        let kept = guard.map_or(0u64, |(a, b)| (0..slots.len()).filter(|&i| slots[i].keeps(path, a, b)).fold(0, |m, i| m | 1 << i));
+        let Some(v) = ring_victim(slots, path, lo, hi, taken | kept) else { break };
         taken |= 1 << v;
         out[n] = (v, s);
         n += 1;

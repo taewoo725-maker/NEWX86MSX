@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-22
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! X86 Multimedia 의 영상 쪽 (9.0.23 `src/mmvid.c`·`mmvid.h`) — I/O 24h~27h. 규격: 쓰기 24h 명령 · 25h 글자 줄 자료 · 26h 인자(차례로), 읽기 24h 상태 · 25h 결과 바이트(차례로) · 26h/27h 위치(1/15초).
 //!   명령 01 IDENT('X','V','D',01h + 능력) 10 LIST 11 OPEN 03 PLAY 04 PAUSE 05 STOP 06 SEEK 07 VOL 08 INFO 09 POS 0D OVL 0E OVLON 30 TEXT, 02 EXTCAP 31 THUMB 32 THUMBGET 33 THUMBABORT([`crate::mmthumb`]), 그리고 USB 직접 접근 20h~29h([`crate::mmusb`]).
 //!
@@ -180,7 +180,8 @@ pub struct MmVid {
     stall: i32,
     /// MP4 재생 중: 시계(µs)·길이(ms)·부드러운 시계가 잡혔는가
     mp4: bool,
-    mp_us: u32,
+    /// 영상 시각 (마이크로초). `u32` 이면 71 분에서 한 바퀴 돌아 그림이 처음으로 되돌아갔음
+    mp_us: u64,
     mp_len_ms: u32,
     mp_clk: bool,
     /// MP4 소리: 소리 있음 / 소리 내는 중 / 다 넣음 / 소리 시계를 버리고 프레임 시계로, 소리 시계 기준(ms)·마지막 경과·멈춘 프레임 수
@@ -269,7 +270,7 @@ fn vrd(host: &mut dyn UsbHost, path: &[u8], off: u32, buf: &mut [u8]) -> bool {
 /// 기다리지 않는 파일 읽기(영상 재생용): 끝났으면 `Some(성공)`, 아직이면 `None` (같은 읽기를 나중에 다시 부름).
 /// 호스트가 기다리지 않는 읽기를 안 하면(`nb_chunk` 0 — 코어 1개의 펌웨어 길 등) 예전처럼 기다리는 읽기로 바로 답한다.
 /// 호스트의 덩어리(`nb_chunk`) 경계를 걸치는 읽기는 **경계에서 둘 이상으로 나눠** 한 조각씩 받는다 — 걸치면 호스트가 기다리는 읽기로 되돌아가기 때문.
-/// `done` = 이미 받아 `buf` 앞에 넣은 바이트 수(부른 쪽이 읽기마다 0 에서 시작해 이 함수가 끝내면 0 으로 되돌림). `which` 0 = 화면 칸, 1 = 소리 조각 칸
+/// `done` = 이미 받아 `buf` 앞에 넣은 바이트 수(부른 쪽이 읽기마다 0 에서 시작해 이 함수가 끝내면 0 으로 되돌림). `which` 0 = 화면 칸, 1 = 소리 조각 칸, 2 = MP4 소리 (화면과 같은 창의 다른 줄)
 pub(crate) fn vrd_nb(host: &mut dyn UsbHost, which: u8, path: &[u8], off: u32, buf: &mut [u8], done: &mut usize) -> Option<bool> {
     let p = &path[..slen(path)];
     let chunk = host.nb_chunk();
@@ -313,7 +314,8 @@ impl Mp4Read for FileRd<'_> {
 
 /// 영상 재생 중의 읽기: 호스트가 받아 둔 것에서 읽고 ([`UsbHost::read_vid_nb`] — 앞을 미리 받아 둠), 아직이면 `read_nb` 는 `None`.
 /// 꼭 지금 필요한 `read` 는 아직일 때만 기다림
-struct StreamRd<'a>(FileRd<'a>);
+/// 둘째 값 = 읽는 줄 (`vrd_nb` 의 `which`: 0 화면, 2 MP4 소리 — 호스트가 두 줄의 받아 둔 것을 따로 지킴)
+struct StreamRd<'a>(FileRd<'a>, u8);
 
 impl Mp4Read for StreamRd<'_> {
     fn read(&mut self, off: u32, buf: &mut [u8]) -> bool {
@@ -325,7 +327,7 @@ impl Mp4Read for StreamRd<'_> {
     fn read_nb(&mut self, off: u32, buf: &mut [u8]) -> Option<bool> {
         // 받은 덩어리는 호스트에 남아 있으므로 `None` 뒤 다시 부를 때는 처음부터
         let mut done = 0usize;
-        vrd_nb(&mut *self.0.host, 0, self.0.path, off, buf, &mut done)
+        vrd_nb(&mut *self.0.host, self.1, self.0.path, off, buf, &mut done)
     }
     fn now_ms(&mut self) -> Option<u32> {
         self.0.now_ms()
@@ -951,6 +953,7 @@ impl MmVid {
             0x06 => 2,
             0x07 | 0x0E => 1,
             0x31 => 6,
+            0x34 => crate::mmthumbcol::FMT_ARGS,
             _ => 0,
         }
     }
@@ -961,7 +964,7 @@ impl MmVid {
 
     /// 지금 시각 (1/15초 단위): MV5~MVC 는 마지막으로 그린 프레임 × k
     fn bar_cur15(&self) -> u32 {
-        if self.mv != 0 { self.mv_bar_frame.wrapping_mul(self.mv_k as u32) } else { (u64::from(self.mp_us) * 15 / 1_000_000) as u32 }
+        if self.mv != 0 { self.mv_bar_frame.wrapping_mul(self.mv_k as u32) } else { (self.mp_us * 15 / 1_000_000) as u32 }
     }
 
     /// 전체 길이 (1/15초 단위)
@@ -1178,10 +1181,13 @@ impl MmVid {
             let par = dev.par;
             let (w, h) = (self.cart.w as usize, self.cart.h as usize);
             if let (Some(buf), Some(eng)) = (dev.cart.as_deref_mut(), dev.mp4.as_deref()) {
-                let bs = BarState { hidden: !self.ov_on, paused: self.paused, level: self.bar_level, cur: (u64::from(self.mp_us) * 15 / 1_000_000) as u32, total: self.frames };
+                let bs = BarState { hidden: !self.ov_on, paused: self.paused, level: self.bar_level, cur: (self.mp_us * 15 / 1_000_000) as u32, total: self.frames };
                 let ov = if self.ov_on { Some(&self.ov[..]) } else { None };
                 if mmcart::frame_cart(buf, w, h, ov, if self.bar { Some(&bs) } else { None }, eng, par) {
                     self.cart.seq = self.cart.seq.wrapping_add(1);
+                }
+                if let Some(e) = dev.mp4.as_deref_mut() {
+                    e.latch(); // 노트북 화면 전체(Q)로 보는 동안만 그림이 있음
                 }
                 self.bar_key = self.bar_key_now();
             }
@@ -1194,11 +1200,15 @@ impl MmVid {
             let bg = u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2]);
             let par = dev.par;
             if let (Some(o), Some(eng)) = (dev.v9.as_mut(), dev.mp4.as_deref()) {
-                let bs = BarState { hidden: !self.ov_on, paused: self.paused, level: self.bar_level, cur: (u64::from(self.mp_us) * 15 / 1_000_000) as u32, total: self.frames };
+                let bs = BarState { hidden: !self.ov_on, paused: self.paused, level: self.bar_level, cur: (self.mp_us * 15 / 1_000_000) as u32, total: self.frames };
                 let ov = if self.ov_on { Some(&self.ov[..]) } else { None };
                 mmv9::frame_bar(o.v, &mut o.mem, &mut self.v9prev, self.v9m, ov, if self.bar { Some(&bs) } else { None }, eng, bg, par);
                 self.bar_key = self.bar_key_now();
                 self.v9_first = true;
+                // 겹쳐 그릴 원래 화질 그림을 같이 잡아 둠
+                if let Some(e) = dev.mp4.as_deref_mut() {
+                    e.latch_v9(o.mem.rgb);
+                }
             }
             self.shown = 0;
             return;
@@ -1270,7 +1280,7 @@ impl MmVid {
             return;
         }
         let (Some(eng), Some(snd)) = (dev.mp4.as_deref_mut(), dev.snd.as_deref_mut()) else { return };
-        let mut rd = StreamRd(FileRd { host: &mut *dev.host, path: &self.path });
+        let mut rd = StreamRd(FileRd { host: &mut *dev.host, path: &self.path }, 2);
         let mut k = 0;
         while k < maxf && snd.ext_free() > 4096 && eng.audio_ready(&mut rd) {
             match eng.audio_next(&mut rd) {
@@ -1329,6 +1339,11 @@ impl MmVid {
         eng.seek(&mut FileRd { host: &mut *dev.host, path: &self.path }, t)
     }
 
+    fn eng_seek_ahead(&mut self, dev: &mut VidDev<'_, '_>, now: u32, t: u32) -> u32 {
+        let Some(eng) = dev.mp4.as_deref_mut() else { return 0 };
+        eng.seek_ahead(&mut FileRd { host: &mut *dev.host, path: &self.path }, now, t)
+    }
+
     /// MP4 재생 중 프레임 끝마다 (9.0.23 `mp4_tick`): 소리 시계에 맞춰 영상 시계를 가게 하고 그림을 만들어 올림
     fn mp4_tick(&mut self, dev: &mut VidDev<'_, '_>) {
         // 끝난 해독 일을 칸에서 비움 (재생을 멈춘 뒤 남아 있으면 끌 때 `join slots` 에 걸려 있었음)
@@ -1345,7 +1360,7 @@ impl MmVid {
         }
         let mut post = None;
         if self.playing && !self.paused {
-            let tk = if dev.vdp.reg[9] & 2 != 0 { 20000u32 } else { 16667 };
+            let tk = if dev.vdp.reg[9] & 2 != 0 { 20000u64 } else { 16667 };
             if self.mp_au && !self.mp_aoff && dev.snd.is_some() {
                 self.au_pump(dev, 4);
                 let Some(snd) = dev.snd.as_deref_mut() else { return };
@@ -1361,15 +1376,15 @@ impl MmVid {
                 // 소리 시계(el)가 한꺼번에 뛰어도 그림이 뚝뚝 끊기지 않게, 화면 시계는 프레임마다 일정하게 가고 소리 시계 쪽으로 천천히 맞춤
                 // 귀에 들리는 위치 = 섞은 위치 - 대기 중인 소리
                 let heard = ((u64::from(el) * 1000 / 48000) as u32).saturating_sub(self.snd_lag);
-                let a_us = self.mp_base.wrapping_add(heard).wrapping_mul(1000);
-                let d = a_us.wrapping_sub(self.mp_us) as i32;
+                let a_us = u64::from(self.mp_base.wrapping_add(heard)) * 1000;
+                let d = a_us as i64 - self.mp_us as i64;
                 if !self.mp_clk || !(-250_000..=250_000).contains(&d) {
                     self.mp_us = a_us;
                     self.mp_clk = true;
                 } else {
-                    self.mp_us = self.mp_us.wrapping_add(tk);
-                    let d = a_us.wrapping_sub(self.mp_us) as i32;
-                    self.mp_us = (self.mp_us as i32).wrapping_add(d / 16) as u32;
+                    self.mp_us += tk;
+                    let d = a_us as i64 - self.mp_us as i64;
+                    self.mp_us = self.mp_us.saturating_add_signed(d / 16);
                 }
                 if snd.ext_ended() {
                     self.mp_aoff = true; // 소리가 끝남 → 이어서 프레임 시계
@@ -1384,9 +1399,9 @@ impl MmVid {
                 }
                 self.mp_el_last = el;
             } else {
-                self.mp_us = self.mp_us.wrapping_add(tk);
+                self.mp_us += tk;
             }
-            let t = self.mp_us / 1000;
+            let t = (self.mp_us / 1000) as u32;
             // 일꾼 코어가 있으면 해독은 거기서 (MSX 는 기다리지 않음): 다 된 그림을 거둬 올리고, 다음 것은 아래에서 맡김
             let bg = dev.fork.is_some_and(|f| f.has_slot(VID_SLOT) && f.lanes() > 1) && dev.mp4.as_deref().is_some_and(|e| e.bg_ready());
             let r = if bg {
@@ -1433,7 +1448,7 @@ impl MmVid {
 
     fn bg_post(&mut self, dev: &mut VidDev<'_, '_>, t: u32) {
         let (Some(eng), Some(fork)) = (dev.mp4.as_deref_mut(), dev.fork) else { return };
-        let mut rd = StreamRd(FileRd { host: &mut *dev.host, path: &self.path });
+        let mut rd = StreamRd(FileRd { host: &mut *dev.host, path: &self.path }, 0);
         let spawned = eng.bg_post(&mut rd, t).map(|job| fork.spawn(VID_SLOT, job));
         if spawned == Some(false) {
             eng.bg_unpost(); // 앞에 물린 일이 아직 칸에 있음: 다음 프레임에
@@ -1742,6 +1757,7 @@ impl MmVid {
                 self.bar_key = !0;
                 if let Some(e) = dev.mp4.as_deref_mut() {
                     e.set_raw(true);
+                    e.set_v9(mmcart::CART_SCR, 0);
                 }
                 let len = dev.cart.as_deref().map_or(0, <[u32]>::len);
                 if let Some((w, h)) = mmcart::pick(len, Self::workers(dev), (self.cart.target_w, self.cart.target_h)) {
@@ -1758,6 +1774,7 @@ impl MmVid {
                 self.bar_key = !0;
                 if let Some(e) = dev.mp4.as_deref_mut() {
                     e.set_raw(true);
+                    e.set_v9(scr, if scr == mmv9::B2_16 { 384 } else { 768 });
                 }
                 self.v9m = scr;
                 if let Some(o) = dev.v9.as_mut() {
@@ -1868,20 +1885,20 @@ impl MmVid {
                 self.note_cap(1, caps, 0, dev);
             }
             0x08 => self.cmd_info(),
-            // EXTCAP: 'E' 'X' 01h + 능력(bit0 썸네일 있음, bit1 느린 길 = 기다리지 않는 읽기가 없어 요청 동안 MSX 가 읽기를 기다림, bit2 대비 자동 조정) + 가로·세로(112·32).
+            // EXTCAP: 'E' 'X' 01h + 능력(bit0 썸네일 있음, bit1 느린 길 = 기다리지 않는 읽기가 없어 요청 동안 MSX 가 읽기를 기다림, bit2 대비 자동 조정, bit3 MV 형식, bit4 색 썸네일 34h) + 가로·세로(112·32).
             // IDENT 와 따로 둔 확장 능력: 02h 를 모르는 옛 판은 앞의 결과가 남을 수 있으므로 서명(`EX`)이 없으면 "없음"으로 본다
             0x02 => {
                 self.res_clear();
                 let io = dev.avail || dev.host.has_disk();
                 let mp4_thumb = (self.mp4_caps || dev.mp4.is_some()) && io;
                 // MV 형식(MV2~MVC) 썸네일은 해독기 없이 되므로 읽을 길만 있으면 켠다 (bit3)
-                let caps = if io { (if mp4_thumb { mmthumb::CAP_THUMB } else { 0 }) | mmthumb::CAP_MV | mmthumb::CAP_CONTRAST | if dev.host.nb_chunk() == 0 { mmthumb::CAP_SLOW } else { 0 } } else { 0 };
-                // 끝 바이트 caps2 (옛 프로그램은 앞 6바이트만 읽어도 됨): bit0 카트리지 자체 화면 있음 · bit1 큰 화면 가능 · bit2 UI 층(꺼 둠) · bit3 SUPERIMPOSE(P4 = 16) 겹침 가능
+                let caps = if io { (if mp4_thumb { mmthumb::CAP_THUMB } else { 0 }) | mmthumb::CAP_MV | mmthumb::CAP_CONTRAST | mmthumb::CAP_COLOR | if dev.host.nb_chunk() == 0 { mmthumb::CAP_SLOW } else { 0 } } else { 0 };
+                // 끝 바이트 caps2 (옛 프로그램은 앞 6바이트만 읽어도 됨): bit0 카트리지 자체 화면 있음 · bit1 큰 화면 가능 · bit2 UI 층(꺼 둠) · bit3 SUPERIMPOSE(P4 = 16) 겹침 가능 · bit4 재생 중 Q 로 보기 바꾸기
                 let blen = dev.cart.as_deref().map_or(0, <[u32]>::len);
                 let caps2 = (if blen >= mmcart::SMALL_N { mmcart::CAP2_SCREEN } else { 0 }) | (if mmcart::large_ok(blen, Self::workers(dev)) { mmcart::CAP2_LARGE } else { 0 });
                 // 겹침은 일꾼 해독에서만 큰 그림이 나오고, SCREEN 5 라 MSX1 에는 없음
                 let over = dev.vdp.v9938 && Self::workers(dev) && dev.mp4.as_deref().is_some_and(|e| e.can_overlay());
-                let caps2 = caps2 | if over { mmcart::CAP2_SUPER } else { 0 };
+                let caps2 = caps2 | if over { mmcart::CAP2_SUPER | mmcart::CAP2_VIEWKEY } else { 0 };
                 for b in [b'E', b'X', mmthumb::EXT_VER, caps, mmthumb::TW as u8, mmthumb::TH as u8, caps2] {
                     self.res_put(b);
                 }
@@ -1920,7 +1937,7 @@ impl MmVid {
                     // 끝난 뒤 PLAY 면 처음부터
                     if self.status & ST_END != 0 {
                         let a = self.eng_seek(dev, 0);
-                        self.mp_us = a.wrapping_mul(1000);
+                        self.mp_us = u64::from(a) * 1000;
                         self.eng_frame(dev, a, 0);
                         self.mp4_present(dev);
                         self.au_start(dev, a);
@@ -1979,7 +1996,7 @@ impl MmVid {
             0x09 => {
                 let pos = Self::snd_position(dev);
                 if self.mp4 && self.opened {
-                    let p = (u64::from(self.mp_us / 1000) * 15 / 1000) as u32;
+                    let p = (self.mp_us / 1000 * 15 / 1000) as u32;
                     self.pos_latch = p.min(65535) as u16;
                 } else if self.mv != 0 && self.opened {
                     let p = pos.min(self.frames).wrapping_mul(self.mv_k as u32); // 1/15초 단위
@@ -2076,7 +2093,7 @@ impl MmVid {
     fn push_note(&mut self, e: [u8; 16]) {
         let n = usize::from(self.note_n);
         if n < self.notes.len() && (n == 0 || self.notes[n - 1].0 != e) {
-            self.notes[n] = (e, self.mp_us / 1000);
+            self.notes[n] = (e, (self.mp_us / 1000) as u32);
             self.note_n += 1;
         }
     }
@@ -2244,13 +2261,21 @@ impl MmVid {
                     self.thumb.start(dev, disk, &a);
                 }
             }
+            // THUMBFMT: 색 썸네일의 가로·세로·16색 색표 (다음 31h 부터)
+            0x34 => {
+                let mut a = [0u8; crate::mmthumbcol::FMT_ARGS];
+                a.copy_from_slice(&self.arg[..crate::mmthumbcol::FMT_ARGS]);
+                self.thumb.set_fmt(&a, dev.mp4.as_deref_mut());
+            }
             // SEEK: 그 프레임으로, 화면은 바로 바뀜, PLAY/PAUSE 유지
             0x06 => {
                 if self.opened && self.mp4 {
                     // 키프레임으로 이동, 화면은 바로 바뀜, PLAY/PAUSE 유지
                     let want = (u64::from(u32::from(self.arg[0]) | u32::from(self.arg[1]) << 8) * 1000 / 15) as u32;
-                    let a = self.eng_seek(dev, want);
-                    self.mp_us = a.wrapping_mul(1000);
+                    // 앞으로 넘기기는 반드시 지금보다 뒤로 (키프레임 사이가 넘기는 5 초보다 긴 영상에서 제자리로 돌아오지 않게)
+                    let now = (self.mp_us / 1000) as u32;
+                    let a = if want > now { self.eng_seek_ahead(dev, now, want) } else { self.eng_seek(dev, want) };
+                    self.mp_us = u64::from(a) * 1000;
                     self.status &= !ST_END;
                     self.eng_frame(dev, a, 0);
                     self.mp4_present(dev);

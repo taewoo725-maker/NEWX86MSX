@@ -1,9 +1,10 @@
-// made in Kim.T.W. 수정일 : 2026-12-22
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! MP4·MOV 의 소리 재생 (9.0.23 `mp4play.c` 의 소리 쪽 — `mp4p_audio_open/next/seek`): MOV 의 PCM(sowt·twos·raw·in24·in32)·ALAC([`crate::alac`])·AAC(해독기는 [`AacDec`] 로 부름).
-//! 조각 표(위치·크기)를 만들고 패킷을 차례로 읽어 16비트 소리로 돌려준다. AVI 의 PCM 소리(9.0.23 `avi_audio_*`)도 여기서 한다.
+//! 조각 표(위치·크기)를 만들고 패킷을 차례로 읽어 16비트 소리로 돌려준다. AVI 의 PCM 소리(9.0.23 `avi_audio_*`)와 AC3([`crate::ac3`])도 여기서 한다.
 
 #![allow(clippy::needless_range_loop)] // 9.0.23 C 의 반복 모양을 그대로 따름
 
+use crate::ac3::{self, Ac3};
 use crate::alac::Alac;
 use crate::mkv;
 use crate::mp4info::{Mp4Info, Mp4Read};
@@ -60,6 +61,26 @@ enum Kind {
     Aac,
     /// AVI 의 PCM (9.0.23 `A.pcm`, `avi_audio_*`)
     Avi,
+    /// AVI 의 AC3: 조각을 이어 붙인 자료에서 묶음을 찾아 풂 ([`Ac3Run`])
+    Ac3,
+}
+
+/// AC3 를 읽는 자리. 자료는 조각 경계와 상관없이 이어져 있고, 자료의 자리(바이트)가 곧 시각이다
+#[derive(Clone, Copy, Default)]
+struct Ac3Run {
+    /// `buf` 에 받아 둔 아직 안 푼 범위와, 그 처음이 전체 자료에서 몇 번째 바이트인지
+    from: usize,
+    to: usize,
+    pos: u32,
+    /// 1초의 바이트 수
+    bps: u32,
+    /// 마지막 묶음의 길이
+    len: u32,
+    /// 앞 묶음에 바로 이어짐 (머리를 다시 확인 안 해도 됨)
+    joined: bool,
+    /// 다음에 낼 표본 번호, 켜져 있으면 그 자리에 맞춰 앞을 버리거나 빈 소리를 넣음
+    out: u64,
+    align: bool,
 }
 
 fn be32(p: &[u8]) -> u32 {
@@ -111,11 +132,19 @@ pub struct Audio<'a, A: AacDec> {
     mkv_head: mkv::Head,
     /// MKV 탐색: 소리 읽기는 `rd` 가 없어 다음 [`Audio::next`] 에서 옮김
     mkv_seek: Option<u32>,
+    ac3: Option<&'a mut Ac3>,
+    a3: Ac3Run,
 }
 
 impl<'a, A: AacDec> Audio<'a, A> {
     pub fn new(b: AudioBufs<'a>, alac: &'a mut Alac, aac: A) -> Self {
-        Self { b, alac, aac, kind: Kind::None, open: false, n: 0, cur: 0, delta: 0, ts: 0, rate: 0, frames: 0, ch: 0, prime: false, bf: 0, pi: 0, po: 0, bits: 0, mkv: None, mkv_head: mkv::Head::default(), mkv_seek: None }
+        Self { b, alac, aac, kind: Kind::None, open: false, n: 0, cur: 0, delta: 0, ts: 0, rate: 0, frames: 0, ch: 0, prime: false, bf: 0, pi: 0, po: 0, bits: 0, mkv: None, mkv_head: mkv::Head::default(), mkv_seek: None, ac3: None, a3: Ac3Run::default() }
+    }
+
+    /// AVI 의 AC3 소리도 풀 수 있게 해독기를 줌 (안 주면 그런 파일은 소리 없음)
+    pub fn with_ac3(mut self, dec: &'a mut Ac3) -> Self {
+        self.ac3 = Some(dec);
+        self
     }
 
     /// 해독한 프레임 수 (진단)
@@ -408,7 +437,7 @@ impl<'a, A: AacDec> Audio<'a, A> {
         true
     }
 
-    // ---- AVI (PCM) ----
+    // ---- AVI (PCM·AC3) ----
 
     /// AVI 소리 열기 (9.0.23 `avi_audio_open`). 9.0.23 은 영상을 열 때 만들어 둔 소리 조각 표를 쓰지만 여기서는 같은 파일을 다시 읽어 소리 표만 채운다 (결과 같음)
     fn avi_open(&mut self, rd: &mut dyn Mp4Read, fsize: u32) -> bool {
@@ -417,12 +446,13 @@ impl<'a, A: AacDec> Audio<'a, A> {
         if crate::avi::parse(rd, fsize, &mut ai, Some(tabs)) != crate::mp4info::MP4E_NONE {
             return false;
         }
-        if ai.has_audio == 0 || ai.atag != 1 || (ai.abits != 8 && ai.abits != 16) || ai.ach < 1 || ai.ach > 2 || ai.arate < 4000 || ai.arate > 96000 || ai.na == 0 || ai.na as usize > self.b.cum.len() {
+        let ac3 = ai.has_audio != 0 && ai.atag == 0x2000 && self.ac3.is_some() && ai.abps != 0 && (8000..=48000).contains(&ai.arate) && ai.na != 0 && ai.na as usize <= self.b.cum.len();
+        if !ac3 && (ai.has_audio == 0 || ai.atag != 1 || (ai.abits != 8 && ai.abits != 16) || ai.ach < 1 || ai.ach > 2 || ai.arate < 4000 || ai.arate > 96000 || ai.na == 0 || ai.na as usize > self.b.cum.len()) {
             return false;
         }
-        self.kind = Kind::Avi;
+        self.kind = if ac3 { Kind::Ac3 } else { Kind::Avi };
         self.bits = ai.abits as u32;
-        self.ch = ai.ach as u32;
+        self.ch = if ac3 { 2 } else { ai.ach as u32 };
         self.rate = ai.arate;
         self.bf = self.ch * (self.bits / 8);
         self.n = ai.na;
@@ -435,7 +465,112 @@ impl<'a, A: AacDec> Audio<'a, A> {
         self.cur = 0;
         self.pi = 0;
         self.po = 0;
+        self.a3.bps = ai.abps;
+        self.a3.len = ac3::MAX_FRAME as u32;
+        if ac3 {
+            self.ac3_goto(0);
+        }
         true
+    }
+
+    /// 표본 번호 `want` 부터 내게 자리를 옮김: 두 묶음 앞에서 시작해 겹치는 소리를 덥힘
+    fn ac3_goto(&mut self, want: u64) {
+        let byte = want * u64::from(self.a3.bps) / u64::from(self.rate.max(1));
+        let at = u32::try_from(byte).unwrap_or(u32::MAX).saturating_sub(2 * self.a3.len);
+        let cum = &self.b.cum[..self.n as usize];
+        let i = cum.partition_point(|&c| c <= at).saturating_sub(1);
+        self.pi = i as u32;
+        self.po = at - cum[i];
+        self.a3 = Ac3Run { pos: at, bps: self.a3.bps, len: self.a3.len, out: want, align: true, ..Ac3Run::default() };
+        if let Some(d) = &mut self.ac3 {
+            d.reset();
+        }
+    }
+
+    /// 더 받아야 하면 파일의 (위치, 길이). 받은 것은 `buf[a3.to..]` 에 놓고 [`Audio::ac3_got`]
+    fn ac3_need(&mut self) -> Option<(u32, usize)> {
+        // 자리를 맞추는 동안은 버릴 묶음까지 한 번에
+        let enough = if self.a3.align { 3 * ac3::MAX_FRAME } else { ac3::MAX_FRAME + 8 };
+        if self.a3.to - self.a3.from >= enough {
+            return None;
+        }
+        while self.pi < self.n && self.po >= self.b.size[self.pi as usize] {
+            self.pi += 1;
+            self.po = 0;
+        }
+        if self.pi >= self.n {
+            return None;
+        }
+        self.b.buf.copy_within(self.a3.from..self.a3.to, 0);
+        self.a3.to -= self.a3.from;
+        self.a3.from = 0;
+        let i = self.pi as usize;
+        let len = (self.b.size[i] - self.po).min((self.b.buf.len() - self.a3.to) as u32);
+        Some((self.b.off[i].wrapping_add(self.po), len as usize))
+    }
+
+    fn ac3_got(&mut self, len: usize) {
+        self.a3.to += len;
+        self.po += len as u32;
+    }
+
+    /// 다음 AC3 묶음: 낼 소리의 범위 (`pcm` 안, 좌우 두 개씩)
+    fn ac3_next(&mut self, rd: &mut dyn Mp4Read, fsize: u32) -> Option<core::ops::Range<usize>> {
+        loop {
+            while let Some((off, len)) = self.ac3_need() {
+                let to = self.a3.to;
+                if Self::rdb(rd, fsize, off, &mut self.b.buf[to..to + len]) {
+                    self.ac3_got(len);
+                } else {
+                    // 못 읽은 조각은 버리고 시각을 다시 맞춤
+                    self.pi += 1;
+                    self.po = 0;
+                    let pos = if self.pi < self.n { self.b.cum[self.pi as usize] } else { u32::MAX };
+                    self.a3 = Ac3Run { from: 0, to: 0, pos, joined: false, align: true, ..self.a3 };
+                }
+            }
+            let d = &self.b.buf[self.a3.from..self.a3.to];
+            if d.len() < 8 {
+                return None;
+            }
+            let good = ac3::sync(d).filter(|h| self.a3.joined || d.len() < h.len + 7 || ac3::sync(&d[h.len..]).is_some());
+            let Some(h) = good else {
+                self.a3.from += 1;
+                self.a3.pos += 1;
+                self.a3.joined = false;
+                continue;
+            };
+            if d.len() < h.len {
+                return None;
+            }
+            let pcm = &mut self.b.pcm[..];
+            self.ac3.as_mut()?.decode(&d[..h.len], pcm);
+            let at = u64::from(self.a3.pos) * u64::from(self.rate) / u64::from(self.a3.bps);
+            self.a3.from += h.len;
+            self.a3.pos += h.len as u32;
+            self.a3.len = h.len as u32;
+            self.a3.joined = true;
+            let n = ac3::SAMPLES as u64;
+            let mut r = 0..2 * ac3::SAMPLES;
+            if self.a3.align {
+                let want = self.a3.out;
+                if at + n <= want {
+                    continue;
+                }
+                self.a3.align = false;
+                if at < want {
+                    r.start = 2 * (want - at) as usize;
+                } else {
+                    let gap = (2 * (at - want)).min((pcm.len() - r.end) as u64) as usize & !1;
+                    pcm.copy_within(r.clone(), gap);
+                    pcm[..gap].fill(0);
+                    r.end += gap;
+                }
+            }
+            self.a3.out += (r.len() / 2) as u64;
+            self.frames += 1;
+            return Some(r);
+        }
     }
 
     // ---- ALAC ----
@@ -571,6 +706,20 @@ impl<'a, A: AacDec> Audio<'a, A> {
             return true;
         }
         self.mkv_more(rd, fsize);
+        if self.kind == Kind::Ac3 {
+            while let Some((off, len)) = self.ac3_need() {
+                if off > fsize || len as u32 > fsize - off {
+                    return true;
+                }
+                let to = self.a3.to;
+                match rd.read_nb(off, &mut self.b.buf[to..to + len]) {
+                    None => return false,
+                    Some(false) => return true,
+                    Some(true) => self.ac3_got(len),
+                }
+            }
+            return true;
+        }
         let (off, len) = match self.kind {
             Kind::Pcm(_) | Kind::Alac | Kind::Aac if self.cur < self.n => (self.b.off[self.cur as usize], self.b.size[self.cur as usize]),
             Kind::Avi if self.pi < self.n => {
@@ -697,6 +846,11 @@ impl<'a, A: AacDec> Audio<'a, A> {
                 }
                 None
             }
+            Kind::Ac3 => {
+                let r = self.ac3_next(rd, fsize)?;
+                let n = (r.len() / 2) as u32;
+                Some((&self.b.pcm[r], n, 2, self.rate))
+            }
             Kind::None => None,
         }
     }
@@ -759,6 +913,10 @@ impl<'a, A: AacDec> Audio<'a, A> {
                     self.po = 0;
                 }
                 (u64::from(self.b.cum[i].wrapping_add(self.po)) / ba * 1000 / u64::from(self.rate)) as u32
+            }
+            Kind::Ac3 => {
+                self.ac3_goto(u64::from(t_ms) * u64::from(self.rate) / 1000);
+                t_ms
             }
             Kind::None => 0,
         }

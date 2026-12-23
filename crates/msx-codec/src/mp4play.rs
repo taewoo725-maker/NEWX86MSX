@@ -1,9 +1,9 @@
-// made in Kim.T.W. 수정일 : 2026-12-22
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! MP4 재생기 (9.0.23 `mp4play.c` 의 영상 쪽): 표 읽기(샘플 크기·위치·시각·키프레임) → H.264 해독([`H264Dec`] 로 부름) → MSX 비트맵([`crate::mp4conv`]).
 //! 열기·찾기·프레임 고르기(1초 넘게 뒤처지면 키프레임으로 건너뜀, 최대 fps 제한)를 9.0.23 과 같은 규칙으로 옮겼다.
 //! H.264 해독기는 이 모듈이 모른다: Baseline 은 `h264bsd` 이식([`H264Dec`] 구현), Main/High 는 OpenH264 이식([`crate::oh264`])을 [`H264Dec`] 의 `open_oh` 계열 메서드로 부른다
 //! (9.0.23 `mp4play.c` 의 `P.oh` 가지: 그림이 늦게 나오므로 `lag_ms` 만큼 미리 해독, 건너뛸 때 `flush` 로 비움, 그림은 `oh_take` 로 I420 복사).
-//! `open_oh` 를 안 만든 해독기(기본 구현)로 Main/High 를 열면 "해독기를 못 엶"(이유 5 → 오류 14). AVI(MJPEG)는 [`crate::jpegdec`] 로 이 모듈이 직접 푼다.
+//! `open_oh` 를 안 만든 해독기(기본 구현)로 Main/High 를 열면 "해독기를 못 엶"(이유 5 → 오류 14). AVI 의 MJPEG 는 [`crate::jpegdec`] 로 이 모듈이 직접 풀고, MPEG-4 Part 2(XviD·DivX)는 [`H264Dec::open_m4v`] 로 부른다 (그림 꺼내기·비우기는 `oh_take`·`flush_pic`·`restart_oh` 를 같이 씀).
 
 #![allow(clippy::needless_range_loop, clippy::manual_checked_ops)] // 9.0.23 C 의 반복 모양을 그대로 따름
 
@@ -21,26 +21,30 @@ pub const MAXS: usize = 1 << 20;
 const SOFT_WAIT: i32 = -2;
 /// MKV: 그림 순서(B 프레임)를 풀어 해독 시각을 정할 때 앞을 내다보는 프레임 수
 const MKV_AHEAD: u32 = 24;
+/// 뒤의 키프레임을 찾아 5 초씩 더 멀리 가 보는 횟수 ([`Player::seek_ahead`])
+const MKV_AHEAD_TRIES: u32 = 12;
 
-/// 읽기 기억의 덩어리 크기·칸 수: 한 덩어리 32 KiB × 64칸 = 2 MiB (= [`MAXSMP`], 샘플 읽기 칸을 열기 동안 빌려 씀)
+/// 읽기 기억의 덩어리 크기·칸 수: 한 덩어리 32 KiB × 128칸 = 4 MiB (썸네일은 샘플 읽기 칸과 NAL 칸 2 MiB 씩을 열기 동안 빌려 씀).
+/// 2 MiB 로는 3.5 시간짜리 영상(379,184 장)의 크기·위치 표가 다 안 들어가, 다시 열 때마다 앞의 것을 또 읽느라 썸네일이 끝나지 않았음 (2026-12-23)
 pub const MEMO_CHUNK: usize = 32 << 10;
-pub const MEMO_SLOTS: usize = 64;
+pub const MEMO_SLOTS: usize = 128;
 
 /// 열기 읽기를 기억하는 표 (썸네일: 기다리지 않는 읽기가 한 번에 안 와서 열기를 처음부터 다시 부를 때, 이미 받은 덩어리를 다시 안 받게).
-/// 덩어리 번호 `c`(= 파일 위치 / 32 KiB)는 칸 `c % 64` 에 들어가며 `tags[칸] = c + 1` (0 = 빔). 받은 자료는 [`Player::open_memo`] 가 빌려 주는 샘플 읽기 칸에 있다.
+/// 덩어리 번호 `c`(= 파일 위치 / 32 KiB)는 아무 칸에나 들어가며 `tags[칸] = c + 1` (0 = 빔). 새 덩어리는 `next` 칸에 — 다 받은 뒤에야 다음 칸으로 넘어감(받는 중인 자료가 그 칸에 쌓이므로). 받은 자료는 [`Player::open_memo`] 가 빌려 주는 샘플 읽기 칸에 있다.
 #[derive(Clone, Debug)]
 pub struct Memo {
     pub tags: [u32; MEMO_SLOTS],
+    next: usize,
 }
 
 impl Memo {
     pub const fn new() -> Self {
-        Self { tags: [0; MEMO_SLOTS] }
+        Self { tags: [0; MEMO_SLOTS], next: 0 }
     }
 
     /// 모두 비움 (열기를 마쳤거나 새 요청: 빌린 칸을 해독이 다시 쓰므로)
     pub fn clear(&mut self) {
-        self.tags = [0; MEMO_SLOTS];
+        *self = Self::new();
     }
 }
 
@@ -53,7 +57,8 @@ impl Default for Memo {
 /// `inner` 읽기를 덩어리로 받아 `arena` 에 기억하며 답하는 읽기 (결과 바이트는 `inner` 를 곧장 부를 때와 같다)
 pub(crate) struct MemoRd<'a> {
     pub(crate) inner: &'a mut dyn Mp4Read,
-    pub(crate) arena: &'a mut [u8],
+    /// 기억 자리 두 토막 (둘째는 비어도 됨): 칸은 첫 토막부터 차례로
+    pub(crate) arena: [&'a mut [u8]; 2],
     pub(crate) memo: &'a mut Memo,
     pub(crate) fsize: u32,
 }
@@ -67,27 +72,31 @@ impl Mp4Read for MemoRd<'_> {
         if end > u64::from(self.fsize) {
             return false;
         }
-        if buf.len() > MEMO_CHUNK * (MEMO_SLOTS - 1) {
+        let first = (self.arena[0].len() / MEMO_CHUNK).min(MEMO_SLOTS);
+        let slots = (first + self.arena[1].len() / MEMO_CHUNK).min(MEMO_SLOTS);
+        if buf.len() > MEMO_CHUNK * slots.saturating_sub(1) {
             return self.inner.read(off, buf);
         }
         let mut pos = u64::from(off);
         let mut got = 0usize;
         while pos < end {
             let c = (pos / MEMO_CHUNK as u64) as u32;
-            let slot = c as usize % MEMO_SLOTS;
-            let base = slot * MEMO_CHUNK;
-            if self.memo.tags[slot] != c + 1 {
+            let known = self.memo.tags[..slots].iter().position(|&t| t == c + 1);
+            let slot = known.unwrap_or(self.memo.next % slots);
+            let (part, base) = if slot < first { (0, slot * MEMO_CHUNK) } else { (1, (slot - first) * MEMO_CHUNK) };
+            if known.is_none() {
                 self.memo.tags[slot] = 0;
                 let cstart = c * MEMO_CHUNK as u32;
                 let clen = (self.fsize - cstart).min(MEMO_CHUNK as u32) as usize;
-                if !self.inner.read(cstart, &mut self.arena[base..base + clen]) {
+                if !self.inner.read(cstart, &mut self.arena[part][base..base + clen]) {
                     return false;
                 }
                 self.memo.tags[slot] = c + 1;
+                self.memo.next = (slot + 1) % slots;
             }
             let from = (pos % MEMO_CHUNK as u64) as usize;
             let n = (MEMO_CHUNK - from).min((end - pos) as usize);
-            buf[got..got + n].copy_from_slice(&self.arena[base + from..base + from + n]);
+            buf[got..got + n].copy_from_slice(&self.arena[part][base + from..base + from + n]);
             got += n;
             pos += n as u64;
         }
@@ -144,6 +153,20 @@ pub trait H264Dec {
     }
     /// 해독기 안에 남은 그림 하나를 꺼냄 (`oh264_flush`)
     fn flush_pic(&mut self) -> bool {
+        false
+    }
+    /// 건너뛰기: 쥐고 있던 그림을 모두 버리고 다음 키프레임에서 새로 시작 ([`crate::oh264::Oh264::restart`])
+    fn restart_oh(&mut self) {}
+    /// MPEG-4 Part 2 해독기를 새로 엶 (`xvid` = AVI 에 적힌 종류가 XVID). 닫기는 [`H264Dec::close_oh`]
+    fn open_m4v(&mut self, _xvid: bool) -> bool {
+        false
+    }
+    /// MPEG-4 조각 하나를 풂: 보일 그림이 나왔으면 참 ([`H264Dec::oh_take`] 로 꺼냄)
+    fn decode_m4v(&mut self, _data: &[u8]) -> bool {
+        false
+    }
+    /// MPEG-4: 그림이 한 조각 늦게 나오는 파일인가
+    fn m4v_lags(&self) -> bool {
         false
     }
     /// 방금 나온 그림의 `ts` (`Oh264Pic.ts`)
@@ -252,8 +275,10 @@ pub struct Player<'a, D: H264Dec> {
     raw: bool,
     /// 빠른 화면 처리 (9.0.23 `mp4p_fast`, ini `Mp4Fast`)
     fast: bool,
-    /// Main/High(OpenH264)로 열었음 (9.0.23 `P.oh`)
+    /// Main/High(OpenH264)로 열었음 (9.0.23 `P.oh`). MPEG-4 도 켬 (끝·건너뛰기 처리가 같음)
     oh: bool,
+    /// AVI 의 MPEG-4 Part 2 로 열었음
+    m4: bool,
     /// 그림 순서 바꾸기로 늦게 나오는 시간(ms) (`P.lag_ms`)
     lag_ms: u32,
     /// 이번 `frame` 호출에서 이 샘플 뒤에 더 해독할 샘플이 있음 (`P.later_in_window`)
@@ -314,6 +339,7 @@ impl<'a, D: H264Dec> Player<'a, D> {
             raw: false,
             fast: false,
             oh: false,
+            m4: false,
             lag_ms: 0,
             later_in_window: false,
             skipped: 0,
@@ -344,8 +370,8 @@ impl<'a, D: H264Dec> Player<'a, D> {
         self.enh_on = on;
     }
 
-    /// 마지막 그림을 원래 화질 그대로 `w`×`h` 점에 ([`hipic::scale_hi`] — MSX 그림 전체 자리)
-    pub fn hi_pic(&self, dst: &mut [u32], w: usize, h: usize) -> bool {
+    /// 마지막 그림을 원래 화질 그대로 `w`×`h` 점에 ([`hipic::scale_hi`] — MSX 그림 전체 자리, `full` 이면 [`hipic::scale_full`] — 화면 전체)
+    pub fn hi_pic(&self, dst: &mut [u32], w: usize, h: usize, full: bool) -> bool {
         if !self.yuv_ok || self.cw == 0 || self.ch == 0 {
             return false;
         }
@@ -355,7 +381,29 @@ impl<'a, D: H264Dec> Player<'a, D> {
             _ => self.dec.picture(),
         };
         let pic = Pic { yuv, mbw: self.mbw, mbh: self.mbh, cw: self.cw, ch: self.ch, cl: self.cl, ct: self.ct };
+        if full {
+            return hipic::scale_full(&pic, dst, w, h);
+        }
         hipic::scale_hi(&pic, &self.conv.area(&pic), dst, w, h)
+    }
+
+    /// [`Player::hi_pic`] 의 V9990 그림(`v9` 점) 판
+    pub fn hi_v9(&self, dst: &mut [u32], size: (usize, usize), v9: (u32, u32)) -> bool {
+        if !self.yuv_ok || self.cw == 0 || self.ch == 0 {
+            return false;
+        }
+        let yuv: &[u8] = match &self.enh {
+            Some(e) if self.enh_ok => e,
+            _ if self.mj => &*self.b.nal,
+            _ => self.dec.picture(),
+        };
+        let pic = Pic { yuv, mbw: self.mbw, mbh: self.mbh, cw: self.cw, ch: self.ch, cl: self.cl, ct: self.ct };
+        hipic::scale_v9(&pic, dst, size, v9)
+    }
+
+    /// V9990 그림(`w`×`h` 점)에서 영상이 놓이는 네모
+    pub fn v9_box(&self, w: u32, h: u32) -> Option<(u32, u32, u32, u32)> {
+        (self.yuv_ok && self.cw != 0 && self.ch != 0).then(|| hipic::box43(self.cw, self.ch, w, h))
     }
 
     /// 빠른 화면 처리를 켜고 끔 (9.0.23 `mp4p_fast`)
@@ -426,10 +474,21 @@ impl<'a, D: H264Dec> Player<'a, D> {
         let pic = Pic { yuv, mbw: self.mbw, mbh: self.mbh, cw: self.cw, ch: self.ch, cl: self.cl, ct: self.ct };
         Some(luma_box(&pic, dst, w, h, letterbox))
     }
+
+    /// [`Player::luma_thumb`] 의 색 판: 칸마다 평균 RGB 3바이트(`dst` 는 `w*h*3` 이상). 돌려줌: 그림이 놓인 네모 (왼쪽, 위, 오른쪽 다음, 아래 다음)
+    pub fn rgb_thumb(&self, dst: &mut [u8], w: u32, h: u32, letterbox: bool) -> Option<(u32, u32, u32, u32)> {
+        if !self.yuv_ok || self.cw == 0 || self.ch == 0 || w == 0 || h == 0 || dst.len() < (w * h * 3) as usize {
+            return None;
+        }
+        let yuv: &[u8] = if self.mj { &*self.b.nal } else { self.dec.picture() };
+        let pic = Pic { yuv, mbw: self.mbw, mbh: self.mbh, cw: self.cw, ch: self.ch, cl: self.cl, ct: self.ct };
+        Some(rgb_box(&pic, dst, w, h, letterbox))
+    }
 }
 
 /// [`Player::luma_thumb`] 의 몸통 (시험이 가짜 그림으로 직접 부름). `p.cw`·`p.ch` ≥ 1, `dst` ≥ `w*h`
-pub(crate) fn luma_box(p: &Pic<'_>, dst: &mut [u8], w: u32, h: u32, letterbox: bool) -> (u32, u32) {
+/// 썸네일 칸 안에서 그림이 놓이는 자리: (왼쪽, 위, 너비, 높이)
+fn thumb_place(p: &Pic<'_>, w: u32, h: u32, letterbox: bool) -> (u32, u32, u32, u32) {
     let (sw, sh) = (u64::from(p.cw), u64::from(p.ch));
     let (mut tw, mut th) = (w, h);
     if letterbox {
@@ -442,29 +501,63 @@ pub(crate) fn luma_box(p: &Pic<'_>, dst: &mut [u8], w: u32, h: u32, letterbox: b
         tw = tw.clamp(1, w);
         th = th.clamp(1, h);
     }
-    let (ox, oy) = ((w - tw) / 2, (h - th) / 2);
-    dst[..(w * h) as usize].fill(0);
-    let y_len = (p.mbw * p.mbh) as usize;
-    let rows = if letterbox { (oy, oy + th) } else { (0, h) };
-    for y in 0..th {
-        let sy0 = p.ct + (u64::from(y) * sh / u64::from(th)) as u32;
-        let sy1 = (p.ct + (u64::from(y + 1) * sh).div_ceil(u64::from(th)) as u32).clamp(sy0 + 1, p.ct + p.ch);
-        for x in 0..tw {
-            let sx0 = p.cl + (u64::from(x) * sw / u64::from(tw)) as u32;
-            let sx1 = (p.cl + (u64::from(x + 1) * sw).div_ceil(u64::from(tw)) as u32).clamp(sx0 + 1, p.cl + p.cw);
-            let (mut acc, mut n) = (0u32, 0u32);
-            for sy in sy0..sy1.min(p.mbh) {
-                let base = (sy * p.mbw) as usize;
-                let row = p.yuv.get(base + sx0 as usize..base + (sx1.min(p.mbw)) as usize).filter(|_| base < y_len);
-                if let Some(r) = row {
-                    acc += r.iter().map(|&v| u32::from(v)).sum::<u32>();
-                    n += r.len() as u32;
-                }
-            }
-            dst[((oy + y) * w + ox + x) as usize] = if n != 0 { (acc / n) as u8 } else { 0 };
+    ((w - tw) / 2, (h - th) / 2, tw, th)
+}
+
+/// 출력 `n` 칸 가운데 `i` 번째가 덮는 원본 범위 (원본은 `start` 부터 `len` 점, 1 점 이상)
+fn span(i: u32, n: u32, start: u32, len: u32) -> (u32, u32) {
+    let a = start + (u64::from(i) * u64::from(len) / u64::from(n)) as u32;
+    let b = start + (u64::from(i + 1) * u64::from(len)).div_ceil(u64::from(n)) as u32;
+    (a, b.clamp(a + 1, start + len))
+}
+
+/// 면 `s`(줄 `stride` 바이트, `rows` 줄)에서 네모 `x`·`y` 범위의 평균. 점이 없으면 `None`
+fn plane_avg(s: &[u8], stride: u32, rows: u32, x: (u32, u32), y: (u32, u32)) -> Option<u8> {
+    let (mut acc, mut n) = (0u32, 0u32);
+    for sy in y.0..y.1.min(rows) {
+        let base = (sy * stride) as usize;
+        if let Some(r) = s.get(base + x.0 as usize..base + x.1.min(stride) as usize) {
+            acc += r.iter().map(|&v| u32::from(v)).sum::<u32>();
+            n += r.len() as u32;
         }
     }
-    rows
+    acc.checked_div(n).map(|v| v as u8)
+}
+
+pub(crate) fn luma_box(p: &Pic<'_>, dst: &mut [u8], w: u32, h: u32, letterbox: bool) -> (u32, u32) {
+    let (ox, oy, tw, th) = thumb_place(p, w, h, letterbox);
+    dst[..(w * h) as usize].fill(0);
+    let luma = &p.yuv[..p.yuv.len().min((p.mbw * p.mbh) as usize)];
+    for y in 0..th {
+        let sy = span(y, th, p.ct, p.ch);
+        for x in 0..tw {
+            dst[((oy + y) * w + ox + x) as usize] = plane_avg(luma, p.mbw, p.mbh, span(x, tw, p.cl, p.cw), sy).unwrap_or(0);
+        }
+    }
+    (oy, oy + th)
+}
+
+/// [`Player::rgb_thumb`] 의 몸통: 칸마다 Y·U·V 를 따로 평균 낸 뒤 한 번만 RGB 로 바꾼다. `p.cw`·`p.ch` ≥ 1, `dst` ≥ `w*h*3`
+pub(crate) fn rgb_box(p: &Pic<'_>, dst: &mut [u8], w: u32, h: u32, letterbox: bool) -> (u32, u32, u32, u32) {
+    let (ox, oy, tw, th) = thumb_place(p, w, h, letterbox);
+    dst[..(w * h * 3) as usize].fill(0);
+    let (cw, ch) = (p.mbw / 2, p.mbh / 2);
+    let (yn, cn) = ((p.mbw * p.mbh) as usize, (cw * ch) as usize);
+    let plane = |from: usize, n: usize| p.yuv.get(from..from + n).unwrap_or(&[]);
+    let (py, pu, pv) = (plane(0, yn), plane(yn, cn), plane(yn + cn, cn));
+    let half = |r: (u32, u32)| (r.0 / 2, r.1.div_ceil(2));
+    for y in 0..th {
+        let sy = span(y, th, p.ct, p.ch);
+        for x in 0..tw {
+            let sx = span(x, tw, p.cl, p.cw);
+            let l = plane_avg(py, p.mbw, p.mbh, sx, sy).unwrap_or(16);
+            let u = plane_avg(pu, cw, ch, half(sx), half(sy)).unwrap_or(128);
+            let v = plane_avg(pv, cw, ch, half(sx), half(sy)).unwrap_or(128);
+            let o = (((oy + y) * w + ox + x) * 3) as usize;
+            crate::mp4conv::yuv_to_rgb(i32::from(l), i32::from(u), i32::from(v), p.ch >= 720, &mut dst[o..o + 3]);
+        }
+    }
+    (ox, oy, ox + tw, oy + th)
 }
 
 pub(crate) use rgb32_body::rgb32_pic_par;
@@ -479,15 +572,7 @@ mod rgb32_body {
     pub(crate) fn rgb32_pic_par(p: &Pic<'_>, dst: &mut [Rgb32], w: u32, h: u32, stride: usize, quick: bool, fill: Rgb32, duo: Option<&dyn Duo>) {
         let yuv = p.yuv;
         let (sw, sh) = (p.cw, p.ch);
-        let (mut tw, mut th) = (w, h);
-        if 3 * sw >= 4 * sh {
-            th = (u64::from(h) * 4 * u64::from(sh) / (3 * u64::from(sw))) as u32;
-        } else {
-            tw = (u64::from(w) * 3 * u64::from(sw) / (4 * u64::from(sh))) as u32;
-        }
-        tw = tw.clamp(1, w);
-        th = th.clamp(1, h);
-        let (ox, oy) = ((w - tw) / 2, (h - th) / 2);
+        let (ox, oy, tw, th) = crate::hipic::box43(sw, sh, w, h);
         let hd = sh >= 720;
         let (mbw, mbh) = (p.mbw, p.mbh);
         let uo = (mbw * mbh) as usize;
@@ -1002,9 +1087,10 @@ impl<D: H264Dec> Player<'_, D> {
         }
     }
 
-    /// 해독기 안에 남은 그림을 버림 (9.0.23 `oh_drain`, 건너뛰기 때)
+    /// 해독기 안에 남은 그림을 버림 (9.0.23 `oh_drain`, 건너뛰기 때). 9.0.23 과 달리 참조 그림까지 비워 새로 시작 — 안 비우면 여러 번 건너뛴 뒤 그림이 멈춤
     fn oh_drain(&mut self) {
         while self.dec.flush_pic() {}
+        self.dec.restart_oh();
     }
 
     /// 샘플 하나를 해독 (9.0.23 `decode_sample`): 1 = 그림 나옴, 0 = 안 나옴, -1 = 오류
@@ -1022,6 +1108,9 @@ impl<D: H264Dec> Player<'_, D> {
         }
         if self.mj {
             return self.avi_decode(i, sz);
+        }
+        if self.m4 {
+            return self.m4v_decode(i, sz);
         }
         if self.oh && sz > self.len_size && mp4info::skip::can_skip(self.skip_nonref, self.b.sbuf[self.len_size as usize], self.later_in_window) {
             self.skipped += 1; // 참조 안 되는 프레임은 화면에 안 나오므로 해독 생략
@@ -1083,15 +1172,17 @@ impl<D: H264Dec> Player<'_, D> {
     #[allow(clippy::too_many_arguments)]
     pub fn open_memo(&mut self, rd: &mut dyn Mp4Read, memo: &mut Memo, fsize: u32, scr: i32, lines: i32, fit: i32, dither: i32, maxfps: i32) -> u8 {
         // 칸이 작으면 빌리지 않는다 (빌리면 `open` 이 빈 칸으로 해독하다 터짐)
-        if self.b.sbuf.len() < MEMO_CHUNK * MEMO_SLOTS {
+        if self.b.sbuf.len() < MAXSMP as usize || self.b.nal.len() < MAXSMP as usize {
             return self.open(rd, fsize, scr, lines, fit, dither, maxfps);
         }
         let arena = core::mem::take(&mut self.b.sbuf);
-        let mut m = MemoRd { inner: rd, arena: &mut *arena, memo, fsize };
+        let arena2 = core::mem::take(&mut self.b.nal); // 가벼운 열기는 해독을 안 하므로 NAL 칸도 놀고 있음
+        let mut m = MemoRd { inner: rd, arena: [&mut *arena, &mut *arena2], memo, fsize };
         self.light_open = true;
         let e = self.open(&mut m, fsize, scr, lines, fit, dither, maxfps);
         self.light_open = false;
         self.b.sbuf = arena;
+        self.b.nal = arena2;
         e
     }
 
@@ -1224,7 +1315,7 @@ impl<D: H264Dec> Player<'_, D> {
                 self.close();
                 return self.pwhy(8);
             }
-            self.oh_drain();
+            while self.dec.flush_pic() {} // 처음부터 틀 때는 9.0.23 처럼 해독해 본 첫 그림을 남겨 바로 보임
             self.lag_ms = 0;
         } else if r <= 0 || !self.have_pic {
             self.close();
@@ -1264,13 +1355,36 @@ impl<D: H264Dec> Player<'_, D> {
         1
     }
 
-    /// AVI(MJPEG)를 연다 (9.0.23 `avi_open`): 머리·색인을 읽어 조각 표를 만들고 첫 장을 해독해 본다
+    /// AVI 한 조각 = MPEG-4 그림 (한 조각에 둘일 수도, 다음 조각에서 나올 수도 있음): 1 = 그림 나옴
+    fn m4v_decode(&mut self, i: u32, sz: u32) -> i32 {
+        let d = &self.b.sbuf[..sz as usize];
+        if self.skip_nonref && self.later_in_window && crate::mpeg4::Mpeg4::only_b(d) {
+            self.skipped += 1; // 아무도 기대지 않고 화면에도 안 나올 그림
+            return 0;
+        }
+        let pic = self.dec.decode_m4v(d);
+        // B 그림이 있는 파일은 한 장 늦게 나오므로 그만큼 미리 해독
+        let lags = self.dec.m4v_lags();
+        self.lag_ms = if lags { (100_000 / self.mi.fps100.max(1)).min(999) } else { 0 };
+        if pic {
+            self.oh_take();
+            self.pic_sample = i.saturating_sub(u32::from(lags));
+        }
+        i32::from(pic)
+    }
+
+    /// AVI(MJPEG·MPEG-4)를 연다 (9.0.23 `avi_open`): 머리·색인을 읽어 조각 표를 만들고 첫 장을 해독해 본다
     fn avi_open(&mut self, rd: &mut dyn Mp4Read, scr: i32, lines: i32, fit: i32, dither: i32, maxfps: i32) -> u8 {
         use crate::jpegdec::{MAXH, MAXW, OUT_BYTES, PLANES_BYTES};
-        if usize::from(self.mi.width) > MAXW || usize::from(self.mi.height) > MAXH {
+        let m4 = self.mi.vcodec == 0x5856_4944;
+        if m4 {
+            if !mp4info::lim_size_ok(u32::from(self.mi.width), u32::from(self.mi.height)) {
+                return self.pwhy(2);
+            }
+        } else if usize::from(self.mi.width) > MAXW || usize::from(self.mi.height) > MAXH {
             return MP4E_PROFILE;
         }
-        if self.b.nal.len() < OUT_BYTES || self.b.jpg.len() < PLANES_BYTES {
+        if !m4 && (self.b.nal.len() < OUT_BYTES || self.b.jpg.len() < PLANES_BYTES) {
             return MP4E_PROFILE; // (9.0.23: 그림 자리를 못 잡음)
         }
         let cap = self.b.off.len();
@@ -1283,7 +1397,9 @@ impl<D: H264Dec> Player<'_, D> {
             return e;
         }
         self.n = ai.nv;
-        self.b.key[..(self.n as usize).div_ceil(8)].fill(0xFF); // MJPEG 는 모든 장이 키
+        if !m4 {
+            self.b.key[..(self.n as usize).div_ceil(8)].fill(0xFF); // MJPEG 는 모든 장이 키
+        }
         for i in 0..self.n as usize {
             self.b.dts[i] = (i as u64 * 1000 * u64::from(ai.scale) / u64::from(ai.rate)) as u32;
         }
@@ -1291,7 +1407,23 @@ impl<D: H264Dec> Player<'_, D> {
         self.maxfps = maxfps.max(0) as u32;
         self.conv.open(scr, lines, fit, dither);
         self.pic_scr = scr;
-        self.mj = true;
+        if m4 {
+            const UP: u32 = 0xDFDF_DFDF;
+            if !self.dec.open_m4v(ai.vfcc & UP == u32::from_le_bytes(*b"XVID") & UP) {
+                self.reset_state();
+                return self.pwhy(5);
+            }
+            (self.m4, self.oh) = (true, true);
+            // 해독기 머리가 파일 머리에 따로 있는 파일
+            let (off, len) = ai.vex;
+            let mut x = [0u8; 512];
+            let len = (len as usize).min(x.len());
+            if len > 4 && self.rdb(off, len) && rd.read(off, &mut x[..len]) {
+                self.dec.decode_m4v(&x[..len]);
+            }
+        } else {
+            self.mj = true;
+        }
         self.open = true;
         self.cur = 0;
         if self.light_open {
@@ -1311,7 +1443,14 @@ impl<D: H264Dec> Player<'_, D> {
             self.close();
             return MP4E_PROFILE;
         }
-        self.cur = 1;
+        if m4 {
+            // 크기를 알았으니 처음부터 다시
+            self.oh_drain();
+            self.have_pic = false;
+            self.cur = 0;
+        } else {
+            self.cur = 1;
+        }
         self.dropped = 0;
         self.shown_ms = 0;
         self.ended = false;
@@ -1325,6 +1464,7 @@ impl<D: H264Dec> Player<'_, D> {
             self.dec.close_oh();
         }
         self.oh = false;
+        self.m4 = false;
         self.lag_ms = 0;
         self.later_in_window = false;
         self.skipped = 0;
@@ -1402,6 +1542,47 @@ impl<D: H264Dec> Player<'_, D> {
             self.oh_drain();
         }
         self.b.dts[i as usize]
+    }
+
+    /// 재생 중 `now_ms` 에서 뒤쪽 `t_ms` 로 넘기기: 반드시 `now_ms` 보다 뒤의 키프레임으로 간다. 그 시각을 돌려줌, 뒤에 키프레임이 더 없으면 그대로 두고 `now_ms`.
+    /// ([`Player::seek`] 는 `t_ms` 이하의 키프레임이라, 키프레임 사이가 넘기는 폭보다 길면 제자리나 앞으로 돌아왔음)
+    pub fn seek_ahead(&mut self, rd: &mut dyn Mp4Read, now_ms: u32, t_ms: u32) -> u32 {
+        if !self.open || t_ms <= now_ms {
+            return self.seek(rd, t_ms);
+        }
+        if self.mkv.is_none() {
+            // 표에 파일 전체가 있음: `t_ms` 이하의 마지막 키프레임, 그것이 지금보다 앞이면 지금 다음의 첫 키프레임
+            let mut to = None;
+            for k in (0..self.n).filter(|&k| self.is_key(k)) {
+                let d = self.b.dts[k as usize];
+                if d > now_ms && (d <= t_ms || to.is_none()) {
+                    to = Some(d);
+                }
+                if d > t_ms {
+                    break;
+                }
+            }
+            return match to {
+                Some(d) => self.seek(rd, d),
+                None => now_ms,
+            };
+        }
+        // MKV 는 표에 근처만 있음: 뒤의 키프레임이 표에 보이면 거기로, 아니면 조금씩 더 멀리
+        let mut t = t_ms;
+        for _ in 0..MKV_AHEAD_TRIES {
+            let at = self.seek(rd, t);
+            if at > now_ms {
+                return at; // 읽기가 덜 와 시각만 돌려준 때도 여기 (`frame` 이 이어서 찾음)
+            }
+            let next = (0..self.n).find(|&k| self.is_key(k) && self.b.dts[k as usize] > now_ms).map(|k| self.b.dts[k as usize]);
+            t = match next {
+                Some(d) => d,
+                None if self.at_file_end() || t >= self.len_ms() => break,
+                None => t.saturating_add(5000),
+            };
+        }
+        self.seek(rd, now_ms);
+        now_ms
     }
 
     /// `t_ms` 에 보여야 할 그림까지 해독해 화면용으로 바꾼다. 1 = 새 그림 만들어짐, 0 = 아직, -1 = 끝에 이르러 더 없음 (9.0.23 `mp4p_frame`, `budget_ms` 시계는 없음)

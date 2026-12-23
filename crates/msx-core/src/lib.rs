@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-22
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! L3 MSX 에뮬 코어 — 순수 계산. 스레드·펌웨어·OS를 모른다 (기획안 §2-2, §8-4).
 //!
 //! - [`z80`] — Z80/R800 CPU (단계 1, 정답지 = 9.0.23 `src/z80.c`)
@@ -51,6 +51,7 @@ pub mod mmdisk;
 pub mod mmusb;
 pub mod mmthumb;
 pub mod mmthumbcache;
+pub mod mmthumbcol;
 pub mod mmvid;
 pub mod mmcart;
 pub mod mmosd;
@@ -88,7 +89,7 @@ pub mod z80;
 /// 상태 저장 필드 방문 바탕은 [`state`] 가 다시 내보냄. `st_fields!` 는 여기서(`crate::st_fields!`·`msx_core::st_fields!`).
 pub use msx_state::st_fields;
 // 코덱 (msx-codec)
-pub use msx_codec::{aac, alac, avi, gunzip, h264, hipic, jpegdec, jpegw, mmplay, mp4audio, mp4conv, mp4info, mp4play, mvflac, oh264, oh264_dec};
+pub use msx_codec::{aac, ac3, alac, avi, gunzip, h264, hipic, jpegdec, jpegw, mmplay, mp4audio, mp4conv, mp4info, mp4play, mpeg4, mvflac, oh264, oh264_dec};
 // MIDI 음원 합성 (msx-synth)
 pub use msx_synth::{cm32p, cm64, gmsynth, gs, jv1080, la, level, mt32, mv30, sc55, sc88, sc8820, sc8850, sha256, xv3080};
 // 화면 칩 (msx-video)

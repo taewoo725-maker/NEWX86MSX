@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-22
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! X86MSX R 새 껍데기 — UEFI 앱 `x86msx-r` (S1a: 화면).
 //!
 //! 9.0.23 `uefi/main.c` `efi_main` 과 같은 순서: 감시 타이머 끔 → TSC 보정 → 기종 롬 읽기(부팅 볼륨
@@ -613,6 +613,13 @@ struct Disp {
     live_dirty: Option<(u32, u32, u32, u32)>,
     /// 겹쳐 그린 동영상 그림의 번호 (`None` = 지금 겹친 것 없음)
     vid_seq: Option<u32>,
+    /// 영상 보기 단계 (Q, [`shell::vidover::next_view`]), 지금 화면 전체로 나가는 중, 새 그림이 없는 동안 그대로 둔 프레임 수, 지난 프레임에 위에 알림 등이 있었음
+    vid_view: u8,
+    /// 이 영상에서 첫 Q 안내를 이미 보였음
+    vid_hint: bool,
+    full_shown: bool,
+    full_hold: u32,
+    full_over: bool,
     /// 그 사이 화면이 바뀌어 창을 다시 그려야 함
     live_redraw: bool,
     /// 지난번에 올린 팝업 창 자리 (x0, y0, x1, y1)
@@ -1965,6 +1972,11 @@ impl<'a> App<'a> {
             icons,
             live_dirty: None,
             vid_seq: None,
+            vid_view: 0,
+            vid_hint: false,
+            full_shown: false,
+            full_hold: 0,
+            full_over: false,
             live_redraw: false,
             pop_last: None,
             pop_tile: None,
@@ -4364,23 +4376,73 @@ impl App<'_> {
             // 카트리지 자체 화면(OPEN P4 = 15)이 켜져 있나: 켜져 있으면 MSX 그리기·원래 화질 겹치기·카메라 겹치기를 건너뛰고 카트리지 버퍼만 올림
             let (cart_active, cart_mode) = msx::cart_view(&self.m).map_or((false, false), |c| (c.active, c.mode));
             // 동영상 화질: 엔진에 겹쳐 그릴 크기(P4 = 16 으로 연 영상이 아니거나 겹칠 수 없는 화면이면 0)와 보정 여부를 알림
-            let vid_over = msx::mp4_superimpose(&self.m)
-                && !self.disp.scr.v9_on
-                && !cart_mode // 자체 화면용으로 연 영상은 끝나 MSX 가 보일 때도 VDP 용 겹치기·검정 띠를 안 씀
-                && !self.disp.scr.cart_on
-                && self.disp.scr.vcomp == 0;
+            let vid_scr = msx::mp4_video_scr(&self.m);
+            let vid_v9 = matches!(vid_scr, Some(13 | 14)); // V9990 으로 내보내는 영상
+            // 카트리지 자체 화면: 그 자체가 원래 화질이라 슈퍼임포즈로 치고, Q 는 전체 화면과 오감
+            let vid_cart = cart_active && vid_scr == Some(msx_core::mmcart::CART_SCR);
+            let vid_can = vid_cart
+                || (self.disp.scr.v9_on == vid_v9
+                    && !cart_mode // 자체 화면용으로 연 영상은 끝나 MSX 가 보일 때도 VDP 용 겹치기·검정 띠를 안 씀
+                    && !self.disp.scr.cart_on
+                    && self.disp.scr.vcomp == 0);
+            // Q: 보통(처음 VDP 화면) → 슈퍼임포즈 → 노트북 화면 전체 → 보통 … 으로 돎. 영상 그림이 MSX 화면에 나와 있는 동안만 (그 밖에는 글자 Q), 영상을 닫으면 처음으로
+            let out_box = (self.disp.scr.x0, self.disp.scr.y0, self.disp.scr.out_w, self.disp.scr.out_h);
+            // V9990 영상이면 그 그림의 크기 (화면이 영상 그대로일 때만)
+            let v9_size = vid_scr.filter(|_| vid_v9).and_then(|s| {
+                shell::vidover::v9_geo(self.m.dev.video.v9.as_ref()?, s, out_box).map(|g| g.size())
+            });
+            self.hid.kb.full_key_on = vid_can
+                && shell::screen::Par::lanes(par) > 1
+                && (vid_cart || v9_size.is_some() || vid_scr.is_some_and(|s| shell::vidover::matches(&self.m.dev.video.vdp, s)))
+                && msx::mp4_engine(&mut self.m).is_some_and(|e| e.can_overlay());
+            let pressed = self.hid.kb.take_full_key();
+            self.disp.vid_view = shell::vidover::next_view(
+                self.disp.vid_view,
+                vid_scr.is_some(),
+                msx::mp4_superimpose(&self.m),
+                vid_cart,
+                pressed,
+            );
+            // Q 안내 카드: 영상을 처음 틀 때 한 번, 그 뒤로는 Q 로 보기가 바뀔 때마다. MSX 화면에서는 표시줄 위로 올림
+            if vid_scr.is_none() {
+                if core::mem::take(&mut self.disp.vid_hint) && self.disp.toast.video {
+                    self.disp.toast.until = 0; // 영상을 닫았으면 안내도 바로 거둠
+                }
+            } else if pressed || (self.hid.kb.full_key_on && !self.disp.vid_hint) {
+                self.disp.vid_hint = true;
+                let view = self.disp.vid_view;
+                let s = &self.disp.scr;
+                let up = if view == shell::vidover::VIEW_FULL {
+                    0
+                } else if vid_v9 || vid_cart {
+                    self.disp.mn.h.saturating_sub(s.y0 + s.out_h * 220 / 240)
+                } else {
+                    shell::vidover::bar_height(s.row_y(), s.voff, s.disp_lines, self.disp.mn.h)
+                };
+                self.disp.toast.video_view(view, vid_cart, up);
+            }
+            let vid_over = vid_can && self.disp.vid_view >= shell::vidover::VIEW_OVER;
+            let vid_full = vid_can && self.disp.vid_view == shell::vidover::VIEW_FULL;
+            let full_size = if vid_full { (self.disp.mn.w, self.disp.mn.h) } else { (0, 0) };
             {
                 let s = &self.disp.scr;
                 let (top, end) = (
                     s.row_y()[s.voff as usize],
                     s.row_y()[(s.voff + s.disp_lines) as usize],
                 );
-                let size = if vid_over { (s.out_w, end - top) } else { (0, 0) };
+                let size = match v9_size {
+                    _ if vid_cart => full_size, // 전체 화면일 때만 큰 그림
+                    _ if !vid_over => (0, 0),
+                    Some(z) => z,
+                    None if vid_v9 => (0, 0),
+                    None => (s.out_w, end - top),
+                };
                 let disp = s.disp_lines;
                 let pic = (s.out_w, s.out_h);
                 msx::mm_cart_target(&mut self.m, pic.0, pic.1); // 자체 화면 크기를 고르는 힌트 (다음 OPEN 때 씀)
                 if let Some(e) = msx::mp4_engine(&mut self.m) {
                     e.set_overlay(size.0, size.1, disp);
+                    e.set_full(full_size.0, full_size.1);
                     e.set_enhance(self.cur.vid_sharp != Some(false));
                 }
             }
@@ -4403,7 +4465,48 @@ impl App<'_> {
                 0
             };
             self.disp.scr.video_mode(over);
+            // 전체 화면: MSX 는 안 그리고 영상만. 자리를 옮기는 사이처럼 그림이 잠깐 없으면 1 초까지 나가던 것을 그대로 둠
+            let full_pic = msx::mp4_overlay(&self.m)
+                .filter(|o| vid_full && over == 0 && o.full && (vid_cart || v9_size.is_some() || shell::vidover::matches(vdp, o.scr)));
+            self.disp.full_hold = if full_pic.is_some() { 0 } else { self.disp.full_hold.saturating_add(1) };
+            let full_now = vid_full
+                && over == 0
+                && (full_pic.is_some() || (self.disp.full_shown && self.disp.full_hold < 60));
+            let mut full_rc = None;
+            if full_now {
+                // 알림·막대처럼 위에 그린 것이 있으면 새 그림이 없어도 다시 칠해 지움
+                let on_top = live
+                    || self.disp.toast.shown
+                    || self.disp.wn_shown
+                    || self.disp.tape_shown
+                    || self.ov.on != 0;
+                if let Some(o) = full_pic
+                    && (on_top || self.disp.full_over || !self.disp.full_shown || self.disp.vid_seq != Some(o.seq))
+                {
+                    shell::damage::touched(back); // 뒤 버퍼의 창 위에 덮어 그림
+                    let (w, h) = (self.disp.mn.w, self.disp.mn.h);
+                    if shell::vidover::draw_full(back, w, h, self.disp.scr.bgr, &o) {
+                        full_rc = Some((0, 0, w, h));
+                    }
+                    self.disp.vid_seq = Some(o.seq);
+                }
+                self.disp.full_over = on_top;
+                self.disp.full_shown = true;
+            } else if core::mem::take(&mut self.disp.full_shown) {
+                self.disp.vid_seq = None;
+                self.disp.scr.invalidate(); // MSX 화면과 여백을 통째로 다시
+            }
+            // 겹치던 영상이 끝났으면 MSX 화면을 그리기 앞에 통째로 다시 그리게 함 (덮었던 자국이 한 장이라도 남지 않게)
+            if !full_now
+                && self.disp.vid_seq.is_some()
+                && !msx::mp4_overlay(&self.m)
+                    .is_some_and(|o| vid_over && over == 0 && (v9_size.is_some() || shell::vidover::matches(vdp, o.scr)))
+            {
+                self.disp.vid_seq = None;
+                self.disp.scr.invalidate();
+            }
             let mut d = match msx::cart_view(&self.m).filter(|c| c.active) {
+                _ if full_now => shell::screen::Dirty::default(),
                 // 카트리지 자체 화면: MSX 를 그리지 않고 카트리지가 그린 영상만 올림 (바뀐 장일 때만)
                 Some(c) => self.disp.scr.present_cart(back, vdp, &c, par),
                 None => {
@@ -4430,8 +4533,9 @@ impl App<'_> {
             // 화면 점검 (시험판): 올린 120 장에 한 번, 바뀐 줄만 그린 그림이 처음부터 그린 것과 같은지
             // 동영상 겹쳐 그리기: 영상이 써 넣은 점에만 원래 화질 그림을 덮음
             let shown = msx::mp4_overlay(&self.m)
-                .filter(|o| vid_over && over == 0 && shell::vidover::matches(vdp, o.scr));
+                .filter(|o| vid_over && over == 0 && (v9_size.is_some() || shell::vidover::matches(vdp, o.scr)));
             let over_rc = match shown {
+                _ if full_now => full_rc,
                 Some(o) => {
                     let rows = if self.disp.vid_seq != Some(o.seq) || d.full {
                         (0, self.disp.mn.h)
@@ -4442,6 +4546,7 @@ impl App<'_> {
                     };
                     self.disp.vid_seq = Some(o.seq);
                     let s = &self.disp.scr;
+                    let v9g = self.m.dev.video.v9.as_ref().filter(|_| s.v9_on).and_then(|v| shell::vidover::v9_geo(v, o.scr, out_box));
                     let geo = shell::vidover::Geo {
                         w: s.w,
                         x0: s.x0,
@@ -4451,14 +4556,12 @@ impl App<'_> {
                         disp_lines: s.disp_lines,
                         bgr: s.bgr,
                     };
-                    shell::vidover::draw(back, &geo, vdp, &o, rows)
-                }
-                None => {
-                    if self.disp.vid_seq.take().is_some() {
-                        self.disp.scr.invalidate(); // 덮었던 것을 지우고 MSX 화면을 다시 (다음 프레임)
+                    match v9g {
+                        Some(g) => shell::vidover::draw_v9(back, s.w, s.bgr, &g, &o, rows),
+                        None => shell::vidover::draw(back, &geo, vdp, &o, rows),
                     }
-                    None
                 }
+                None => None,
             };
             let r = self.disp.scr.dirty_rect(&d); // 나란히(화면 소스)면 V9990 칸까지
             let r = match (r, over_rc) {
@@ -4466,7 +4569,9 @@ impl App<'_> {
                 (a, b) => a.or(b),
             };
             // 옆 패널 상태 아이콘 (UI-3, 9.0.23 `draw_panel`): 장치·소리 상태가 바뀌었거나 여백을 통째로 다시 칠했을 때만 그린다.
-            let r = {
+            let r = if full_now {
+                r // 전체 화면 영상 위에는 안 그림 (되돌아가면 여백과 함께 다시 그림)
+            } else {
                 if self.rec.wav.is_some() {
                     rec_wav_f.get_or_insert(self.m.frame);
                 } else {
@@ -4686,10 +4791,14 @@ impl App<'_> {
                 };
                 let rc = self.disp.toast.draw(&mut cv, left as u32);
                 self.disp.toast.shown = true;
+                if self.disp.toast.last.replace(rc).is_some_and(|old| old != rc) {
+                    self.disp.scr.invalidate(); // 카드 자리·크기가 바뀜: 앞 카드의 자국을 다음 프레임에 지움
+                }
                 Some(r.map_or(rc, |o| {
                     (o.0.min(rc.0), o.1.min(rc.1), o.2.max(rc.2), o.3.max(rc.3))
                 }))
             } else {
+                self.disp.toast.last = None;
                 if core::mem::take(&mut self.disp.toast.shown) {
                     self.disp.scr.invalidate();
                 }
@@ -8649,6 +8758,10 @@ struct Toast {
     /// 말풍선의 종류와 제목 길이(0 = 글 전체가 제목, 아니면 그 뒤 한 칸 다음이 덧말)
     kind: shell::browse_ui::ToastKind,
     split: usize,
+    /// 화면 아래에서 비워 둘 높이(영상 표시줄 위로), 영상 보기 안내인가, 지난번에 그린 자리
+    up: u32,
+    video: bool,
+    last: Option<(u32, u32, u32, u32)>,
 }
 
 impl Toast {
@@ -8661,13 +8774,24 @@ impl Toast {
             tsc_hz,
             kind: shell::browse_ui::ToastKind::Info,
             split: 0,
+            up: 0,
+            video: false,
+            last: None,
         }
+    }
+    /// 영상 보기 안내 (Q): 지금 보기와 다음 Q 가 할 일
+    fn video_view(&mut self, view: u8, cart: bool, up: u32) {
+        let (title, sub) = shell::vidover::view_note(lang::get(), view, cart);
+        self.two_as(S::StLoaded, title, format_args!("{sub}"));
+        self.kind = shell::browse_ui::ToastKind::Info;
+        (self.up, self.video) = (up, true);
     }
     /// 버퍼 앞 `n` 바이트를 지금부터 2.5 초 보인다
     fn post(&mut self, n: usize) {
         self.n = n;
         bootlog::diag_note(format_args!("toast: {}", self.text()));
         (self.kind, self.split) = (shell::browse_ui::ToastKind::Info, 0);
+        (self.up, self.video) = (0, false);
         self.until = hal::time::tsc() + self.tsc_hz * 5 / 2;
     }
     /// 말풍선을 그린다. `left` = 남은 시간 비율 0~1000(옛 모양의 막대). 돌려줌 = 그린 곳 (x0, y0, x1, y1)
@@ -8678,7 +8802,7 @@ impl Toast {
                 (Some(a), Some(b)) if self.split > 0 => (a, b),
                 _ => (text, ""),
             };
-            let (x, y, w, h) = shell::browse_ui::draw_toast(cv, self.kind, title, sub, left);
+            let (x, y, w, h) = shell::browse_ui::draw_toast(cv, self.kind, title, sub, left, self.up);
             return (x, y, (x + w).min(cv.w), (y + h).min(cv.h));
         }
         let r = shell::ui::Ui::new(&font::SMALL, (cv.h / 540).max(1)).toast(cv, text, left);
@@ -10506,7 +10630,7 @@ fn boxed_static<T>(t: &BspToken, v: T) -> Option<&'static mut T> {
     hal::place::place(b, v).ok()
 }
 
-/// MP4 재생 엔진(영상 h264bsd(Baseline)·OpenH264(Main/High)·소리 ALAC/AAC-LC): 큰 버퍼들을 따로 잡아 빌려 준다. 한 군데라도 못 잡으면 `None`(MP4 열기는 오류 5, IDENT 의 MP4 비트도 꺼짐)
+/// MP4 재생 엔진(영상 h264bsd(Baseline)·OpenH264(Main/High)·소리 ALAC/AAC-LC, AVI 는 MJPEG·MPEG-4 와 PCM·AC3): 큰 버퍼들을 따로 잡아 빌려 준다. 한 군데라도 못 잡으면 `None`(MP4 열기는 오류 5, IDENT 의 MP4 비트도 꺼짐)
 fn make_mp4_engine(t: &BspToken) -> Option<&'static mut dyn msx_core::mmplay::Mp4Engine> {
     use msx_core::h264::macroblock_layer::MbStorage;
     use msx_core::mp4audio::{self, Audio, AudioBufs};
@@ -10554,7 +10678,8 @@ fn make_mp4_engine(t: &BspToken) -> Option<&'static mut dyn msx_core::mmplay::Mp
             arena,
             oh,
             ybuf,
-        }),
+        })
+        .with_mpeg4(filled_slice(t, 2 * MBS, msx_core::mpeg4::Mb::default())?, filled_slice(t, MBS, [[0i16; 15]; 6])?),
         conv,
     );
     let ab = AudioBufs {
@@ -10567,7 +10692,7 @@ fn make_mp4_engine(t: &BspToken) -> Option<&'static mut dyn msx_core::mmplay::Mp
     };
     let alac = boxed_static(t, msx_core::alac::Alac::new())?;
     let aac = boxed_static(t, msx_core::aac::AacLc::new())?;
-    let au = Audio::new(ab, alac, aac);
+    let au = Audio::new(ab, alac, aac).with_ac3(boxed_static(t, msx_core::ac3::Ac3::new())?);
     // 해독은 일꾼 코어에서 (일꾼이 없으면 엔진이 이 코어에서 그대로 풂): 읽어 둘 자리와 상태 칸
     let stage = zeroed_slice::<u8>(t, msx_core::mmplay::STAGE_BYTES)?;
     let state = boxed_static(t, core::sync::atomic::AtomicU8::new(0))?;
@@ -16240,7 +16365,7 @@ fn mm_attach<'a, O: msx::IoObserver>(
     }
     // TEXT(30h) 글꼴: 정적 자료(실행 파일 안, Galmuri9 ≈ 640 KB, C 와 같이 큰 글꼴 없음)
     msx::enable_text(m, Some(&shell::font::TEXT_SMALL), None); // C 와 같이 큰 글꼴 없음: 늘 Galmuri9
-    // 영상 썸네일 결과 캐시 (최대 64 칸 ≈ 117 KB, 해독기·화면 작업 메모리를 다 잡은 **뒤에** — 모자라면 이것부터 포기): 메모리가 모자라면 절반씩 줄여 보고, 그래도 못 잡으면 캐시·앞서 만들기만 꺼짐 (MM 카트리지는 그대로 동작)
+    // 영상 썸네일 결과 캐시 (최대 64 칸 ≈ 335 KB, 해독기·화면 작업 메모리를 다 잡은 **뒤에** — 모자라면 이것부터 포기): 메모리가 모자라면 절반씩 줄여 보고, 그래도 못 잡으면 캐시·앞서 만들기만 꺼짐 (MM 카트리지는 그대로 동작)
     for n in [msx_core::mmthumbcache::CACHE_MAX, msx_core::mmthumbcache::CACHE_MAX / 2, msx_core::mmthumbcache::CACHE_MAX / 4] {
         if let Some(c) = zeroed_slice_any::<msx_core::mmthumbcache::ThumbEnt>(t, n) {
             msx::enable_thumb_cache(m, Some(c)); // `ThumbEnt` 는 정수·배열뿐이라 0 바이트가 "빈 칸"으로 유효
@@ -21415,7 +21540,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                         None
                     }
                 };
-            bootlog::rec(format_args!("file picker open"));
+            bootlog::rec_soft(format_args!("file picker open"));
             let picked = usbmenu::pick(
                 t,
                 &mut ui,
@@ -21427,7 +21552,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                 &mut pers,
                 Some(&mut tick),
             );
-            bootlog::rec(format_args!("file picker closed"));
+            bootlog::rec_soft(format_args!("file picker closed"));
             {
                 let (what, len, size) = match &picked {
                     Some(usbmenu::Pick::Cart { path_len, size, .. }) => {

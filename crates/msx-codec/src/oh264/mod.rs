@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-07
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! 9.0.23 의 Main/High 프로파일 H.264 해독기 = Cisco OpenH264 (BSD-2) 디코더 이식. 설계 문서 = `ARCH.md` (이 폴더).
 //!
 //! 순수 Rust(no_std, unsafe 금지, 외부 크레이트 없음). C 원본(`third_party/openh264/decoder` + `common` + 껍데기 `src/h264oh.cpp`)과
@@ -90,6 +90,12 @@ impl<'a> Oh264<'a> {
         let mut info = types::BufInfo::default();
         self.dec.flush_frame(&mut info);
         self.take(&info)
+    }
+
+    /// 건너뛰기: 쥐고 있던 그림을 모두 버리고 다음 I 그림에서 새로 시작 ([`Dec::restart`])
+    pub fn restart(&mut self) {
+        self.has_last = false;
+        self.dec.restart();
     }
 
     /// 원본 `take()`: `iBufferStatus == 1` 이고 Y 가 있으면 마지막 그림으로 기억

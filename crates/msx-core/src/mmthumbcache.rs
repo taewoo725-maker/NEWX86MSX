@@ -1,17 +1,17 @@
-// made in Kim.T.W. 수정일 : 2026-12-21
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! X86MM 영상 썸네일 **결과 캐시** (메모리 미리 만들기, 설계: `docs/X86MM_영상썸네일_명령_설계_20261220.md` "결과 캐시·앞서 만들기" 절).
-//! 한 번 만든 1795 바이트 결과를 (파일 식별자, 파일 크기, 위치 n, 플래그)로 기억해 두고 같은 요청이 오면 계산 없이 돌려준다.
+//! 한 번 만든 결과(밝기 그림 1795 바이트, 색 그림 최대 5187 바이트)를 (파일 식별자, 파일 크기, 위치 n, 플래그, 색 그림이면 크기·색표)로 기억해 두고 같은 요청이 오면 계산 없이 돌려준다.
 //! 파일 식별자는 경로를 두 가지 32비트 해시(64비트)로 접은 값이다 — 경로 그대로(최대 1100 바이트)를 항목마다 들고 있지 않으려고.
 //! 자리는 호출 쪽이 따로 잡아 준다(`ThumbCache::set_store`) — 못 잡으면 캐시만 꺼지고 나머지는 그대로 돈다. 0 으로 채운 메모리도 유효하다(전부 "비어 있음").
 
-use crate::mmthumb::RES_BYTES;
+use crate::mmthumb::RES_MAX;
 
-/// 한 번에 기억하는 최대 개수 (1795 B × 64 ≈ 115 KB). 넘으면 가장 오래 안 쓴 것부터 버린다
+/// 한 번에 기억하는 최대 개수 (색 그림까지 담는 5187 B × 64 ≈ 332 KB). 넘으면 가장 오래 안 쓴 것부터 버린다
 pub const CACHE_MAX: usize = 64;
 /// 항목 하나의 수명 (ms). 파일이 같은 크기로 바뀌어도 이 시간이 지나면 다시 만든다 (시계가 없으면 수명 검사를 하지 않음)
 pub const TTL_MS: u32 = 30 * 60 * 1000;
 
-/// 캐시 열쇠: 파일(경로 해시 둘 + 크기) + 위치 n + 플래그(bit0 레터박스·bit1 대비 끔만)
+/// 캐시 열쇠: 파일(경로 해시 둘 + 크기) + 위치 n + 플래그(bit0 레터박스·bit1 대비 끔·bit2 색) + 색 그림의 크기·색표
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Key {
     pub h0: u32,
@@ -19,16 +19,18 @@ pub struct Key {
     pub fsize: u32,
     pub pos: u8,
     pub flags: u8,
+    /// 색 그림의 크기·색표 ([`crate::mmthumbcol::ThumbFmt::sig`]), 밝기 그림은 0
+    pub fmt: u32,
 }
 
 impl Key {
-    pub const ZERO: Key = Key { h0: 0, h1: 0, fsize: 0, pos: 0, flags: 0 };
+    pub const ZERO: Key = Key { h0: 0, h1: 0, fsize: 0, pos: 0, flags: 0, fmt: 0 };
 }
 
-/// 경로(끝 NUL 없음)와 요청 인자에서 열쇠를 만든다
-pub fn key_of(path: &[u8], fsize: u32, pos: u8, flags: u8) -> Key {
+/// 경로(끝 NUL 없음)와 요청 인자에서 열쇠를 만든다 (`fmt` = 색 그림의 크기·색표 값, 밝기 그림은 0)
+pub fn key_of(path: &[u8], fsize: u32, pos: u8, flags: u8, fmt: u32) -> Key {
     let (h0, h1) = hash2(path);
-    Key { h0, h1, fsize, pos, flags: flags & 3 }
+    Key { h0, h1, fsize, pos, flags: flags & 7, fmt }
 }
 
 /// 두 갈래 32 비트 해시 (FNV-1a 와 곱셈·회전 해시)
@@ -44,7 +46,7 @@ pub fn hash2(b: &[u8]) -> (u32, u32) {
 /// 캐시 한 칸. 0 으로 채우면 비어 있음
 #[derive(Clone, Copy)]
 pub struct ThumbEnt {
-    pub res: [u8; RES_BYTES],
+    pub res: [u8; RES_MAX],
     k: Key,
     born: u32,
     seq: u32,
@@ -57,7 +59,7 @@ pub struct ThumbEnt {
 impl ThumbEnt {
     pub const fn zero() -> Self {
         Self {
-            res: [0; RES_BYTES],
+            res: [0; RES_MAX],
             k: Key::ZERO,
             born: 0,
             seq: 0,
@@ -153,13 +155,13 @@ impl ThumbCache {
         (!e.is_empty()).then_some(best)
     }
 
-    /// 칸 `i` 의 결과(1795 바이트)
-    pub fn res(&self, i: usize) -> Option<&[u8; RES_BYTES]> {
+    /// 칸 `i` 의 결과
+    pub fn res(&self, i: usize) -> Option<&[u8; RES_MAX]> {
         self.ents.as_deref()?.get(i).map(|e| &e.res)
     }
 
     /// 칸 `i` 를 비워 두고(채우는 도중에 읽히지 않게) 그림 자리를 빌려 준다
-    pub fn begin_fill(&mut self, i: usize) -> Option<&mut [u8; RES_BYTES]> {
+    pub fn begin_fill(&mut self, i: usize) -> Option<&mut [u8; RES_MAX]> {
         let e = self.ents.as_deref_mut()?.get_mut(i)?;
         e.used = 0;
         Some(&mut e.res)

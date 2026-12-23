@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-11-28
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! 접근 단위·슬라이스 해독 구동 (파일 이름 `core.rs` 대신 `dcore.rs` — 모듈 이름 `core` 가 표준 `core` 크레이트와 겹쳐서) — **담당: dcore 에이전트**.
 //!
 //! 원본:
@@ -56,6 +56,10 @@ pub struct CoreState {
     pub mb_h: i32,
     /// 원본 `pCtx->pSliceHeader` 가 가리키는 `nals` 칸 (칸 맞바꿈을 따라감)
     pub sh_ptr: usize,
+    /// [`Dec::restart`] 뒤 아직 그림이 안 나옴: IDR 이 아니어도 I 그림이면 받아들여 거기서 시작 (원본에 없음)
+    pub fresh: bool,
+    /// 빈 그림 칸이 없었음 (원본은 이때 해독기를 처음부터 다시 만들어 SPS·PPS 까지 잃는다)
+    pub pics_full: bool,
 }
 
 #[inline]
@@ -103,6 +107,41 @@ impl<'a> Dec<'a> {
         fresh.init_defaults();
         fresh.core.stream_seq_num = seq;
         *self = fresh;
+    }
+
+    /// 건너뛰기: 쥐고 있던 그림·참조·풀다 만 접근 단위를 모두 버리고 다음 I 그림에서 새로 시작한다. SPS·PPS 와 그림 칸 배치는 그대로 (원본에 없음).
+    /// 원본은 재생기가 건너뛸 때 아무것도 비우지 않아, 옛 그림이 칸을 쥔 채 새 그림과 섞이다 빈 칸이 없어지면 `reset_decoder` 로 SPS·PPS 를 잃었다.
+    /// 우리 재생기는 SPS·PPS 를 열 때 한 번만 넣으므로 그 뒤로는 그림이 하나도 안 나왔음 (2026-12-23, → 를 여러 번 누르면 화면이 멈춤)
+    pub fn restart(&mut self) {
+        self.au.start_pos = 0;
+        self.au.end_pos = 0;
+        self.au.actual_units_num = 0;
+        self.au.avail_units_num = 0;
+        self.au.completed_au_flag = false;
+        self.dec_pic = None;
+        self.total_num_mb_rec = 0;
+        // 순서 바꾸기 대기열 (B 그림이 있는 영상이라는 기억은 남김)
+        let has_b = self.reordering.has_b_slice;
+        self.reset_reorder_buffers(true);
+        self.reordering.has_b_slice = has_b;
+        // 그림 칸을 모두 놓음
+        let cap = self.pic_capacity.min(PIC_QUEUE_MAX);
+        for p in self.pics.iter_mut().take(cap) {
+            p.ref_count = 0;
+        }
+        self.reset_ref_pic();
+        for i in 0..cap {
+            self.set_unref(i as u8);
+        }
+        self.ref_pic.ref_list = [[None; MAX_DPB_COUNT]; LIST_A];
+        self.last_dec_pic.previous_decoded_picture_in_dpb = None;
+        self.last_dec_pic.prev_pic_order_cnt_msb = 0;
+        self.last_dec_pic.prev_pic_order_cnt_lsb = 0;
+        self.last_dec_pic.last_has_mmco5 = false;
+        self.core.param_sets_lost = false;
+        self.param_sets_lost_flag = false;
+        self.core.pics_full = false;
+        self.core.fresh = true;
     }
 }
 
@@ -156,12 +195,16 @@ impl Dec<'_> {
         self.instant_dec_flag = false;
         if self.error_code != 0 {
             if self.error_code & DS_OUT_OF_MEMORY != 0 {
-                self.reset_decoder();
+                if self.core.pics_full {
+                    self.restart(); // 빈 그림 칸이 없음: SPS·PPS 를 지키고 다음 I 그림부터
+                } else {
+                    self.reset_decoder();
+                }
                 out.status = 0;
                 return DS_OUT_OF_MEMORY;
             }
             if self.error_code & DS_REF_LIST_NULL_PTRS != 0 {
-                self.reset_decoder();
+                self.restart();
                 out.status = 0;
                 return DS_REF_LIST_NULL_PTRS;
             }
@@ -532,7 +575,7 @@ impl Dec<'_> {
             let mut found = false;
             for i in 0..actual {
                 let n = &self.nals[i];
-                if n.header.header.nal_unit_type == NAL_UNIT_CODED_SLICE_IDR || n.header.idr_flag {
+                if n.header.header.nal_unit_type == NAL_UNIT_CODED_SLICE_IDR || n.header.idr_flag || (self.core.fresh && n.sh.slice_type == I_SLICE) {
                     found = true;
                     break;
                 }
@@ -720,6 +763,7 @@ impl Dec<'_> {
                 }
                 let Some(d) = self.dec_pic else {
                     self.error_code |= DS_OUT_OF_MEMORY;
+                    self.core.pics_full = true;
                     return Err(ERR_INFO_REF_COUNT_OVERFLOW);
                 };
                 self.pics[usize::from(d)].new_seq_begin = self.new_seq_begin;
@@ -798,7 +842,8 @@ impl Dec<'_> {
                     let idr = nal.header.idr_flag || nal.header.header.nal_unit_type == NAL_UNIT_CODED_SLICE_IDR;
                     let prev = self.last_dec_pic.prev_frame_num;
                     let mask = ((1i64 << self.sps.log2_max_frame_num.min(31)) - 1) as i32;
-                    if !idr && sh.frame_num != prev && sh.frame_num != (prev.wrapping_add(1) & mask) {
+                    let start = self.core.fresh && sh.slice_type == I_SLICE;
+                    if !idr && !start && sh.frame_num != prev && sh.frame_num != (prev.wrapping_add(1) & mask) {
                         self.error_code |= DS_REF_LOST;
                         self.param_sets_lost_flag = true;
                         return Err(sh_err(ERR_INFO_REFERENCE_PIC_LOST));
@@ -891,6 +936,7 @@ impl Dec<'_> {
                 self.expand_referencing_picture(d);
             }
             self.dec_pic = None;
+            self.core.fresh = false;
 
             // 정상 해독된 그림의 frame_num 을 다음 비교용으로
             let start = self.au.start_pos as usize;

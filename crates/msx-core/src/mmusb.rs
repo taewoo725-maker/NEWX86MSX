@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-22
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! X86 Multimedia 의 USB 직접 접근 (9.0.23 `src/mmusb.c`·`mmusb.h`, 읽기 전용): 영상 포트 24h~27h 의 명령 20h~29h.
 //! USB 를 MSX-DOS 드라이브로 붙이지 않고, MSX 쪽 재생기(X86MP3·X86MV)가 카트리지에게 "USB 목록 → 폴더 목록 → 파일 열기·읽기"를 시킨다.
 //! 명령은 24h 에 쓰고, 인자는 26h 로 차례로(작은 바이트부터), 결과는 25h 에서 차례로 읽는다 ([`crate::mmvid`] 가 포트를 맡고 이 모듈을 부른다).
@@ -129,7 +129,7 @@ pub trait UsbHost {
     fn read_stream_nb(&mut self, path: &[u8], off: u32, buf: &mut [u8]) -> Option<bool> {
         Some(self.read_at(path, off, buf))
     }
-    /// 영상 재생(X86MV)이 쓰는 기다리지 않는 읽기 — [`UsbHost::read_stream_nb`] 와 같은데 받아 두는 칸이 따로다 (`which` 0 = 화면 읽기, 1 = 소리 조각 읽기. 서로·소리 흐름·가상 하드와 덩어리를 밀어내지 않음).
+    /// 영상 재생(X86MV)이 쓰는 기다리지 않는 읽기 — [`UsbHost::read_stream_nb`] 와 같은데 받아 두는 칸이 따로다 (`which` 0 = 화면 읽기, 1 = 소리 조각 읽기, 2 = MP4 소리 읽기 — 화면과 같은 창이되 줄이 달라 서로 안 밀어냄. 서로·소리 흐름·가상 하드와 덩어리를 밀어내지 않음).
     /// 읽기는 [`UsbHost::nb_chunk`] 경계를 넘지 않아야 바로 답을 받는다. 기본은 [`UsbHost::read_stream_nb`] (= 기다리는 `read_at`)
     fn read_vid_nb(&mut self, _which: u8, path: &[u8], off: u32, buf: &mut [u8]) -> Option<bool> {
         self.read_stream_nb(path, off, buf)

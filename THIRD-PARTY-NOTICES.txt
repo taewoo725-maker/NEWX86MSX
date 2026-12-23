@@ -512,6 +512,15 @@ GNU GPL v3 or later under which X86MSX R is distributed.
       Rust: rust/crates/msx-codec/src/aac/ (floating-point LC + SBR build).
       Combined under GPL-3.0-or-later (allowed by "or later").
       Original license: third_party/faad2/COPYING.
+  * xvidcore 1.3.7 (MPEG-4 Part 2 / XviD video decoder, AVI)  GPL-2.0-or-later
+      Copyright (C) 2001-2019 the Xvid team (Peter Ross, Michael Militzer and
+      the other authors named in its AUTHORS file). Decoder part only.
+      Rust: rust/crates/msx-codec/src/mpeg4.rs and mpeg4/ (added 2026-12-23;
+      not in 9.0.23). Combined under GPL-3.0-or-later (allowed by "or later").
+  * liba52 (a52dec) 0.7.4 (AC3 sound decoder, AVI)            GPL-2.0-or-later
+      Copyright (C) 2000-2002 Michel Lespinasse, (C) 1999-2000 Aaron Holtzman.
+      Rust: rust/crates/msx-codec/src/ac3.rs and ac3/ (added 2026-12-23; not in
+      9.0.23). Combined under GPL-3.0-or-later (allowed by "or later").
   * Apple ALAC decoder (Apple Lossless, MP4 sound)            Apache-2.0
       Copyright (c) 2011 Apple Inc. Rust: rust/crates/msx-codec/src/alac.rs
       Original license: third_party/alac/LICENSE-Apache-2.0.txt.

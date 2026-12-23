@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-22
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! X86 Multimedia 의 USB 직접 접근(`msx_core::mmusb`)과 USB MP3 직접 재생(`mvsnd` 0Ch)이 쓰는 실제 USB: 넘겨받은 부팅 USB 의 **IO 코어 파일 서비스**(`io_svc`)로
 //! 폴더 목록과 파일 읽기를 한다. 부팅 USB **한 개**를 한 드라이브("USB (boot)", 키 `0:`)로 보이고, 루트 = USB 루트, 경로 구분은 `/`.
 //!
@@ -179,9 +179,10 @@ pub fn ahead_deliver(d: &io_svc::Done, data: &[u8]) {
         w.done = Some(*d);
         return;
     }
-    let Some(a) = aheads().iter_mut().find(|a| a.tag != 0 && a.tag == d.tag) else {
+    let Some((i, a)) = aheads().iter_mut().enumerate().find(|(_, a)| a.tag != 0 && a.tag == d.tag) else {
         return;
     };
+    let _ = i;
     // BUSY = IO 코어의 읽기 결과 칸(`RD_BUFS` 3개)이 모자라 못 받음 — 실패가 아니라 다시 걸기 (칸 4개라 동시에 4개가 걸리면 생김)
     a.deliver(d.status == io_svc::status::OK, d.status == io_svc::status::BUSY, d.value as usize, data);
 }
@@ -201,6 +202,9 @@ pub struct UsbDirect {
     /// 진단: 쓰기 성공·실패 수
     pub wr_ok: u32,
     pub wr_fail: u32,
+    /// 영상 창을 쓰는 두 줄(0 화면, 1 MP4 소리)의 지금 줄과 저마다의 지금 덩어리 시작
+    vid_lane: usize,
+    vid_at: [Option<u32>; 2],
 }
 
 impl UsbDirect {
@@ -217,6 +221,8 @@ impl UsbDirect {
             werr: 0,
             wr_ok: 0,
             wr_fail: 0,
+            vid_lane: 0,
+            vid_at: [None; 2],
         }
     }
 
@@ -360,7 +366,9 @@ impl UsbHost for UsbDirect {
 
     /// 영상 재생의 기다리지 않는 읽기: `which` 0 = 화면 칸, 그 밖 = 소리 조각 칸
     fn read_vid_nb(&mut self, which: u8, path: &[u8], off: u32, buf: &mut [u8]) -> Option<bool> {
-        self.nb_read(if which == 0 { VID_DRAW } else { VID_FEED }, path, off, buf)
+        // 0 = 화면, 2 = MP4 소리 (둘 다 영상 창, 줄만 다름), 1 = MV 소리 조각
+        self.vid_lane = usize::from(which == 2);
+        self.nb_read(if which == 1 { VID_FEED } else { VID_DRAW }, path, off, buf)
     }
 
     /// 기다리지 않는 읽기 (가상 하드 칸)
@@ -381,21 +389,24 @@ impl UsbHost for UsbDirect {
         if buf.is_empty() {
             return true;
         }
-        if buf.len() > CH {
-            return false;
-        }
         let mut pb = [0u8; io_svc::PATH_MAX];
         let Some(p) = Self::svc_path(path, &mut pb) else {
             return false;
         };
-        let len = buf.len();
-        let Some(d) = self.call(|c, tag| c.read(tag, p, u64::from(off), len)) else {
-            return false;
-        };
-        if d.status != io_svc::status::OK || d.value as usize != len {
-            return false;
+        // 서비스가 한 번에 주는 것은 CH(64 KiB)까지: 더 큰 읽기는 나눠서 (2026-12-23: 영상을 건너뛴 자리의 첫 그림이 이보다 크면 못 읽어 그림이 깨지거나 멈췄음)
+        for (k, part) in buf.chunks_mut(CH).enumerate() {
+            let len = part.len();
+            let Some(at) = u64::from(off).checked_add((k * CH) as u64) else {
+                return false;
+            };
+            let Some(d) = self.call(|c, tag| c.read(tag, p, at, len)) else {
+                return false;
+            };
+            if d.status != io_svc::status::OK || d.value as usize != len {
+                return false;
+            }
+            part.copy_from_slice(&self.scratch[..len]);
         }
-        buf.copy_from_slice(&self.scratch[..len]);
         true
     }
 
@@ -793,7 +804,9 @@ impl UsbDirect {
             }
         }
         let mut plan = [(0usize, 0u32); 2];
-        let n = plan_window(&aheads()[VID_RING..], pbytes, start, plan.len(), &mut plan);
+        self.vid_at[self.vid_lane] = Some(start);
+        let other = self.vid_at[1 - self.vid_lane];
+        let n = plan_window(&aheads()[VID_RING..], pbytes, start, other, plan.len(), &mut plan);
         for &(i, s) in &plan[..n] {
             let tag = self.next_tag();
             match self.storage().client().read(tag, p, u64::from(s), AHEAD) {

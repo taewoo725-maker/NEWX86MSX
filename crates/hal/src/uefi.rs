@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-19
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! UEFI 경계 — 펌웨어 표·콘솔·대기·MP Services. 모든 공개 함수는 [`BspToken`]을 요구한다(메인 코어 전용).
 //!
 //! 구조체는 필요한 칸까지만 UEFI 규격 순서대로 정의한다.
@@ -905,6 +905,20 @@ static CAP_TOP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::n
 /// 상한의 바닥: 소리(음원 합성)가 밀리지 않게 2.0 GHz 아래로는 내리지 않는다
 const CAP_FLOOR: u32 = crate::board_hook::CAP_FLOOR;
 
+/// 펌웨어가 기본 속도보다 낮게 묶어 둔 배수 (0 = 아직 안 봄, [`NO_BOOST`] = 풀 것 없음, 그 밖 = 푸는 중이고 이것이 바닥).
+/// 2026-12-23 IdeaPad(i7 2.7 GHz, 터보 있음)가 늘 2.4 GHz 로 돌았음 — 운영체제가 `IA32_PERF_CTL` 로 올려 주기를 기다리는 상태
+static STOCK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+const NO_BOOST: u32 = u32::MAX;
+
+/// 시험판 로그: (펌웨어가 준 배수, 최고 배수, `IA32_PERF_CTL`, 터보 막힘). 푸는 CPU 가 아니면 `None`
+pub fn boost_info() -> Option<(u32, u32, u64, bool)> {
+    let s = STOCK.load(Ordering::Relaxed);
+    if s == 0 || s == NO_BOOST {
+        return None;
+    }
+    Some((s, CAP_TOP.load(Ordering::Relaxed), rdmsr(0x199), rdmsr(0x1A0) >> 38 & 1 != 0))
+}
+
 /// 열 막기 (2026-12-17 LG 그램: 쉬고 있어도 4.5 GHz 로 94℃, 팬 안 돎. 터보 끄기 비트는 안 먹혔음). 메인 코어에서 1 초쯤마다 부른다.
 /// 온도에 따라 클럭 상한을 내리고 올린다: 65℃ 이상 -4, 55℃ 이상 -2, 48℃ 아래 +1. 온도를 읽을 수 있는 Intel 실기에서만.
 /// 상한은 코어마다 따로라서 각 코어가 쉴 때 [`cap_apply`] 로 자기 것을 맞춘다. 돌려주는 값 = 지금 상한 (0 = 없음).
@@ -919,6 +933,25 @@ pub fn heat_guard() -> u32 {
             return cap;
         }
         CAP_TOP.store(top, Ordering::Relaxed);
+    }
+    let mut stock = STOCK.load(Ordering::Relaxed);
+    if stock == 0 {
+        stock = NO_BOOST;
+        // SpeedStep 이 있고 HWP 는 안 켜진 CPU 만 (켜졌으면 CPU 가 알아서 올림)
+        if core::arch::x86_64::__cpuid(1).ecx & (1 << 7) != 0 && !hwp_on() {
+            let ratio = |m: u32| (rdmsr(m) >> 8 & 0xFF) as u32;
+            let (status, ctl, base) = (ratio(0x198), ratio(0x199), ratio(0xCE));
+            if crate::board_hook::boost_wanted(status, ctl, base, top) {
+                stock = ctl;
+            }
+        }
+        STOCK.store(stock, Ordering::Relaxed);
+    }
+    if stock != NO_BOOST {
+        cap = crate::board_hook::boost_next(temp, if cap == 0 { stock } else { cap }, stock, top);
+        CAP.store(cap, Ordering::Relaxed);
+        cap_apply();
+        return cap;
     }
     let now = if cap == 0 { top } else { cap };
     // 기종 블록(BOARD)이 값을 주면 확인해서 쓰고, 아니면 내장 계산 (`board_hook::next_cap`). 1 초마다 메인 코어에서만 — `cap_apply` 는 블록을 부르지 않는다
@@ -945,7 +978,10 @@ pub fn cap_apply() {
         return;
     }
     slot.store(cap as u8, Ordering::Relaxed);
-    if core::arch::x86_64::__cpuid(6).eax & (1 << 7) != 0 {
+    let stock = STOCK.load(Ordering::Relaxed);
+    if stock != 0 && stock != NO_BOOST {
+        wrmsr(0x199, u64::from(cap) << 8); // 묶인 것을 푸는 CPU: HWP 를 켜지 않고 배수만
+    } else if core::arch::x86_64::__cpuid(6).eax & (1 << 7) != 0 {
         // 펌웨어가 HWP 를 안 켜 두면 `IA32_PERF_CTL` 은 무시된다 (LG 그램 실측 2026-12-17: 2.0 GHz 를 써도 4.5 GHz). 리눅스처럼 직접 켠다 — 다시 부팅할 때까지 유지
         if rdmsr(0x770) & 1 == 0 {
             wrmsr(0x770, 1);

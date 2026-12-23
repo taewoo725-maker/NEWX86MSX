@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-19
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! L1 HAL — 펌웨어(UEFI)와 하드웨어를 만지는 유일한 층 (기획안 §2-2 결정 A).
 //!
 //! 위층(rt-*, msx-core …)은 UEFI를 직접 부르지 않는다. 펌웨어 호출이 필요한 함수는
@@ -32,6 +32,11 @@ impl BspToken {
     pub unsafe fn new() -> Self {
         Self { _not_send: core::marker::PhantomData }
     }
+}
+
+/// 화면에 올릴 네모 `(x0, y0, x1, y1)` 을 `w`×`h` 안으로 자름. 조금 넘친 요청을 통째로 버리면 그 장이 화면에 안 올라가 앞 그림의 자국이 남는다 (2026-12-23)
+pub fn clip_rect(r: (u32, u32, u32, u32), w: u32, h: u32) -> (u32, u32, u32, u32) {
+    (r.0.min(w), r.1.min(h), r.2.min(w), r.3.min(h))
 }
 
 /// 시각 원천 — TSC.

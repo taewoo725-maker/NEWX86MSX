@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-21
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! 제품판 부팅 도우미 — 시험판 [`bootlog`](bootlog.rs)(feature `diag`)과 같은 이름의 함수를 가진, 진단이 빠진 판.
 //!
 //! 기억속에규칙 4장: 부팅 단계 기록·진행 화면·패닉 큰 글씨 화면·멈춤 감시 화면·지난 부팅 기록(UEFI 변수)·안전 모드·시험용 후크는
@@ -101,6 +101,7 @@ pub fn alive_ps2() {}
 pub fn usb_wait(_on: bool) {}
 
 pub fn rec(_args: core::fmt::Arguments<'_>) {}
+pub fn rec_soft(_args: core::fmt::Arguments<'_>) {}
 
 pub fn boot_ok() {
     RUN.store(true, Ordering::Relaxed);

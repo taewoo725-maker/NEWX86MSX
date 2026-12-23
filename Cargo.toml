@@ -1,4 +1,4 @@
-# made in Kim.T.W. 수정일 : 2026-12-21
+# made in Kim.T.W. 수정일 : 2026-12-23
 [workspace]
 resolver = "3"
 members = [
@@ -23,12 +23,10 @@ members = [
     "crates/shell",
     "crates/usb-host",
     "crates/wifi",
-    # 드라이버 블록 (각자 .DRV 하나 — tools\build_drv.ps1, 정의는 drivers\<폴더>\block.psd1). 기본 빌드에는 넣지 않는다.
-    "drivers/*",
 ]
 
 [workspace.package]
-version = "0.6.1"
+version = "0.6.2"
 edition = "2024"
 license = "GPL-3.0-or-later"
 

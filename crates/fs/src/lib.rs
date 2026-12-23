@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-21
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! 블록 장치 위의 **읽기 전용** 파일 시스템 (IO1-5, `docs\USB사용조사_v9.0.23.md`).
 //!
 //! 컨트롤러를 우리가 넘겨받으면 펌웨어 파일 시스템(`EFI_FILE_PROTOCOL`)이 사라지므로, ini·ROM·로그를 읽을 길이 필요하다.
@@ -172,6 +172,59 @@ pub(crate) struct ChainCache {
     next: usize,
 }
 
+/// 이만큼(클러스터) 안쪽으로 나아간 자리는 같은 줄의 이어 읽기로 본다
+const SAME_LINE: u32 = 64;
+
+/// 이보다 멀리(클러스터) 따라갈 때만 FAT 를 큰 묶음으로 읽는다 (가까우면 섹터 하나로 됨)
+pub(crate) const FAR: u32 = 128;
+
+/// 큰 묶음으로 사슬을 따라갈 때 처음 읽는 섹터 수 (이어지면 두 배씩 늘림)
+const FAT_RUN: usize = 8;
+
+/// FAT 의 자리와 모양 ([`follow`])
+pub(crate) struct FatShape {
+    pub lba: u64,
+    /// 항목 하나의 바이트 수 (2 = FAT16, 4 = FAT32·exFAT)
+    pub width: usize,
+    pub clusters: u32,
+    /// 항목에서 클러스터 번호로 쓰는 비트
+    pub mask: u32,
+}
+
+/// 클러스터 `c` 에서 사슬을 `steps` 번 따라간 클러스터. FAT 를 `buf` 에 묶음으로 읽는다.
+/// 섹터 하나씩 읽으면 8 KB 클러스터의 1 GB 파일 끝을 찾는 데 USB 명령이 천 번(0.5 초)이라, 그동안 다른 읽기가 모두 밀렸다 (2026-12-23 실기)
+pub(crate) fn follow<R: BlockRead>(r: &mut R, fat: &FatShape, mut c: u32, steps: u32, buf: &mut [u8]) -> Result<u32, Error> {
+    let total = ((fat.clusters as usize + 2) * fat.width).div_ceil(512);
+    let max = buf.len() / 512;
+    if max == 0 {
+        return Err(Error::Io);
+    }
+    let (mut at, mut have, mut run) = (0usize, 0usize, 0usize); // 읽어 둔 묶음의 시작·섹터 수, 다음에 읽을 크기의 바탕
+    for _ in 0..steps {
+        let off = c as usize * fat.width;
+        let s = off / 512;
+        if have == 0 || s < at || s >= at + have {
+            if s >= total {
+                return Err(Error::BadChain);
+            }
+            run = if have != 0 && s == at + have { run * 2 } else { FAT_RUN }.min(max);
+            (at, have) = (s, run.min(total - s));
+            r.read(fat.lba + s as u64, &mut buf[..have * 512])?;
+        }
+        let o = off - at * 512;
+        let v = match fat.width {
+            2 => u32::from(u16::from_le_bytes([buf[o], buf[o + 1]])),
+            _ => u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]),
+        } & fat.mask;
+        // 사슬 끝·불량 표시도 클러스터 수보다 큰 값
+        if v < 2 || v >= fat.clusters + 2 {
+            return Err(Error::BadChain);
+        }
+        c = v;
+    }
+    Ok(c)
+}
+
 impl ChainCache {
     pub(crate) const fn new() -> Self {
         Self { e: [(0, 0, 0); 4], next: 0 }
@@ -192,7 +245,8 @@ impl ChainCache {
         if first == 0 {
             return;
         }
-        let slot = match self.e.iter().position(|&(f, i, _)| f == first && i == idx) {
+        // 앞으로 이어 읽는 줄은 제 칸을 고쳐 씀 (한 줄이 네 칸을 다 차지해, 멀리 있는 다른 자리를 잊고 사슬을 처음부터 다시 따라가지 않게)
+        let slot = match self.e.iter().position(|&(f, i, _)| f == first && i <= idx && idx - i <= SAME_LINE) {
             Some(k) => k,
             None => {
                 let k = self.next;

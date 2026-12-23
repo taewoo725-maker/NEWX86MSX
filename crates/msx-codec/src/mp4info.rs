@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-22
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! MP4/M4V/MOV 상자 구조만 읽어 길이·크기·코덱을 알아냄 (9.0.23 `mp4info.c`·`mp4info.h`). 해독은 안 한다.
 //! 표(stts·stsz 등)는 통째로 읽지 않고 머리만 읽으므로 몇 GB 파일도 빠르다. 파일은 [`Mp4Read`] 로만 접근한다.
 //! 9.0.23 과 같은 결과가 나오도록 C 의 검사·한계(상자 4096 개·깊이 6·잘린 파일 처리)를 그대로 따른다.
@@ -472,7 +472,7 @@ pub fn name_is(name: &[u8]) -> bool {
 /// 파일을 훑어 `out` 을 채운다. 성공 시 [`MP4E_NONE`], 아니면 오류 코드 (`out` 은 읽은 만큼 채워 둠) (9.0.23 `mp4_probe`)
 pub fn probe(rd: &mut dyn Mp4Read, size: u32, out: &mut Mp4Info) -> u8 {
     if avi::is(rd, size) {
-        // AVI: MJPEG + PCM
+        // AVI: MJPEG·MPEG-4 + PCM·AC3
         *out = Mp4Info::default();
         let mut a = avi::AviInfo::default();
         let e = avi::parse(rd, size, &mut a, None);
@@ -494,6 +494,10 @@ pub fn probe(rd: &mut dyn Mp4Read, size: u32, out: &mut Mp4Info) -> u8 {
         }
         let v = a.vfcc & 0xDFDF_DFDF; // 대문자로
         out.vcodec = 0x4D4A_5047; // 'MJPG'
+        if avi::is_mpeg4(a.vfcc) {
+            out.vcodec = 0x5856_4944; // 'XVID'
+            return MP4E_NONE;
+        }
         if v != 0x4750_4A4D && v != 0x3149_5641 /* AVI1 */ && v != 0x4745_504A /* JPEG */ {
             out.vcodec = a.vfcc;
             return MP4E_VCODEC;

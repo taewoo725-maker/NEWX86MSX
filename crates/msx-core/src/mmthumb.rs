@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-22
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! X86 Multimedia 영상 썸네일(작은 장면 그림) — 명령 02h EXTCAP·31h THUMB·32h THUMBGET·33h THUMBABORT (설계 `docs\X86MM_영상썸네일_명령_설계_20261220.md`, 구현 결과는 그 문서 끝).
 //!
 //! X86MV 가 `파일 + 위치(전체 길이의 n/256)` 를 주면 카트리지가 **재생으로 열지 않고** 그 근처 키프레임 한 장을 풀어 112×32 점, 점마다 밝기 4비트(1792 바이트)로 돌려준다.
@@ -17,12 +17,15 @@
 //! 요청이 끝난(또는 캐시에서 답한) 뒤 MSX 가 다음 요청을 보내기 전의 틈에, 마지막 LIST 의 **같은 폴더 다음 항목들**(항목+1, +2 … 최대 19 개)을 같은 위치·플래그로 미리 만들어 캐시에 넣는다.
 //! 새 요청·취소·재생 시작(OPEN·STOP)이 오면 그 자리에서 멈춘다(걸음 사이에서만 멈추므로 한 걸음 길이가 양보 지연). 앞서 만들기는 기다리지 않는 읽기가 있을 때만(코어 1개 판은 끔), MV 형식만이 기본이고
 //! MP4 는 직전 실제 MP4 요청의 가장 긴 멈춤이 [`PF_MP4_STALL_MS`] 이하일 때만 한 번에 하나씩 한다.
+//!
+//! **색 썸네일**: 34h THUMBFMT 로 크기(최대 192×54)와 16색 색표를 받은 뒤 31h 플래그 bit2 를 켜면 점마다 색표 번호를 준다(능력 bit4). 줄이기와 색 고르기는 두 걸음(두 프레임)으로 나눈다. 계산은 [`crate::mmthumbcol`].
 
 use crate::mmplay::{Memo, Mp4Engine};
 use crate::mmthumbcache::{Key, ThumbCache, ThumbEnt, hash2, key_of};
 use crate::mmusb::{DiskFind, ROUTE_THUMB, UsbHost, usb_route};
+use crate::mmthumbcol::{CH, CPIC_BYTES, CW, FMT_ARGS, Rect, ThumbFmt, mv_rgb, pack_color};
 use crate::mmvid::{VidDev, vrd_nb};
-use crate::mp4info::{self, MP4E_DECODE, MP4E_NODECODER, MP4E_PROFILE, MP4E_READ, Mp4Read};
+use crate::mp4info::{self, MP4E_DECODE, MP4E_NODECODER, MP4E_PROFILE, MP4E_READ, MP4E_SCREEN, Mp4Read};
 
 /// 그림 가로·세로 (점)
 pub const TW: usize = 112;
@@ -31,6 +34,10 @@ pub const TH: usize = 32;
 pub const PIC_BYTES: usize = TW * TH / 2;
 /// THUMBGET 이 25h 로 내는 바이트 수: 결과 코드 1 + 영상 길이(1/15초) 2 + 그림
 pub const RES_BYTES: usize = 3 + PIC_BYTES;
+/// 색 그림까지 담는 결과 칸 (밝기 그림이면 뒤는 0)
+pub const RES_MAX: usize = 3 + CPIC_BYTES;
+/// 31h 플래그: 색 그림
+pub const FL_COLOR: u8 = 4;
 
 /// 재생 중이라 바쁨 (31h 는 재생 중이 아닐 때만)
 pub const ERR_PLAYING: u8 = 15;
@@ -63,6 +70,8 @@ pub const CAP_SLOW: u8 = 2;
 pub const CAP_CONTRAST: u8 = 4;
 /// MV 형식(MV2·5·6·7·8·A·B·C) 영상도 썸네일을 냄 (해독기 없이)
 pub const CAP_MV: u8 = 8;
+/// 색 썸네일(34h + 31h 플래그 bit2) — 끝 바이트 caps2 의 같은 비트(Q 로 보기 바꾸기)와 다른 것
+pub const CAP_COLOR: u8 = 0x10;
 /// EXTCAP 규격 번호
 pub const EXT_VER: u8 = 1;
 
@@ -75,6 +84,8 @@ const S_SCALE: u8 = 4;
 const S_HDR: u8 = 5;
 const S_MVRD: u8 = 6;
 const S_MVPX: u8 = 7;
+/// 색 그림: 줄인 RGB 를 색표 번호로 (MP4·MV 공통)
+const S_COLOR: u8 = 8;
 
 /// MV 머리 크기·프레임 시작 (`mmvid` 의 `MV2_HDR`)
 const MV_HDR: u32 = 0x4000;
@@ -260,7 +271,7 @@ pub struct Thumb {
     get_busy: bool,
     get_pos: usize,
     /// THUMBGET 이 내는 결과 (코드·길이·그림)
-    res: [u8; RES_BYTES],
+    res: [u8; RES_MAX],
     path: [u8; 1100],
     fsize: u32,
     /// 요청: 위치(전체 길이의 n/256)·플래그(bit0 레터박스, bit1 대비 자동 조정 끔)
@@ -277,6 +288,11 @@ pub struct Thumb {
     t_cur: u32,
     tries: u8,
     luma: [u8; TW * TH],
+    /// 색 그림: 34h 로 받아 둔 모양 / 지금 만드는(이어서 만들) 요청의 모양 / 줄인 RGB 와 그림이 놓인 네모
+    cfmt: ThumbFmt,
+    rfmt: ThumbFmt,
+    rgb: [u8; CW * CH * 3],
+    crect: Rect,
     /// 엔진을 열거나 `set_raw`·`soft_read` 를 건드렸음 — `reset` 이 지우지 않고 다음 틱·OPEN 이 되돌린다
     dirty: bool,
     t0: Option<u32>,
@@ -351,7 +367,7 @@ impl Thumb {
             getm: false,
             get_busy: false,
             get_pos: 0,
-            res: [0; RES_BYTES],
+            res: [0; RES_MAX],
             path: [0; 1100],
             fsize: 0,
             pos: 0,
@@ -366,6 +382,10 @@ impl Thumb {
             t_cur: 0,
             tries: 0,
             luma: [0; TW * TH],
+            cfmt: ThumbFmt::NONE,
+            rfmt: ThumbFmt::NONE,
+            rgb: [0; CW * CH * 3],
+            crect: (0, 0, 0, 0),
             dirty: false,
             t0: None,
             ticks: 0,
@@ -454,7 +474,25 @@ impl Thumb {
         self.pf = false;
         self.pf_want = false;
         self.cache.clear();
+        self.cfmt = ThumbFmt::NONE;
         self.dirty = dirty;
+    }
+
+    /// THUMBFMT(34h): 색 그림의 크기·색표. 다음 색 요청(31h)부터 쓰고, 지금 하는 요청은 받은 때의 모양 그대로 끝낸다.
+    /// 앞의 것과 같으면 아무 일도 없고, 다르면 옛 모양으로 앞서 만들던 것만 버린다
+    pub fn set_fmt(&mut self, args: &[u8; FMT_ARGS], eng: Option<&mut (dyn Mp4Engine + '_)>) {
+        let f = ThumbFmt::from_args(args);
+        if f == self.cfmt {
+            return;
+        }
+        self.cfmt = f;
+        self.pf_want = false;
+        self.pf_arm = false;
+        if self.pf {
+            self.pf = false;
+            self.stage = S_IDLE;
+            self.sweep(eng);
+        }
     }
 
     /// 24h 읽기의 bit0(바쁨)·bit7(결과 준비됨)
@@ -489,7 +527,7 @@ impl Thumb {
     /// THUMBGET 으로 25h 에서 다음 바이트
     pub fn get_byte(&mut self) -> u8 {
         let i = self.get_pos;
-        if i >= RES_BYTES {
+        if i >= RES_MAX {
             return 0;
         }
         self.get_pos += 1;
@@ -499,13 +537,22 @@ impl Thumb {
         self.res[i]
     }
 
-    /// 결과 한 건을 채움: `code` 0 이면 그림은 `luma`·`rows` 에서
+    /// 결과 칸을 비우고 코드·길이만 (그림은 [`Thumb::picture`])
     fn set_result(&mut self, code: u8, len15: u16) {
         self.res.fill(0);
         self.res[0] = code;
         self.res[1] = len15 as u8;
         self.res[2] = (len15 >> 8) as u8;
         self.last_code = code;
+    }
+
+    /// 줄여 둔 장면을 결과 칸 `out`(그림 자리, 0 으로 비운 것)에: 색 그림이면 색표 번호, 아니면 밝기 4비트
+    fn picture(&self, rows: (u32, u32), out: &mut [u8]) {
+        if self.flags & FL_COLOR != 0 {
+            pack_color(&self.rgb, self.crect, &self.rfmt, self.flags & 2 != 0, out);
+        } else {
+            pack(&self.luma, rows, self.flags, out);
+        }
     }
 
     /// 재생 중이라 거절 (엔진을 건드리지 않음)
@@ -569,14 +616,15 @@ impl Thumb {
             if cacheable
                 && let Some(slot) = self.cache.victim()
             {
-                let (key, flags, luma) = (self.ckey, self.flags, &self.luma);
-                if let Some(buf) = self.cache.begin_fill(slot) {
+                let mut cache = core::mem::take(&mut self.cache);
+                if let Some(buf) = cache.begin_fill(slot) {
                     buf.fill(0);
                     buf[1] = len15 as u8;
                     buf[2] = (len15 >> 8) as u8;
-                    pack(luma, rows, flags, &mut buf[3..]);
-                    self.cache.commit(slot, &key, self.step_t0, cost);
+                    self.picture(rows, &mut buf[3..]);
+                    cache.commit(slot, &self.ckey, self.step_t0, cost);
                 }
+                self.cache = cache;
             }
             if code == ERR_READ || code == ERR_TIMEOUT {
                 self.pf_want = false; // USB 가 안 읽히면 더 이어 가지 않음
@@ -589,9 +637,9 @@ impl Thumb {
         self.ready = true;
         if code == 0 {
             self.set_result(0, len15);
-            let flags = self.flags;
-            let (luma, out) = (&self.luma, &mut self.res[3..]);
-            pack(luma, rows, flags, out);
+            let mut res = core::mem::replace(&mut self.res, [0; RES_MAX]);
+            self.picture(rows, &mut res[3..]);
+            self.res = res;
             if !self.is_mv {
                 self.mp4_pf_ok = self.t0.is_some() && self.stall_max <= PF_MP4_STALL_MS; // 이 영상 형식이 얼마나 오래 멈추게 하는지로 MP4 앞서 만들기를 허락
             }
@@ -620,6 +668,17 @@ impl Thumb {
         let it = usize::from(args[2]) | usize::from(args[3]) << 8;
         let (pos, flags) = (args[4], args[5]);
         self.cache.sync(Self::stamp(dev), self.vseq);
+        let color = flags & FL_COLOR != 0;
+        if color && !self.cfmt.ok() {
+            // 34h 를 받은 적이 없거나 크기가 범위 밖
+            self.cancel(dev.mp4.as_deref_mut());
+            self.pf_arm = false;
+            self.ready = true;
+            self.set_result(MP4E_SCREEN, 0);
+            return;
+        }
+        let fmt = if color { self.cfmt } else { ThumbFmt::NONE };
+        let sig = if color { fmt.sig() } else { 0 };
         let mut tmp = [0u8; 1100];
         let resolved: Result<u32, u8> = if f == 0xFFFD {
             match disk.filter(|_| dev.host.has_disk()) {
@@ -640,7 +699,7 @@ impl Thumb {
         } else {
             Err(ERR_READ)
         };
-        let key = resolved.ok().map(|sz| key_of(&tmp[..slen(&tmp)], sz, pos, flags));
+        let key = resolved.ok().map(|sz| key_of(&tmp[..slen(&tmp)], sz, pos, flags, sig));
         if self.pf && key == Some(self.ckey) && self.cache.epoch() == self.epoch0 {
             // 앞서 만들던 바로 그 요청 — 하던 걸음을 이어 이 요청의 결과로 삼는다 (버리고 처음부터 하지 않음).
             // 그 사이 USB 가 바뀌었거나(캐시 세대가 달라짐) 하면 옛 머리·메모를 믿지 않고 아래에서 취소 후 새로 시작
@@ -663,6 +722,7 @@ impl Thumb {
         self.cancel(dev.mp4.as_deref_mut());
         self.pos = pos;
         self.flags = flags;
+        self.rfmt = fmt;
         self.len_ms = 0;
         self.is_mv = false;
         self.mv = None;
@@ -681,7 +741,7 @@ impl Thumb {
                 return;
             }
         };
-        let key = key_of(&tmp[..slen(&tmp)], fsize, pos, flags);
+        let key = key_of(&tmp[..slen(&tmp)], fsize, pos, flags, sig);
         self.arm_chain(dev, f, it, pos, flags, &tmp);
         let now = dev.host.now_ms();
         if let Some(i) = self.cache.find(&key, now)
@@ -763,7 +823,8 @@ impl Thumb {
             if kind == 0 || (kind == 2 && !self.mp4_pf_ok) || (sz as usize) < HDR_LEN {
                 continue;
             }
-            let key = key_of(&self.path[..n], sz, self.pf_pos, self.pf_flags);
+            let sig = if self.pf_flags & FL_COLOR != 0 { self.rfmt.sig() } else { 0 };
+            let key = key_of(&self.path[..n], sz, self.pf_pos, self.pf_flags, sig);
             if self.cache.has(&key, now) {
                 continue;
             }
@@ -925,6 +986,16 @@ impl Thumb {
                     self.finish(ERR_NOSCENE, (0, 0), dev.mp4.as_deref_mut());
                     return;
                 };
+                if self.flags & FL_COLOR != 0 {
+                    match mv_rgb(&fmt, mvbuf, &mut self.rgb, u32::from(self.rfmt.w), u32::from(self.rfmt.h), letterbox) {
+                        Some(r) => {
+                            self.crect = r;
+                            self.stage = S_COLOR;
+                        }
+                        None => self.finish(ERR_NOSCENE, (0, 0), dev.mp4.as_deref_mut()),
+                    }
+                    return;
+                }
                 match mv_luma(&fmt, mvbuf, &mut self.luma, TW as u32, TH as u32, letterbox) {
                     Some(rows) => self.finish(0, rows, dev.mp4.as_deref_mut()),
                     None => self.finish(ERR_NOSCENE, (0, 0), dev.mp4.as_deref_mut()),
@@ -936,6 +1007,10 @@ impl Thumb {
     fn one(&mut self, dev: &mut VidDev<'_, '_>, mvbuf: &mut [u8]) {
         if matches!(self.stage, S_HDR | S_MVRD | S_MVPX) {
             self.one_mv(dev, mvbuf);
+            return;
+        }
+        if self.stage == S_COLOR {
+            self.finish(0, (0, 0), dev.mp4.as_deref_mut()); // 색 고르기 (엔진의 그림은 이미 줄여 두었음)
             return;
         }
         let host: &mut dyn UsbHost = &mut *dev.host;
@@ -1012,6 +1087,17 @@ impl Thumb {
             }
             S_SCALE => {
                 let letterbox = self.flags & 1 != 0;
+                if self.flags & FL_COLOR != 0 {
+                    match eng.rgb_thumb(&mut self.rgb, u32::from(self.rfmt.w), u32::from(self.rfmt.h), letterbox) {
+                        Some(r) => {
+                            self.done_ticks = Some(core::mem::take(&mut self.stage_ticks));
+                            self.crect = r;
+                            self.stage = S_COLOR;
+                        }
+                        None => self.finish(ERR_NOSCENE, (0, 0), Some(eng)),
+                    }
+                    return;
+                }
                 match eng.luma_thumb(&mut self.luma, TW as u32, TH as u32, letterbox) {
                     Some(rows) => {
                         self.done_ticks = Some(core::mem::take(&mut self.stage_ticks));

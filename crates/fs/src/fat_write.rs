@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-21
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! FAT16/32 쓰기 (IO1-6). **안전이 첫째**: USB 파일을 망가뜨리지 않는 순서로만 쓴다.
 //!
 //! - [`Fat::write_in_place`]: 이미 있는 파일의 **크기를 안 바꾸고** 내용만 덮어쓴다(가상 하드 이미지·SRAM 처럼 크기가 고정인 파일).
@@ -356,7 +356,7 @@ impl<R: BlockWrite> Fat<R> {
             return Err(Error::Corrupt("file has no clusters"));
         }
         let file_first = c;
-        c = self.seek_cluster(file_first, (offset / csize) as u32)?;
+        c = self.seek_cluster(file_first, (offset / csize) as u32, &mut [])?;
         let (mut pos, mut done) = (offset, 0usize);
         let mut last = (c, (offset / csize) as u32);
         while done < data.len() {

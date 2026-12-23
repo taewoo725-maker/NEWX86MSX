@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-19
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! 기종 특수 처리(BOARD 블록)와 내장 처리 사이의 연결부 — 순수 코드라 PC(호스트)에서 시험한다.
 //!
 //! 규칙: "블록에 먼저 묻고, 블록이 없거나 못 하면 지금의 내장 처리". 내장 처리는 이 파일의 순수 함수([`off_sequence`]·[`heat_next`])로 옮겨 두었고
@@ -81,6 +81,23 @@ pub fn heat_next(temp: i32, now: u32, top: u32) -> u32 {
         now
     }
     .clamp(CAP_FLOOR, top)
+}
+
+/// 펌웨어가 기본 속도보다 낮은 배수에 묶어 둔 CPU 를 풀 때의 한 걸음 (`stock` = 펌웨어가 준 배수, `top` = 터보 최고).
+/// 65℃ 까지 +2 씩 올리고, 72℃ 부터 -2, 80℃ 부터 -4. 펌웨어가 준 값 아래로는 안 내림
+pub fn boost_next(temp: i32, now: u32, stock: u32, top: u32) -> u32 {
+    let n = match temp {
+        80.. => now.saturating_sub(4),
+        72.. => now.saturating_sub(2),
+        66.. => now,
+        _ => now + 2,
+    };
+    n.min(top).max(stock)
+}
+
+/// 풀어 줄 CPU 인가: 지금 배수(`status`)와 펌웨어가 정한 배수(`ctl`)가 모두 기본 배수(`base`)보다 낮고, 최고 배수가 기본 이상
+pub fn boost_wanted(status: u32, ctl: u32, base: u32, top: u32) -> bool {
+    (8..base).contains(&status) && (8..base).contains(&ctl) && base <= top && top <= 80
 }
 
 /// 블록이 끝내기에서 한 일

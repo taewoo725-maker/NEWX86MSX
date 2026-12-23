@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-22
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! 파일 고르기 창의 새 모양 — 시안 `docs/ui_시안_20261203/Browse.dc.html` 의 치수·색을 그대로 옮긴 것(1280×800 기준 점).
 //! 시안에 없는 지금 항목(`ROMtype` 칸, F2·F3·F4·F5·Ins·Del 키)은 같은 모양으로 남긴다.
 
@@ -3449,13 +3449,14 @@ pub fn toast_kind(s: S) -> ToastKind {
     }
 }
 
-/// 알림 말풍선 — 시안 `Toast`: 화면 아래 가운데, 둥근 틀·종류 색 동그라미 아이콘·제목(굵게)과 덧말 한 줄. 돌려줌 = 그린 사각형(그림자 포함)
+/// 알림 말풍선 — 시안 `Toast`: 화면 아래 가운데, 둥근 틀·종류 색 동그라미 아이콘·제목(굵게)과 덧말 한 줄. 돌려줌 = 그린 사각형(그림자 포함). `up` = 화면 아래에서 비워 둘 높이(영상 표시줄 위로 올릴 때, 0 = 보통 자리)
 pub fn draw_toast(
     c: &mut Canvas<'_>,
     kind: ToastKind,
     title: &str,
     sub: &str,
     _left: u32,
+    up: u32,
 ) -> (u32, u32, u32, u32) {
     if matches!(kind, ToastKind::Volume | ToastKind::Muted) {
         return draw_volume(c, kind == ToastKind::Muted, title);
@@ -3469,7 +3470,7 @@ pub fn draw_toast(
         .max(p(380))
         .min(c.w.saturating_sub(p(16)));
     let h = p(12 + 39 + 12) + 2 * t;
-    let (x, y) = ((c.w - w) / 2, c.h.saturating_sub(h + p(36)));
+    let (x, y) = ((c.w - w) / 2, c.h.saturating_sub(h + p(36).max(if up > 0 { up + p(16) } else { 0 })));
     status::rrect(c, x + p(3), y + p(8), w, h, p(14), SHADOW);
     boxed(c, x, y, w, h, p(14), t, LINE, [0x1a, 0x1f, 0x46]);
     let (color, segs): ([u8; 3], &[[i32; 4]]) = match kind {

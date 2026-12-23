@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-16
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! 키보드 앞단 — 9.0.23 `kernel/fe.c` 의 `fe_push_key`·`process_keys`·`key_event`(창이 없을 때)·`send_msx`·
 //! 잃은 뗌 풀기, `uefi/usbkbd.c` 의 USB 부트 보고 → 세트 1 스캔 코드 (S1b).
 //!
@@ -47,6 +47,9 @@ pub struct Keyboard {
     action: Option<Act>,
     /// 단축키 표 (기본 = 9.0.23 `sc_def`, INI `Shortcuts2` 로 바뀜)
     pub shortcuts: Shortcuts,
+    /// 영상이 MSX 화면에 나오는 중: Q 를 MSX 로 안 보내고 보기 단계 바꾸기(슈퍼임포즈·전체 화면)로 ([`Keyboard::take_full_key`])
+    pub full_key_on: bool,
+    full_key: bool,
     /// 받은 바이트 수 (진단)
     pub bytes_in: u32,
 }
@@ -83,6 +86,8 @@ impl Keyboard {
             input: Input::new(layout, mkbd),
             action: None,
             shortcuts: Shortcuts::new(),
+            full_key_on: false,
+            full_key: false,
             bytes_in: 0,
         }
     }
@@ -108,6 +113,11 @@ impl Keyboard {
     /// PC 키가 지금 눌려 있는가(스캔 코드 인덱스, E0 붙은 키는 +0x80) — 키보드 조이스틱이 본다 (9.0.23 `key_down[]`)
     pub fn key_down(&self) -> &[bool; 256] {
         &self.key_down
+    }
+
+    /// 영상 전체 화면 키(Q)를 눌렀나 (한 번만 참)
+    pub fn take_full_key(&mut self) -> bool {
+        core::mem::take(&mut self.full_key)
     }
 
     /// 단축키 동작 하나 꺼내기
@@ -295,6 +305,11 @@ impl Keyboard {
                 return;
             }
             self.send_msx(key, false);
+            return;
+        }
+        if key == 0x10 && self.full_key_on && self.mods == 0 {
+            self.consumed[key] = true;
+            self.full_key |= !was; // 길게 눌러도 한 번
             return;
         }
         if let Some(a) = self.find_shortcut(self.key_vk(key)) {

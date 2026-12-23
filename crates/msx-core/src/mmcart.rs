@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-22
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! X86 Multimedia 카트리지의 **자체 화면**: 영상(MP4·MOV·MKV·AVI)을 카트리지가 자기 RGB 그림 버퍼에 직접 그린다 — OPEN 의 P4 = 15 ([`P4_CART`]).
 //! 영상 중 MSX 의 VDP·VRAM·팔레트·R#20·포트 9Ch 는 **읽지도 쓰지도 않는다**(그래서 MSX1·V9938·V9958·V9968 이 모두 같다). 셸은 이 버퍼를 읽기만 해 그림 칸에 올리고(`seq` 가 바뀔 때만),
 //! 영상이 끝나거나 STOP·리셋이 오면 `active` 가 꺼져 MSX 화면으로 돌아간다. 글자 줄·표시줄·일시정지 표시는 [`crate::mmosd`] 가 이 버퍼에 그린다(논리 상자 256×240 기준).
@@ -29,6 +29,10 @@ pub const CAP2_SCREEN: u8 = 1;
 pub const CAP2_LARGE: u8 = 2;
 pub const CAP2_UI: u8 = 4;
 pub const CAP2_SUPER: u8 = 8;
+/// caps2 bit4 (10h): 재생 중 PC 의 Q 키로 보기를 바꿀 수 있음 (보통 → 슈퍼임포즈 → 노트북 화면 전체 → 보통 …). 키는 에뮬레이터가 받고 MSX 로는 안 감 — 프로그램은 안내만 보이면 됨
+pub const CAP2_VIEWKEY: u8 = 0x10;
+/// 자체 화면으로 연 영상의 화면 번호 (OPEN 의 P4, [`crate::mmplay::Mp4Engine::video_scr`])
+pub const CART_SCR: i32 = 15;
 
 /// 자체 화면 상태 (영상 카트리지 [`crate::mmvid::MmVid`] 안에 있고, 그림 점은 호출 쪽이 빌려 주는 버퍼에 있음)
 #[derive(Clone, Copy, Debug, Default)]

@@ -1,5 +1,5 @@
-// made in Kim.T.W. 수정일 : 2026-11-28
-//! AVI(RIFF) 분리기: 머리(hdrl)·색인(idx1)을 읽어 영상(MJPEG)·소리(PCM) 조각의 위치 표를 만든다 (9.0.23 `avi.c`·`avi.h`).
+// made in Kim.T.W. 수정일 : 2026-12-23
+//! AVI(RIFF) 분리기: 머리(hdrl)·색인(idx1)을 읽어 영상(MJPEG·MPEG-4)·소리(PCM·AC3) 조각의 위치 표를 만든다 (9.0.23 `avi.c`·`avi.h`).
 //! 색인이 없거나 안 맞으면 movi 를 차례로 훑는다. 해독은 안 한다.
 
 use crate::mp4info::{MP4E_NOMOOV, MP4E_NONE, MP4E_NOVIDEO, MP4E_READ, Mp4Read};
@@ -22,8 +22,12 @@ pub struct AviInfo {
     pub ach: i32,
     pub abits: i32,
     pub arate: u32,
+    /// 1초의 소리 바이트 수
+    pub abps: u32,
     /// 소리 조각 수
     pub na: u32,
+    /// 영상 형식(BITMAPINFOHEADER) 뒤에 붙은 해독기 머리의 위치·길이 (없으면 0)
+    pub vex: (u32, u32),
 }
 
 /// 호출한 쪽 배열에 채움 (용량은 슬라이스 길이, 넘으면 거기까지). voff/vsize/vkey: 영상, aoff/asize: 소리
@@ -48,6 +52,12 @@ const fn fcc(s: &[u8; 4]) -> u32 {
     u32::from_le_bytes(*s)
 }
 
+/// MPEG-4 Part 2 (XviD·DivX 4/5 등) 영상인가 — `vfcc` 의 네 글자로 (대소문자 안 가림). DivX 3 은 다른 형식이라 아님
+pub fn is_mpeg4(vfcc: u32) -> bool {
+    const UP: u32 = 0xDFDF_DFDF;
+    [b"XVID", b"DIVX", b"DX50", b"FMP4", b"MP4V", b"XVIX", b"RMP4", b"3IV2", b"3IVX", b"DIV5"].iter().any(|k| fcc(k) & UP == vfcc & UP)
+}
+
 /// `RIFF....AVI ` 인가 (9.0.23 `avi_is`)
 pub fn is(rd: &mut dyn Mp4Read, size: u32) -> bool {
     let mut h = [0u8; 12];
@@ -65,15 +75,18 @@ struct Ctx<'a> {
     astream: i32,
     cur: i32,
     usec: u32,
+    /// 파일 안의 읽기가 안 됨 (늦게 오는 읽기 포함): 뒤는 읽지 않고 끝에서 [`MP4E_READ`] — 색인을 일부만 읽고 짧은 영상으로 여기지 않게
+    fail: bool,
 }
 
 impl Ctx<'_> {
     fn rd_(&mut self, off: u32, b: &mut [u8]) -> bool {
         let n = b.len() as u32;
-        if off > self.size || n > self.size - off {
+        if self.fail || off > self.size || n > self.size - off {
             return false;
         }
-        self.rd.read(off, b)
+        self.fail = !self.rd.read(off, b);
+        !self.fail
     }
 
     fn parse_strl(&mut self, mut p: u32, end: u32) {
@@ -115,11 +128,15 @@ impl Ctx<'_> {
                     if comp != 0 {
                         self.o.vfcc = comp; // biCompression 이 있으면 그것이 정확
                     }
+                    if sz > 40 {
+                        self.o.vex = (body + 40, sz - 40);
+                    }
                 } else if typ == fcc(b"auds") && idx == self.astream {
                     self.o.has_audio = 1;
                     self.o.atag = le16(&b) as i32;
                     self.o.ach = le16(&b[2..]) as i32;
                     self.o.arate = le32(&b[4..]);
+                    self.o.abps = le32(&b[8..]);
                     self.o.abits = if sz >= 16 { le16(&b[14..]) as i32 } else { 0 };
                 }
             }
@@ -170,6 +187,16 @@ impl Ctx<'_> {
         self.astream >= 0 && i32::from(id[0]) == i32::from(b'0') + self.astream / 10 && i32::from(id[1]) == i32::from(b'0') + self.astream % 10 && id[2] == b'w' && id[3] == b'b'
     }
 
+    /// MPEG-4 조각이 화면 안 그림(I)으로 시작하는가 — 색인이 없을 때
+    fn mpeg4_key(&mut self, body: u32, sz: u32) -> bool {
+        let mut b = [0u8; 256];
+        let n = sz.min(256) as usize;
+        if !self.rd_(body, &mut b[..n]) {
+            return false;
+        }
+        b[..n].windows(5).find(|w| w[..4] == [0, 0, 1, 0xB6]).is_some_and(|w| w[4] >> 6 == 0)
+    }
+
     fn add(&mut self, t: &mut Option<AviTabs<'_>>, vid: bool, dataoff: u32, sz: u32, key: bool) {
         if vid {
             let nv = self.o.nv as usize;
@@ -200,7 +227,7 @@ impl Ctx<'_> {
 pub fn parse(rd: &mut dyn Mp4Read, size: u32, out: &mut AviInfo, mut tabs: Option<AviTabs<'_>>) -> u8 {
     *out = AviInfo::default();
     let is_avi = is(rd, size);
-    let mut c = Ctx { rd, size, o: out, vstream: -1, astream: -1, cur: 0, usec: 0 };
+    let mut c = Ctx { rd, size, o: out, vstream: -1, astream: -1, cur: 0, usec: 0, fail: false };
     if !is_avi {
         return MP4E_READ;
     }
@@ -233,6 +260,9 @@ pub fn parse(rd: &mut dyn Mp4Read, size: u32, out: &mut AviInfo, mut tabs: Optio
             hasidx = true;
         }
         p = body.wrapping_add(sz).wrapping_add(sz & 1);
+    }
+    if c.fail {
+        return MP4E_READ;
     }
     if c.vstream < 0 {
         return MP4E_NOVIDEO;
@@ -288,6 +318,9 @@ pub fn parse(rd: &mut dyn Mp4Read, size: u32, out: &mut AviInfo, mut tabs: Optio
             ok = c.o.nv > 0;
         }
     }
+    if c.fail {
+        return MP4E_READ;
+    }
     if !ok {
         // 색인이 없거나 안 맞음: movi 를 차례로 훑음
         c.o.nv = 0;
@@ -314,7 +347,8 @@ pub fn parse(rd: &mut dyn Mp4Read, size: u32, out: &mut AviInfo, mut tabs: Optio
                 break;
             }
             if c.is_vid(&hh) {
-                c.add(&mut tabs, true, body, sz, true);
+                let key = !is_mpeg4(c.o.vfcc) || c.mpeg4_key(body, sz);
+                c.add(&mut tabs, true, body, sz, key);
             } else if c.is_aud(&hh) {
                 c.add(&mut tabs, false, body, sz, false);
             }
@@ -324,6 +358,9 @@ pub fn parse(rd: &mut dyn Mp4Read, size: u32, out: &mut AviInfo, mut tabs: Optio
             }
         }
         ok = c.o.nv > 0;
+    }
+    if c.fail {
+        return MP4E_READ;
     }
     if !ok {
         return MP4E_NOVIDEO;

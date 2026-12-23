@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-07
+// made in Kim.T.W. 수정일 : 2026-12-23
 //! exFAT 읽기 전용 (Microsoft exFAT 규격). 섹터 512바이트, 이름 비교는 유니코드 단순 접기(업케이스 표는 안 읽음).
 //!
 //! 폴더는 32바이트 항목 묶음: 파일(0x85) + 스트림(0xC0) + 이름(0xC1 × n). 파일 내용은 클러스터가 이어져 있으면
@@ -273,8 +273,15 @@ impl<R: BlockRead> ExFat<R> {
     }
 
     /// 사슬로 이어진 파일(첫 클러스터 `first`)의 `idx` 번째 클러스터. 캐시에서 가장 가까운 자리부터 따라간다.
-    pub(crate) fn seek_cluster(&mut self, first: u32, idx: u32) -> Result<u32, Error> {
+    /// `scratch` = 멀리 갈 때 FAT 를 묶음으로 읽을 버퍼 (곧 덮어쓸 읽기 버퍼를 빌려 줌, 4 KB 보다 작으면 안 씀)
+    pub(crate) fn seek_cluster(&mut self, first: u32, idx: u32, scratch: &mut [u8]) -> Result<u32, Error> {
         let (mut i, mut c) = self.chain.find(first, idx);
+        if idx - i > crate::FAR {
+            let fat = crate::FatShape { lba: self.fat_lba, width: 4, clusters: self.clusters, mask: u32::MAX };
+            let mut small = [0u8; DIR_RUN as usize * 512];
+            let buf = if scratch.len() > small.len() { scratch } else { &mut small[..] };
+            return crate::follow(&mut self.r, &fat, c, idx - i, buf);
+        }
         while i < idx {
             c = self.next(c, false)?.ok_or(Error::BadChain)?;
             i += 1;
@@ -308,7 +315,7 @@ impl<R: BlockRead> ExFat<R> {
             return Ok(want);
         }
         let file_first = c;
-        c = self.seek_cluster(file_first, (offset / csize) as u32)?;
+        c = self.seek_cluster(file_first, (offset / csize) as u32, &mut out[..want])?;
         let (mut pos, mut done) = (offset, 0usize);
         let mut last = (c, (offset / csize) as u32);
         while done < want {
@@ -403,7 +410,7 @@ impl<R: crate::BlockWrite> ExFat<R> {
             return Ok(());
         }
         let file_first = c;
-        c = self.seek_cluster(file_first, (offset / csize) as u32)?;
+        c = self.seek_cluster(file_first, (offset / csize) as u32, &mut [])?;
         let (mut pos, mut done) = (offset, 0usize);
         let mut last = (c, (offset / csize) as u32);
         while done < data.len() {
