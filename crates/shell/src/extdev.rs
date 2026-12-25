@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-20
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! 특수 카트리지 외부장치의 펌웨어 쪽 준비 (3차 B2, 9.0.23 `fe_extdev.inc` 의 `*_insert` 가 하던 메모리·롬 일) —
 //! 칩·웨이브 메모리를 펌웨어 페이지로 잡아 `m.dev` 에 끼우고(처음 한 번, 뒤로는 다시 씀) `shell::cartctl::Specials` 로 꽂는다.
 //! 시작 때(`Cart1Special=`)와 실행 중(특수 카트리지 메뉴)이 같은 길을 쓴다.
@@ -151,6 +151,17 @@ impl SpProbe {
     }
 }
 
+/// Y8960 의 칩 메모리를 잡아 끼운다 (특수 카트리지·기종 내장)
+pub fn enable_y8960<'a, O: IoObserver>(t: &BspToken, m: &mut Machine<'a, Msx<'a, O>>) -> Result<(), Need> {
+    use msx_core::y8960::{Y8960, Y8960Core};
+    let a = hal::uefi::alloc_pages(t, core::mem::size_of::<Y8960Core>(), false).ok_or(Need::Y8960)?;
+    let core = hal::place::place(a, Y8960Core::new()).map_err(|_| Need::Y8960)?;
+    let b = hal::uefi::alloc_pages(t, core::mem::size_of::<msx_core::opl::Opl>(), false).ok_or(Need::Y8960)?;
+    let opl = hal::place::place(b, msx_core::opl::Opl::new(3_579_545, 3_579_545 / 72)).map_err(|_| Need::Y8960)?;
+    msx::enable_y8960(m, Y8960 { core, opl });
+    Ok(())
+}
+
 /// 이 특수 카트리지가 쓸 장치 메모리를 `m.dev` 에 끼운다 (이미 있으면 그대로). 못 하면 그 [`Need`]
 pub fn prepare<'a, 'v, O: IoObserver>(
     t: &BspToken,
@@ -190,6 +201,10 @@ pub fn prepare<'a, 'v, O: IoObserver>(
             // 가상 하드 볼륨 묶음 (큰 메모리 — 한 번 잡아 두고 카트리지를 빼고 다시 꽂아도 그대로 씀)
             m.dev.media.vhd_vols = Some(crate::vhdboot::make_vols(t).ok_or(Need::Vhd)?);
             Ok(())
+        }
+        Some(Need::Y8960) if m.dev.ext.y8960.is_none() => {
+            // Y8960 의 칩 바깥과 OPL2+ADPCM 칩 (한 번 잡아 두고 카트리지를 빼고 다시 꽂아도 그대로 씀)
+            enable_y8960(t, m)
         }
         _ => Ok(()),
     }
@@ -428,7 +443,7 @@ pub fn fail_text(e: InsertError, sp: &SpCart, n: usize, out: &mut [u8]) -> usize
             tr(S::MbLoadError),
             &MOON_ROMS[0][10..]
         ),
-        InsertError::NeedMem(Need::Opl | Need::Vhd | Need::Mm) => {
+        InsertError::NeedMem(Need::Opl | Need::Vhd | Need::Mm | Need::Y8960) => {
             fill(&mut w, tr(S::MbSpNomem), format_args!("{}", sp.name))
         }
         InsertError::NeedMsx2 => fill(&mut w, tr(S::MbSpMsx2), format_args!("{}", sp.name)),

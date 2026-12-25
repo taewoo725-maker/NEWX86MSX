@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-07
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! Y8950 (MSX-AUDIO) — emu8950 v1.1.4 + emuadpcm 이식 (FM 9채널/리듬, 타이머 2개, ADPCM 와 ADPCM RAM/ROM 256 KiB 씩).
 //!
 //! 원본: <https://github.com/digital-sound-antiques/emu8950> (Copyright (c) 2014 Mitsutaka Okazaki, MIT 라이선스 —
@@ -461,6 +461,12 @@ struct Adpcm {
     lev_prev: i32,
     lev_next: i32,
     diff: u32,
+    /// Y8960 방식 (상태에는 안 적음 — 가진 쪽이 [`Opl::set_y8960`] 로 정함. 아래 둘은 이것이 켜진 칩만 상태에 적음)
+    y8: bool,
+    /// Y8960: 메모리 읽기 모드의 남은 빈 읽기 수
+    y8_dummy: u8,
+    /// Y8960: CPU 직접 재생에서 값을 더 받을 수 있는가 (BUF_RDY)
+    y8_rdy: bool,
 }
 
 impl Adpcm {
@@ -482,6 +488,9 @@ impl Adpcm {
             lev_prev: 0,
             lev_next: 0,
             diff: 0,
+            y8: false,
+            y8_dummy: 0,
+            y8_rdy: true,
         };
         a.reset();
         a
@@ -502,9 +511,40 @@ impl Adpcm {
         self.output = [0, 0];
         self.lev_prev = 0;
         self.lev_next = 0;
+        self.y8_dummy = 0;
+        self.y8_rdy = true;
+        if self.y8 {
+            self.reg[0x12] = 0xFF;
+        }
+    }
+
+    /// Y8960: CPU 가 값을 주는 재생 (START 이면서 MEMD = 0)
+    fn y8_direct(&self) -> bool {
+        self.y8 && self.reg[0x07] & R07_MEMORY_DATA == 0
+    }
+
+    /// Y8960: 쉬는 중이거나 메모리 옮기기라 BUF_RDY 가 1 로 남는 모드 (재생·녹음·CPU 직접 재생이 아님)
+    fn y8_rdy_hold(&self) -> bool {
+        let r = self.reg[0x07];
+        r & R07_START as u8 == 0 && (r & R07_REC == 0 || r & R07_MEMORY_DATA != 0)
+    }
+
+    /// Y8960: 04h 쓰기(IRQ RESET 아님) — 비트 4·3 이 1 이면 EOS·BUF_RDY 깃발도 지움. 쉬는·옮기기 모드의 BUF_RDY 는 다시 1
+    fn y8_flag_control(&mut self, data: u8) {
+        if data & STATUS_EOS != 0 {
+            self.status &= !STATUS_EOS;
+        }
+        if data & STATUS_BUF_RDY != 0 {
+            self.y8_rdy = self.y8_rdy_hold();
+        } else if self.y8_rdy_hold() {
+            self.y8_rdy = true;
+        }
     }
 
     fn wave(&self, i: u32) -> u8 {
+        if self.y8 && self.wave_rom {
+            return 0; // Y8960 의 ROM 지정: 읽으면 0
+        }
         if self.wave_rom { self.rom[i as usize] } else { self.ram[i as usize] }
     }
 
@@ -513,13 +553,26 @@ impl Adpcm {
         if self.delta_addr & DELTA_ADDR_MAX != 0 {
             self.delta_addr &= DELTA_ADDR_MASK;
             self.play_addr = self.play_addr.wrapping_add(1) & self.play_addr_mask;
+            if self.y8_direct() {
+                // 메모리를 안 읽고 끝 검사도 없음: 위 4비트를 풀 때 바이트 하나를 다 받은 것
+                if self.play_addr & 1 == 0 {
+                    self.y8_rdy = true;
+                }
+                return true;
+            }
             if self.play_addr == (self.stop_addr & self.play_addr_mask) {
                 if self.reg[0x07] & R07_REPEAT != 0 {
                     self.play_addr = self.start_addr & self.play_addr_mask;
+                    if self.y8 {
+                        self.status |= STATUS_EOS; // Y8960: 되풀이도 한 바퀴 끝마다
+                    }
                 } else {
                     self.play_start = 0;
                     self.status &= !STATUS_PCM_BSY;
                     self.status |= STATUS_EOS;
+                    if self.y8 {
+                        self.reg[0x07] = 0; // Y8960: 되풀이 없는 재생이 끝나면 제어 1 이 저절로 지워짐
+                    }
                 }
             } else {
                 self.reg[0x0F] = self.wave(self.play_addr >> 1);
@@ -577,10 +630,31 @@ impl Adpcm {
         let data = data & 0xff;
         let d8 = data as u8;
         match adr {
+            0x05 | 0x06 | 0x0D | 0x0E | 0x15..=0x1A if self.y8 => {} // Y8960 에 없는 레지스터
             0x07 => {
                 if data & R07_RESET != 0 {
                     self.play_start = 0;
+                    if self.y8 {
+                        self.status &= !(STATUS_PCM_BSY | STATUS_EOS);
+                        self.y8_rdy = true;
+                        // START·REC·MEMD·REPT·SPOFF 를 모두 지움
+                        self.reg[0x07] = 0;
+                        self.y8_dummy = 0;
+                        self.play_addr = 0;
+                    }
                     return;
+                }
+                if self.y8 {
+                    // 메모리 읽기·쓰기는 제어 1 을 쓸 때마다 시작 주소부터
+                    self.y8_rdy = true;
+                    if data & R07_START == 0 {
+                        self.play_start = 0;
+                        self.status &= !STATUS_PCM_BSY;
+                        if d8 & R07_MEMORY_DATA != 0 {
+                            self.play_addr = self.start_addr & self.play_addr_mask;
+                            self.y8_dummy = 2;
+                        }
+                    }
                 }
                 if data & R07_START != 0 {
                     self.play_start = 1;
@@ -601,15 +675,25 @@ impl Adpcm {
             }
             0x09 | 0x0A => {
                 self.reg[adr as usize] = d8;
-                self.start_addr = Self::decode_start_address(self.reg[0x08] & 3, self.reg[0x09], self.reg[0x0A]) << 1;
+                let mode = if self.y8 { 0 } else { self.reg[0x08] & 3 }; // Y8960 은 늘 4 바이트 단위
+                self.start_addr = Self::decode_start_address(mode, self.reg[0x09], self.reg[0x0A]) << 1;
             }
             0x0B | 0x0C => {
                 self.reg[adr as usize] = d8;
-                self.stop_addr = Self::decode_stop_address(self.reg[0x08] & 3, self.reg[0x0B], self.reg[0x0C]) << 1;
+                let mode = if self.y8 { 0 } else { self.reg[0x08] & 3 };
+                self.stop_addr = Self::decode_stop_address(mode, self.reg[0x0B], self.reg[0x0C]) << 1;
             }
             0x0D | 0x0E => self.reg[adr as usize] = d8,
             0x0F => {
                 self.reg[0x0F] = d8;
+                if self.y8 {
+                    if self.play_start != 0 && self.y8_direct() {
+                        self.y8_rdy = false; // CPU 직접 재생: 다 풀 때까지 바쁨
+                    } else if self.reg[0x07] & (R07_REC | R07_MEMORY_DATA) == R07_REC | R07_MEMORY_DATA {
+                        self.y8_write(d8);
+                    }
+                    return;
+                }
                 if (self.reg[0x07] & R07_REC) != 0 && (self.reg[0x07] & R07_MEMORY_DATA) != 0 {
                     let i = (self.play_addr >> 1) as usize;
                     if self.wave_rom {
@@ -630,7 +714,49 @@ impl Adpcm {
     }
 
     fn status(&self) -> u8 {
+        if self.y8 && !self.y8_rdy {
+            return self.status;
+        }
         self.status | STATUS_BUF_RDY
+    }
+
+    /// Y8960 메모리 쓰기 모드: 정지 주소의 마지막 바이트까지 쓰면 EOS 를 세우고 시작 주소로 돌아감
+    fn y8_write(&mut self, v: u8) {
+        let mask = self.play_addr_mask;
+        let end = (self.stop_addr & mask) >> 1; // 마지막 바이트 (포함)
+        let i = (self.play_addr & mask) >> 1;
+        if i > end {
+            return;
+        }
+        if !self.wave_rom {
+            self.ram[i as usize] = v;
+        }
+        if i == end {
+            self.status |= STATUS_EOS;
+            self.play_addr = self.start_addr & mask;
+        } else {
+            self.play_addr = self.play_addr.wrapping_add(2) & mask;
+        }
+    }
+
+    /// Y8960 메모리 읽기 모드의 0Fh 읽기. 읽기 모드가 아니면 `None`
+    fn y8_read(&mut self) -> Option<u8> {
+        if !self.y8 || self.reg[0x07] & (R07_START as u8 | R07_REC | R07_MEMORY_DATA) != R07_MEMORY_DATA {
+            return None;
+        }
+        if self.y8_dummy > 0 {
+            self.y8_dummy -= 1;
+            return Some(self.reg[0x0F]);
+        }
+        let mask = self.play_addr_mask;
+        let i = (self.play_addr & mask) >> 1;
+        if i > (self.stop_addr & mask) >> 1 {
+            self.status |= STATUS_EOS;
+            return Some(0);
+        }
+        let v = self.wave(i);
+        self.play_addr += 2;
+        Some(v)
     }
 }
 
@@ -668,6 +794,8 @@ pub struct Opl {
     mask: u32,
     am_mode: u8,
     pm_mode: u8,
+    /// Y8960 의 OPL2: 파형 고르기(01h 비트 5·E0h~F5h)가 있고 ADPCM 이 Y8960 방식. 보통 MSX-AUDIO(Y8950)는 false. 상태에는 안 적음
+    y8960: bool,
     /// 0..8: 톤, 9: BD, 10: HH, 11: SD, 12: TOM, 13: CYM, 14: ADPCM
     ch_out: [i16; 15],
     mix_out: i16,
@@ -712,6 +840,7 @@ impl Opl {
             mask: 0,
             am_mode: 0,
             pm_mode: 0,
+            y8960: false,
             ch_out: [0; 15],
             mix_out: 0,
             timer1_counter: 0,
@@ -755,6 +884,48 @@ impl Opl {
         self.pm_dphase = PM_DP_WIDTH / (1024 * 8);
         self.ch_out = [0; 15];
         self.adpcm.reset();
+    }
+
+    /// Y8960 방식으로 (파형 고르기 + ADPCM 차이). 바꾼 뒤 [`Opl::reset`] 을 부를 것
+    pub fn set_y8960(&mut self, on: bool) {
+        self.y8960 = on;
+        self.adpcm.y8 = on;
+    }
+
+    /// 마지막 표본의 채널별 값 (0~8 선율, 9 BD, 10 HH, 11 SD, 12 TOM, 13 CYM, 14 ADPCM) — 채널마다 좌우를 두는 Y8960 이 씀
+    pub fn ch_out(&self) -> &[i16; 15] {
+        &self.ch_out
+    }
+
+    /// `OPL_readIO` + Y8960 의 ADPCM 메모리 읽기 (읽으면 주소가 넘어감)
+    pub fn read_data(&mut self) -> u8 {
+        if self.adr == 0x0F
+            && let Some(v) = self.adpcm.y8_read()
+        {
+            return v;
+        }
+        self.read_io()
+    }
+
+    /// ADPCM 이 재생 중인가 (PCM_BSY)
+    pub fn adpcm_playing(&self) -> bool {
+        self.adpcm.play_start != 0
+    }
+
+    /// 타이머 1·2 가 돌고 있는가 (04h 비트 0·1)
+    pub fn timer_running(&self) -> bool {
+        self.reg[0x04] & 3 != 0
+    }
+
+    /// Y8960: 파형 고르기를 모든 슬롯에 다시 (01h 비트 5 가 꺼져 있으면 사인)
+    fn update_waves(&mut self) {
+        let on = self.reg[0x01] & 0x20 != 0;
+        for (r, &s) in STBL.iter().enumerate().take(0x16) {
+            if let Ok(s) = usize::try_from(s) {
+                self.slot[s].patch.ws = if on { self.reg[0xE0 + r] & 3 } else { 0 };
+                self.slot[s].request_update(UPDATE_WS);
+            }
+        }
     }
 
     /// 레지스터 배열 (`opl->reg`, 마지막에 쓴 값)
@@ -1168,19 +1339,33 @@ impl Opl {
             // IRQ RESET
             self.status = 0;
             self.reg[0x04] &= 0x7f;
-            self.adpcm.status = 0;
+            if self.y8960 {
+                // PCM_BSY 는 깃발이 아니라 그대로, BUF_RDY 는 재생·녹음 중이면 내려감
+                self.adpcm.status &= STATUS_PCM_BSY;
+                self.adpcm.y8_rdy = self.adpcm.y8_rdy_hold();
+            } else {
+                self.adpcm.status = 0;
+            }
             return;
         }
         self.reg[reg] = data;
 
+        if self.y8960 && (reg == 0x01 || (0xE0..0xF6).contains(&reg)) {
+            self.update_waves();
+        }
+
         if reg == 0x01 {
-            self.test_flag = data;
+            // Y8960(OPL2) 의 비트 5 는 파형 고르기 허용이라 시험 비트에서 뺀다
+            self.test_flag = if self.y8960 { data & !0x20 } else { data };
         } else if reg == 0x04 {
             if data & 0x01 != 0 {
                 self.latch_timer1();
             }
             if data & 0x02 != 0 {
                 self.latch_timer2();
+            }
+            if self.y8960 {
+                self.adpcm.y8_flag_control(data);
             }
         } else if (0x07..=0x12).contains(&reg) {
             if reg == 0x08 {
@@ -1265,6 +1450,10 @@ impl crate::state::Field for Adpcm {
     fn st(&mut self, v: &mut dyn crate::state::Visit, name: &str) {
         v.enter(name);
         crate::st_fields!(v, self; reg, ram, rom, wave_rom, status, start_addr, stop_addr, play_addr, delta_addr, delta_n, play_addr_mask, play_start, output, lev_prev, lev_next, diff);
+        // Y8960 칩만 뒤에 덧붙임 — Y8950 의 저장 배치는 그대로
+        if self.y8 {
+            crate::st_fields!(v, self; y8_dummy, y8_rdy);
+        }
         v.leave();
     }
 }

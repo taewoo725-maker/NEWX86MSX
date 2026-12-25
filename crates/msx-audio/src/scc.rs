@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-13
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! 코나미 SCC·SCC-I 음원 — 2026-12-04 에 실제 칩의 움직임을 기준으로 다시 짬 (레지스터 배치는 9.0.23 `src/scc.c` 와 같음).
 //!
 //! 칩 모형: 채널마다 "파형 32칸 중 지금 칸"을 세는 계수기가 있고, `(주기+1)` 클록마다 한 칸 넘어간다.
@@ -37,6 +37,8 @@ pub struct Scc {
     pub pan: [i8; 5],
     /// 좌우를 따로 만드는가 (`set_stereo` 뒤)
     pub st: bool,
+    /// 좌우 이득(100 = 그대로)을 직접 정함 (Y8960 의 채널 좌우 — `st` 와 함께 씀). `None` 이면 `pan` 으로. 상태에는 안 적음
+    pub gain: Option<[(i32, i32); 5]>,
     bufl: [i16; BUF_MAX],
     bufr: [i16; BUF_MAX],
     lpl: i32,
@@ -57,7 +59,7 @@ fn low_pass(state: &mut i32, x: i32) -> i16 {
 
 impl Scc {
     pub const fn new() -> Self {
-        Self { wave: [[0; 32]; 5], period: [0; 5], vol: [0; 5], enable: 0, deform: 0, phase: [0; 5], buf: [0; BUF_MAX], pos: 0, lp: 0, pan: [0; 5], st: false, bufl: [0; BUF_MAX], bufr: [0; BUF_MAX], lpl: 0, lpr: 0 }
+        Self { wave: [[0; 32]; 5], period: [0; 5], vol: [0; 5], enable: 0, deform: 0, phase: [0; 5], buf: [0; BUF_MAX], pos: 0, lp: 0, pan: [0; 5], st: false, gain: None, bufl: [0; BUF_MAX], bufr: [0; BUF_MAX], lpl: 0, lpr: 0 }
     }
 
     /// 전원 상태로 (좌우 배치도 지워짐 — Yamanooto 는 리셋 뒤 [`Scc::set_stereo`] 를 다시 부름)
@@ -120,9 +122,11 @@ impl Scc {
         }
         let inc: [u32; 5] = core::array::from_fn(|c| self.advance_per_sample(c));
         // 좌우 이득(100 = 그대로)
-        let gain: [(i32, i32); 5] = core::array::from_fn(|c| {
-            let p = i32::from(self.pan[c]);
-            (100 - p.max(0), 100 + p.min(0))
+        let gain: [(i32, i32); 5] = self.gain.unwrap_or_else(|| {
+            core::array::from_fn(|c| {
+                let p = i32::from(self.pan[c]);
+                (100 - p.max(0), 100 + p.min(0))
+            })
         });
         for i in self.pos..upto {
             let (mut sum, mut sl, mut sr) = (0i32, 0i32, 0i32);

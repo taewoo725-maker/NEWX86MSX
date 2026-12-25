@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-06
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! 카트리지 — 9.0.23 `src/cart.c`(매퍼 추정·일반 롬 배치)·`msx.c` `msx_insert_cart`·`cart_block`·`cart_sram_bit`·`cart_flash`·
 //! `mappers/*.inc`(`table.inc` 의 `cart_map`·`cart_reset`·`cart_write` 와 매퍼마다 `cw_`·`cm_`·`cr_`)·`memdev.inc`(칸 장치 자리) (D1·D4).
 //!
@@ -75,15 +75,17 @@ pub enum Mapper {
     Multi30,
     /// 9.0.23 에 없음(2026-12-06): Zemina 25-in-1 — 0000h 에 쓴 값이 4000h 칸, 다음 칸은 번호가 하나씩 내려감
     Multi25,
+    /// 9.0.23 에 없음(2026-12-25): HRA! Y8960 — 8 KiB 뱅크 4개(SCC 방식·RAM 모드), 뱅크 63 = SCC 레지스터. 소리 칩은 [`crate::y8960`]
+    Y8960,
 }
 
-const ALL: [Mapper; 52] = {
+const ALL: [Mapper; 53] = {
     use Mapper::*;
     [
         Plain, Konami, KonamiScc, Ascii8, Ascii16, FmPac, Dos2, SccPlus, Sunrise, Ascii8Sram, Ascii16Sram, MegaRam, Ram, Pac, RType, HarryFox, Nettou,
         EseRam, MfrScc, BeerIde, Gide, EseScc, Gouda, FsCa1, Sfg, Zemina80, Zemina90, Zemina126, CrossBlaim, LodeRunner, Quran, Vhd, MegaScsi,
         WaveScsi, MatraInk, Ascii16X, Yamanooto, GameMaster2, Neo8, Neo16, Net, MfrSccP, FrScc, Rs232, Hbi55, Mmedia, Generic8, Generic16, Mirrored,
-        MsxWrite, Multi30, Multi25,
+        MsxWrite, Multi30, Multi25, Y8960,
     ]
 };
 
@@ -153,6 +155,7 @@ impl Mapper {
             MsxWrite => "MSXWrite",
             Multi30 => "AlAlamiah30",
             Multi25 => "Zemina25in1",
+            Y8960 => "Y8960",
         }
     }
     /// SCC 음원이 있는 매퍼 (9.0.23 `CART_HAS_SCC`)
@@ -436,6 +439,8 @@ pub struct Cart {
     /// Yamaha SFG 카트리지의 칩(YM2151/YM2164 + YM2148 MIDI UART, [`Mapper::Sfg`] 만 씀). 카트리지마다 독립(2026-11-28): 꽂으면 새 칩,
     /// 뽑으면 함께 사라짐, 둘 꽂으면 둘. 소리는 OPP 채널로
     pub sfg: crate::spcart::Sfg,
+    /// Y8960: RAM 모드 (4XFBh)
+    pub y8_ram: bool,
     /// SRAM 32 KiB 첫 블록 / 플래시 ID 창 2 블록 / Game Master 2 섞기 창 3 블록 (없으면 0)
     pub sram_first: u16,
     pub id_first: u16,
@@ -554,6 +559,7 @@ impl Cart {
             ese_we: false,
             xbank: [0; 6],
             flash: FlashChip { kind: mapper.flash(), ..FlashChip::default() },
+            y8_ram: false,
             y_en: 0,
             y_cfg: 0,
             y_off: 0,
@@ -746,6 +752,11 @@ impl Cart {
                 self.cr_default();
                 self.bank = [0, 1, 0, 1];
             }
+            Y8960 => {
+                self.cr_default();
+                self.bank = [0, 1, 2, 3];
+                self.y8_ram = false;
+            }
             _ => self.cr_default(),
         }
     }
@@ -771,6 +782,14 @@ impl Cart {
         for b in 0..8 {
             mem.slot_rd[s][q][b] = FF_BLOCK;
             mem.slot_wr[s][q][b] = DISCARD_BLOCK;
+        }
+        if self.mapper == Y8960 {
+            // 뱅크 0~31 = SRAM(32~62 는 0~30 의 거울), 63 = SCC 레지스터(메모리 없음). 쓰기는 매퍼가 직접 함
+            for w in 0..4 {
+                let b = self.bank[w];
+                mem.slot_rd[s][q][w + 2] = if b == crate::y8960::SCC_BANK { FF_BLOCK } else { self.first + u16::from(b & 31) };
+            }
+            return;
         }
         let id = self.id_block();
         let rd = |mem: &mut MemoryMap<'_>, b: usize, blk: u16| mem.slot_rd[s][q][b] = blk;
@@ -1072,6 +1091,7 @@ impl Cart {
         let w = usize::from(a >> 13).wrapping_sub(2); // 4000~BFFF 의 창 0~3
         match self.mapper {
             Plain | Mirrored | Multi30 | Hbi55 | Rs232 | Mmedia => {}
+            Y8960 => o.remap = self.y8_write(mem, a, v),
             MsxWrite => {
                 if (0x6000..0x8000).contains(&a) {
                     let i = usize::from((a >> 12) & 1) * 2;
@@ -1700,6 +1720,11 @@ impl Cart {
     /// Lode Runner 의 0000~3FFF 받기(슬롯 상관없음)는 기계가 따로.
     pub fn claims(&self, b: usize) -> (bool, bool) {
         use Mapper::*;
+        if self.mapper == Y8960 {
+            // 읽기: MMIO(7FE0h·7FE1h·7FFFh)가 있는 칸 3 과 SCC 창, 쓰기: 4000h~BFFFh
+            let win = (2..=5).contains(&b);
+            return (win && (b == 3 || self.bank[b - 2] == crate::y8960::SCC_BANK), win);
+        }
         let yam = self.mapper == Yamanooto && b == 3 && self.y_en & 1 != 0;
         let mfrp = self.mapper == MfrSccP && b == 7 && self.mp_cfg & 0x10 != 0;
         let sfg_rd = self.mapper == Sfg && b == usize::from(self.plain_base) + 1; // 레지스터 3FF0h~3FF7h 가 든 칸
@@ -1714,6 +1739,47 @@ impl Cart {
                 (2..=5).contains(&b) || matches!(self.mapper, FsCa1 | MatraInk | Ascii16X | Yamanooto | Neo8 | Neo16 | MfrSccP | FrScc)
             };
         (rd, wr)
+    }
+
+    /// Y8960 의 MMIO 창(7FE0h·7FE1h·7FF0h~7FFFh)이 열려 있는가: RAM 모드가 아니거나 BANK1 이 ROM 뱅크(0~15, 32~47)
+    pub fn y8_mio_open(&self) -> bool {
+        !self.y8_ram || self.bank[1] & 0x10 == 0
+    }
+
+    /// Y8960 의 SCC 레지스터 창 안이면 창 시작(9800h·7800h)부터의 자리
+    pub fn y8_scc_off(&self, a: u16) -> Option<u16> {
+        let w = usize::from(a >> 13).checked_sub(2).filter(|&w| w < 4)?;
+        (self.bank[w] == crate::y8960::SCC_BANK && a & 0x1800 == 0x1800 && (w == 2 || (w == 1 && self.y8_ram))).then_some(a & 0x7FF)
+    }
+
+    /// Y8960 의 뱅크·모드 레지스터와 RAM 쓰기. 창을 다시 맞춰야 하면 `true`
+    fn y8_write(&mut self, mem: &mut MemoryMap<'_>, a: u16, v: u8) -> bool {
+        let Some(w) = usize::from(a >> 13).checked_sub(2).filter(|&w| w < 4) else { return false };
+        if a & 0xF800 == 0x4800 {
+            // 4XFBh = 모드, 4XFCh~4XFFh = 뱅크 (RAM 모드에서만)
+            let lo = a & 0xFF;
+            if lo == 0xFB {
+                let changed = self.y8_ram != (v & 1 != 0);
+                self.y8_ram = v & 1 != 0;
+                return changed;
+            }
+            if lo >= 0xFC && self.y8_ram {
+                self.bank[usize::from(lo & 3)] = v & 63;
+                return true;
+            }
+        }
+        if !self.y8_ram {
+            if a & 0x1800 == 0x1000 {
+                self.bank[w] = v & 63; // 5000h·7000h·9000h·B000h (SCC 방식)
+                return true;
+            }
+            return false;
+        }
+        let b = self.bank[w];
+        if w != 0 && b & 0x10 != 0 && b != crate::y8960::SCC_BANK {
+            mem.block_mut(self.first + u16::from(b & 31))[usize::from(a & 0x1FFF)] = v;
+        }
+        false
     }
 
     /// 읽기 사슬 (9.0.23 `mr_yam` → `mr_scc` → `mr_mfrp`). 내 것이 아니면 `None`.
@@ -1756,6 +1822,9 @@ impl crate::state::Field for Cart {
         crate::st_fields!(v, self; bank, banks8, first, plain_base, size, slot, sub, internal, scc, sram_first, id_first, mix_first, sram_kb, sram_key, sram_on, scc_mode, mram_we, ese_we, xbank, flash, y_en, y_cfg, y_off, y_raw, y_fsm, ide_ctl, ide_hi, mp_cfg, mp_off, mp_sub, mp_bank, mp_sccb);
         if self.mapper == Mapper::Hbi55 {
             crate::st_fields!(v, self; ppi, hbi_sram, hbi_dirty);
+        }
+        if self.mapper == Mapper::Y8960 {
+            crate::st_fields!(v, self; y8_ram);
         }
         if self.mapper == Mapper::Rs232 {
             self.rs.st(v, "rs");

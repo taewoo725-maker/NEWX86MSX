@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-09
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! L3 소리 칩 코어 — 순수 계산 (구조조정 P2 에서 msx-core 에서 기계적으로 떼어 냄, 동작은 그대로).
 //!
 //! msx-core 는 이 모듈들을 같은 이름으로 다시 내보낸다(`msx_core::psg` 등 — 셸·다른 크레이트의 길은 그대로).
@@ -25,6 +25,7 @@ pub mod nuked_opll;
 pub mod opl;
 pub mod opl4;
 pub mod opll;
+pub mod opll_banks;
 pub mod psg;
 pub mod sincres;
 pub mod rateconv;

@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-03
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! 머신 편집기 자료 (9.0.23 `kernel/medit.c`·`medit.h` 이식): blueMSX `config.ini` 를 읽어 고치고 다시 쓴다. 모르는 구역·키는 그대로 보존한다.
 //!
 //! 편집하는 키: `[General]` Id·Manufacturer·Model·System·KeyLayout, `[CMOS]`, `[Video]`, `[Subslotted Slots]`, `[External Slots]`, `[FDC]` Count, `[CPU]` Z80 Frequency,
@@ -214,6 +214,7 @@ pub static TYPES: &[TypeInfo] = &[
     (87, "FMPAK", K::Win, 2, false),
     (88, "MSX-MIDI", K::Dev, 0, false),
     (78, "MSX Music", K::Win, 2, false),
+    (207, "HRA! Y8960", K::Win, 4, false),
     (50, "MSX Audio", K::Win, 2, false),
     (80, "Y8950", K::Dev, 0, false),
     (79, "Moonsound", K::DevFile, 0, false),

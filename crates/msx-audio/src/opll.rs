@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-07
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! YM2413 (OPLL) — emu2413 v1.5.9 이식 (MSX-MUSIC·FM-PAC 의 FM 음원).
 //!
 //! 원본: <https://github.com/digital-sound-antiques/emu2413> (Copyright (C) 2020 Mitsutaka Okazaki, MIT 라이선스 —
@@ -337,6 +337,11 @@ pub struct Opll {
     mix_out: i16,
     /// 속도 변환기 (출력 주파수가 clk/72 와 다를 때만)
     conv: Option<RateConv>,
+    /// Y8960 OPLL-EX: 채널마다 고른 음색 뱅크 (0 = 보통 YM2413, 1~3 = [`crate::opll_banks::BANKS`]). 보통 기계에서는 늘 0.
+    /// 상태에는 안 적음 — 가진 쪽(Y8960)이 적어 두고 [`Opll::set_bank`] 로 다시 넣는다
+    bank: [u8; 9],
+    /// 뱅크 음색을 푼 칸 (슬롯마다 하나 — `slot.patch` 가 39 이상이면 여기)
+    bank_patch: [Patch; 18],
 }
 
 fn default_patches() -> [Patch; 39] {
@@ -376,6 +381,8 @@ impl Opll {
             ch_out: [0; 14],
             mix_out: 0,
             conv: None,
+            bank: [0; 9],
+            bank_patch: [Patch::default(); 18],
         };
         o.reset();
         o.patch = default_patches(); // OPLL_resetPatch(0)
@@ -389,6 +396,7 @@ impl Opll {
         self.am_phase = 0;
         self.noise = 1;
         self.mask = 0;
+        self.bank = [0; 9];
         self.rhythm_mode = false;
         self.slot_key_status = 0;
         self.eg_counter = 0;
@@ -419,7 +427,7 @@ impl Opll {
         if s.typ & 1 == 0 && !s.key_flag {
             return 0;
         }
-        let p = &self.patch[s.patch];
+        let p = self.pat(s.patch);
         match s.eg_state {
             ATTACK => p.ar,
             DECAY => p.dr,
@@ -442,7 +450,7 @@ impl Opll {
 
     fn commit_slot_update(&mut self, i: usize) {
         let req = self.slot[i].update_requests;
-        let p = self.patch[self.slot[i].patch];
+        let p = *self.pat(self.slot[i].patch);
         if req & UPDATE_WS != 0 {
             self.slot[i].half_wave = p.ws != 0;
         }
@@ -531,10 +539,45 @@ impl Opll {
 
     fn set_patch(&mut self, ch: usize, num: usize) {
         self.patch_number[ch] = num as i32;
-        self.slot[ch * 2].patch = num * 2;
-        self.slot[ch * 2 + 1].patch = num * 2 + 1;
+        let bank = usize::from(self.bank[ch]);
+        if bank != 0 && (1..=15).contains(&num) {
+            // 뱅크 음색 (사용자 음색 0 번과 리듬 음색 16~18 은 뱅크와 상관없음)
+            let (m, c) = dump_to_patch(&crate::opll_banks::BANKS[bank - 1][num - 1]);
+            self.bank_patch[ch * 2] = m;
+            self.bank_patch[ch * 2 + 1] = c;
+            self.slot[ch * 2].patch = self.patch.len() + ch * 2;
+            self.slot[ch * 2 + 1].patch = self.patch.len() + ch * 2 + 1;
+        } else {
+            self.slot[ch * 2].patch = num * 2;
+            self.slot[ch * 2 + 1].patch = num * 2 + 1;
+        }
         self.request_update(ch * 2, UPDATE_ALL);
         self.request_update(ch * 2 + 1, UPDATE_ALL);
+    }
+
+    /// 슬롯 음색 (39 이상 = 뱅크 음색 칸)
+    #[inline(always)]
+    fn pat(&self, i: usize) -> &Patch {
+        match self.patch.get(i) {
+            Some(p) => p,
+            None => &self.bank_patch[i - self.patch.len()],
+        }
+    }
+
+    /// Y8960 OPLL-EX 의 채널 음색 뱅크(0~3)를 바꾼다. 그 채널의 지금 음색 번호를 새 뱅크에서 다시 고른다
+    pub fn set_bank(&mut self, ch: usize, bank: u8) {
+        if ch >= 9 {
+            return;
+        }
+        self.bank[ch] = bank & 3;
+        // 리듬 모드의 7~9 번 채널은 리듬 음색(16~18)이라 그대로
+        let num = usize::try_from(self.patch_number[ch]).unwrap_or(0);
+        self.set_patch(ch, num);
+    }
+
+    /// 마지막 표본의 채널별 값 (0~8 선율, 9 BD, 10 HH, 11 SD, 12 TOM, 13 CYM) — 채널마다 좌우를 두는 Y8960 이 씀
+    pub fn ch_out(&self) -> &[i16; 14] {
+        &self.ch_out
     }
 
     fn set_sus_flag(&mut self, ch: usize, flag: bool) {
@@ -634,7 +677,7 @@ impl Opll {
     }
 
     fn calc_phase(&mut self, i: usize, pm_phase: i32, reset: bool) {
-        let p = self.patch[self.slot[i].patch];
+        let p = *self.pat(self.slot[i].patch);
         let s = &mut self.slot[i];
         let pm = if p.pm != 0 { i32::from(PM_TABLE[usize::from((s.fnum >> 6) & 7)][((pm_phase >> 10) & 7) as usize]) } else { 0 };
         if reset {
@@ -676,7 +719,7 @@ impl Opll {
     }
 
     fn start_envelope(&mut self, i: usize) {
-        let p = self.patch[self.slot[i].patch];
+        let p = *self.pat(self.slot[i].patch);
         if 15.min(p.ar + (self.slot[i].rks >> 2)) == 15 {
             self.slot[i].eg_state = DECAY;
             self.slot[i].eg_out = 0;
@@ -725,7 +768,7 @@ impl Opll {
                 }
             }
             DECAY => {
-                let sl = self.patch[self.slot[i].patch].sl;
+                let sl = self.pat(self.slot[i].patch).sl;
                 if (self.slot[i].eg_out >> 3) == sl {
                     self.slot[i].eg_state = SUSTAIN;
                     self.request_update(i, UPDATE_EG);
@@ -770,7 +813,7 @@ impl Opll {
 
     fn calc_slot_car(&mut self, ch: usize, fm: i16) -> i16 {
         let i = ch * 2 + 1;
-        let am = if self.patch[self.slot[i].patch].am != 0 { i16::from(self.lfo_am) } else { 0 };
+        let am = if self.pat(self.slot[i].patch).am != 0 { i16::from(self.lfo_am) } else { 0 };
         let idx = self.slot[i].pg_out.wrapping_add((2 * (i32::from(fm) >> 1)) as u32);
         let v = self.to_linear(self.wave(i, idx), i, am);
         self.slot[i].output[1] = self.slot[i].output[0];
@@ -780,7 +823,7 @@ impl Opll {
 
     fn calc_slot_mod(&mut self, ch: usize) -> i16 {
         let i = ch * 2;
-        let p = self.patch[self.slot[i].patch];
+        let p = *self.pat(self.slot[i].patch);
         let fm = if p.fb > 0 { ((self.slot[i].output[1] + self.slot[i].output[0]) >> (9 - p.fb)) as i16 } else { 0 };
         let am = if p.am != 0 { i16::from(self.lfo_am) } else { 0 };
         let idx = self.slot[i].pg_out.wrapping_add(i32::from(fm) as u32);

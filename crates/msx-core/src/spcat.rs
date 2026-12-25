@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-20
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! 특수 카트리지(외부장치) 목록 표 — "카트리지 슬롯 n ▶ 특수 카트리지 삽입" 메뉴에 나오는 RAM·MegaRAM·FM-PAC·PAC·SCC·IDE·SCSI·MFR·플래시 … 고르는 길
 //! (9.0.23 `src/spcat.c`·`spcat.h` — 표 원문은 `tools\spcat_ref\make_spcat_ref.sh` 가 C 에서 뽑아 낸다).
 //!
@@ -81,6 +81,10 @@ pub const SPK_MMEDIA: u8 = 33;
 pub const SPK_DUALPSG: u8 = 35;
 pub const SPK_MAKOTO: u8 = 36;
 pub const SPK_NOT_YET: u8 = 37;
+/// HRA! Y8960 사운드 카트리지 (9.0.23 에 없던 것). 종류 78 = 설정 값 178
+pub const SPK_Y8960: u8 = 38;
+/// Y8960 의 종류 번호
+pub const Y8960_KIND: i16 = 78;
 pub const SPG_ROOT: u8 = 0;
 pub const SPG_ESESCC: u8 = 1;
 pub const SPG_IDE: u8 = 2;
@@ -125,7 +129,7 @@ pub const GROUPS: [SpGroup; 20] = [
     SpGroup { id: SPG_VIDEO, parent: SPG_ROOT, name: "Video", pos: 40, sep_after: false },
     SpGroup { id: SPG_IFACE, parent: SPG_ROOT, name: "Interface", pos: 50, sep_after: true },
 ];
-pub const CATALOG: [SpCart; 77] = [
+pub const CATALOG: [SpCart; 78] = [
     SpCart { kind: 75, group: SPG_AUDIO, pos: 0, sep_after: false, name: "Dual MSX PSG", how: SPK_DUALPSG, arg: 0, files: "", romtypes: "" },
     SpCart { kind: 76, group: SPG_AUDIO, pos: 14, sep_after: false, name: "SuperSoniqs Makoto (YM2608)", how: SPK_MAKOTO, arg: 0, files: "", romtypes: "" },
     SpCart { kind: 14, group: SPG_AUDIO, pos: 1, sep_after: true, name: "Joyrex PSG", how: SPK_JOYREX, arg: 0, files: "", romtypes: "" },
@@ -141,6 +145,7 @@ pub const CATALOG: [SpCart; 77] = [
     SpCart { kind: 4, group: SPG_ROOT, pos: 61, sep_after: false, name: "MSX-DOS2", how: SPK_DOS2, arg: 0, files: "Shared Roms\\MSXDOS2.ROM|Shared Roms\\MSXDOS22.ROM|Shared Roms\\MSXDOS21.ROM|Shared Roms\\DOS22ASCII.ROM|Shared Roms\\ascii_msxdos22.rom|MSX2 - MSX-DOS2\\MSXDOS22.ROM|MSX2+ - MSX-DOS2\\MSXDOS22.ROM", romtypes: "MSXDOS2" },
     SpCart { kind: 58, group: SPG_VIDEO, pos: 1, sep_after: false, name: "Sunrise GFX9000 (V9990)", how: SPK_V9990, arg: 0, files: "", romtypes: "" },
     SpCart { kind: VIDEO9000_KIND, group: SPG_VIDEO, pos: 2, sep_after: false, name: "Sunrise Video9000 (V9990)", how: SPK_V9990, arg: 0, files: "", romtypes: "" },
+    SpCart { kind: Y8960_KIND, group: SPG_AUDIO, pos: 15, sep_after: false, name: "HRA! Y8960", how: SPK_Y8960, arg: 0, files: "Shared Roms\\y8960bas.rom|Shared Roms\\Y8960BAS.ROM", romtypes: "" },
     SpCart { kind: 42, group: SPG_ESESCC, pos: 0, sep_after: false, name: "Ese-SCC 128 KB", how: SPK_ESESCC, arg: 128, files: "", romtypes: "" },
     SpCart { kind: 43, group: SPG_ESESCC, pos: 1, sep_after: false, name: "Ese-SCC 256 KB", how: SPK_ESESCC, arg: 256, files: "", romtypes: "" },
     SpCart { kind: 44, group: SPG_ESESCC, pos: 2, sep_after: false, name: "Ese-SCC 512 KB", how: SPK_ESESCC, arg: 512, files: "", romtypes: "" },

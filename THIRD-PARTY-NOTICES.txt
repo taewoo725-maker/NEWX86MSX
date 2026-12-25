@@ -352,8 +352,9 @@ Each external project is therefore classified as follows.
     forbids use in vehicles, medical devices, military and other life-critical
     applications (a field-of-use restriction that the GPL does not allow to be
     added). The fork is derived from openMSX (see 6.2) and contains OPLL tone
-    data under CC BY-SA. No source, FPGA code or data from either is used.
-    The hardware is still under development.
+    data under CC BY-SA. No source, FPGA code or data from either is copied.
+    The hardware is still under development. (X86MSX R added its own Y8960
+    implementation from the public manual on 2026-12-25 - see 7.7.)
 
 6.5 SuperSoniqs Makoto (YM2608 / OPNA sound cartridge, ports 14h-17h)
     No vendor source, schematic or firmware is used. Since 8.7.28 the cartridge
@@ -585,3 +586,13 @@ GNU GPL v3 or later under which X86MSX R is distributed.
 
   * ALC298 speaker amp register values (rust/crates/hal/src/hda_amp.rs)
     from the Linux kernel, sound/hda/codecs/realtek/alc269.c   GPL-2.0-or-later
+
+7.7 Y8960 sound cartridge (added 2026-12-25).
+
+  * Specification: Y8960 Cartridge by HRA! (https://github.com/hra1129/Y8960_Cartridge),
+    public manual and register descriptions. No RTL or emulator source code was
+    copied or translated. The extended BASIC ROM is NOT included.
+  * OPLL-X / OPLL-P / VRC7 instrument tables (rust/crates/msx-audio/src/opll_banks.rs),
+    from "Copyright-free OPLL(x) ROM patches", David Viens and Hubert Lamontagne
+    https://github.com/plgDavid/misc/wiki/Copyright-free-OPLL(x)-ROM-patches
+    License: CC BY-SA (the page states no version number).

@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-23
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! X86MSX R 새 껍데기 — UEFI 앱 `x86msx-r` (S1a: 화면).
 //!
 //! 9.0.23 `uefi/main.c` `efi_main` 과 같은 순서: 감시 타이머 끔 → TSC 보정 → 기종 롬 읽기(부팅 볼륨
@@ -14823,6 +14823,8 @@ impl App<'_> {
                             "DISK"
                         } else if r.kind == RegionType::Pac {
                             "PAC (SRAM)"
+                        } else if r.kind == RegionType::Y8960 {
+                            "Y8960"
                         } else {
                             "ROM"
                         };
@@ -17187,7 +17189,7 @@ fn boot_special_carts<'a>(
                 }
                 let mut rom_buf = None;
                 let mut rom_n = 0usize;
-                if shell::cartctl::needs_rom(sp) {
+                if shell::cartctl::reads_rom(sp) {
                     rom_buf = hal::uefi::alloc_pages(t, msx::ROM_MAX, false);
                     if let Some(b) = rom_buf.as_deref_mut() {
                         for cand in shell::cartctl::rom_candidates(sp) {
@@ -18475,6 +18477,10 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
         ini.sprite_nolimit == Some(true),
     );
     boot_dev_audio(t, &mut m, &spec, &ini, music, &mut moon_rom);
+    // 기종에 붙박인 Y8960 (FPGA MSX turbo R): 칩 메모리를 잡아 끼움 — 못 잡으면 본체 MSX-MUSIC 이 그대로 냄
+    if msx::has_builtin_y8960(&m.dev) && extdev::enable_y8960(t, &mut m).is_err() {
+        say(t, format_args!("Y8960: cannot allocate memory\n"));
+    }
     boot_dev_cart_a(&mut m, t, &mut cur, cart, cart_buf);
     boot_dev_video(t, &mut m, &mut scr, &mut mixer, fm_towns, gfx9000);
     boot_dev_slot_a(
@@ -20655,7 +20661,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                     let (mut file_n, mut moon_rom) = (0usize, None);
                     if let Some(sp) = sp_now {
                         let wave = extdev::moon_missing(&app.m, sp);
-                        let file = shell::cartctl::needs_rom(sp)
+                        let file = shell::cartctl::reads_rom(sp)
                             || sp.how == msx_core::spcat::SPK_MMEDIA;
                         if (file || wave) && rt_bufs.is_none() {
                             rt_bufs = hal::uefi::alloc_pages(t, msx::ROM_MAX, false)
@@ -20712,7 +20718,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                                 rt_bufs = hal::uefi::alloc_pages(t, msx::ROM_MAX, false)
                                     .zip(hal::uefi::alloc_pages(t, io_boot::CH, false));
                             }
-                            let mut rom_n = if shell::cartctl::needs_rom(sp) {
+                            let mut rom_n = if shell::cartctl::reads_rom(sp) {
                                 file_n
                             } else {
                                 0

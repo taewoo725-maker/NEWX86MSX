@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-11-28
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! AY-3-8910 PSG — 9.0.23 `src/psg.c` 와 같은 합성 (S1c).
 //!
 //! PSG 클럭 = CPU / 2, 내부 카운터는 CPU 16 T 마다 1 틱. 출력은 48 kHz 모노 16비트: 틱마다 레벨을 계산해
@@ -204,6 +204,26 @@ impl Psg {
             self.acc_n = 0;
             self.next_sample_fp += T_PER_SAMPLE_FP;
         }
+    }
+
+    /// 채널을 따로 뽑는 길 (Y8960 의 SSG — 채널마다 게인·좌우): `ticks` 틱(CPU 16 T)만큼 돌리고 채널별 평균값(0~7000)을 낸다.
+    /// 시각(`next_tick`)·샘플 버퍼는 안 건드리므로 부르는 쪽이 시간을 센다. `ticks` 는 1 이상
+    pub fn split_sample(&mut self, ticks: u32) -> [i32; 3] {
+        let mut acc = [0i32; 3];
+        for _ in 0..ticks {
+            self.tick();
+            let mix = self.reg[7];
+            let env = ((self.env_step ^ self.env_attack) & 0x0F) as usize;
+            for (c, a) in acc.iter_mut().enumerate() {
+                let tone_on = (mix >> c) & 1 != 0 || self.tone_out[c] != 0;
+                let noise_on = (mix >> (c + 3)) & 1 != 0 || self.noise_out != 0;
+                if tone_on && noise_on {
+                    let v = self.reg[8 + c];
+                    *a += VOL_TABLE[if v & 0x10 != 0 { env } else { usize::from(v & 0x0F) }];
+                }
+            }
+        }
+        acc.map(|a| a / ticks.max(1) as i32)
     }
 
     /// 9.0.23 `psg_write`

@@ -456,6 +456,8 @@ pub struct Ext<'a> {
     pub msx_audio: [MsxAudio<'a>; MSX_AUDIO_MAX],
     /// MoonSound(OPL4)
     pub moon: Moon<'a>,
+    /// HRA! Y8960 카트리지(한 장)의 칩들 — 껍데기가 메모리를 잡아 끼움 ([`enable_y8960`]). 소리는 카트리지가 꽂혀 있을 때만
+    pub y8960: Option<crate::y8960::Y8960<'a>>,
     /// Makoto 카트리지(SuperSoniqs YM2608, 특수 카트리지): 칩·칩 바깥·롬·램·48 kHz 칸 버퍼를 한 객체로 ([`Makoto`], 2026-11-28 카트리지마다 독립)
     pub makoto: Makoto<'a>,
     /// MSX-MUSIC(YM2413)
@@ -564,6 +566,8 @@ pub struct Sound {
     pub vol_dual: u8,
     /// FM Towns 음량 (믹서 기본 100)
     pub vol_fmt: u8,
+    /// Y8960 카트리지 음량 (믹서 기본 100)
+    pub vol_y8960: u8,
     /// X86 Multimedia 소리 음량 (믹서 기본 100)
     pub vol_mmx: u8,
     /// 이번 프레임 소리 (48 kHz 모노, 섞은 결과)
@@ -2824,6 +2828,8 @@ pub enum Ch {
     Mmx,
     /// FM Towns 음원 (YM2612 + RF5C68, 9.0.23 `MSX_CH_FMT`)
     Fmt,
+    /// HRA! Y8960 카트리지 — 안의 음원 모두(카트리지의 믹서가 좌우·음량을 정함)
+    Y8960,
     /// 소프트웨어 MIDI 음원(GM FM 방식, 9.0.23 `MSX_CH_MIDI`)
     Midi,
     Key,
@@ -2858,8 +2864,8 @@ impl core::fmt::Debug for Meters {
 }
 
 impl Ch {
-    pub const N: usize = 17;
-    pub const ALL: [Ch; Ch::N] = [Ch::Psg, Ch::Scc, Ch::Mm, Ch::Pcm, Ch::Ma, Ch::Ma2, Ch::Ms, Ch::Mk, Ch::Sfg, Ch::Yamanooto, Ch::Mfr, Ch::Joyrex, Ch::Dual, Ch::Mmx, Ch::Fmt, Ch::Midi, Ch::Key];
+    pub const N: usize = 18;
+    pub const ALL: [Ch; Ch::N] = [Ch::Psg, Ch::Scc, Ch::Mm, Ch::Pcm, Ch::Ma, Ch::Ma2, Ch::Ms, Ch::Mk, Ch::Sfg, Ch::Yamanooto, Ch::Mfr, Ch::Joyrex, Ch::Dual, Ch::Mmx, Ch::Fmt, Ch::Y8960, Ch::Midi, Ch::Key];
 
     /// 믹서에서 좌우 팬을 쓸 수 있는 채널인가 (9.0.23 `msx_ch_info[].pan_ok` — 키 클릭 KBD 만 안 됨)
     pub const fn pan_ok(self) -> bool {
@@ -2884,6 +2890,7 @@ impl Ch {
             Ch::Dual => "DUALPSG",
             Ch::Mmx => "MMX",
             Ch::Fmt => "FMTOWNS",
+            Ch::Y8960 => "Y8960",
             Ch::Midi => "MIDI",
             Ch::Key => "KBD",
         }
@@ -2907,6 +2914,7 @@ impl Ch {
             Ch::Dual => "Dual MSX PSG (AY-3-8910/YM2149)",
             Ch::Mmx => "X86 Multimedia (MP3/MP4 sound)",
             Ch::Fmt => "FM Towns (YM2612 + RF5C68)",
+            Ch::Y8960 => "Y8960 (SSG/OPLL/OPL2/OPM/SCC)",
             Ch::Midi => "MIDI (software GM synth)",
             Ch::Key => "KBD (Key Click)",
         }
@@ -2978,6 +2986,7 @@ impl<'a, O: IoObserver> Msx<'a, O> {
             Ch::Dual => self.dual_on(),
             Ch::Mmx => self.mmedia_on(),
             Ch::Fmt => self.ext.fmd.is_some(),
+            Ch::Y8960 => self.y8960_on(),
             Ch::Midi => self.ext.synth.gm.is_some() || self.ext.synth.mt32.is_some() || self.ext.synth.sc55.is_some() || self.ext.synth.away,
         }
     }
@@ -3006,6 +3015,7 @@ impl<'a, O: IoObserver> Msx<'a, O> {
             Ch::Dual => &mut self.sound.vol_dual,
             Ch::Mmx => &mut self.sound.vol_mmx,
             Ch::Fmt => &mut self.sound.vol_fmt,
+            Ch::Y8960 => &mut self.sound.vol_y8960,
             Ch::Midi => &mut self.sound.vol_midi,
             Ch::Key => &mut self.sound.vol_key,
         } = v;
@@ -3051,6 +3061,7 @@ impl<'a, O: IoObserver> Msx<'a, O> {
                 vol_midi: 100,
                 vol_dual: 100,
                 vol_fmt: 100,
+                vol_y8960: 100,
                 vol_mmx: 100,
                 audio: [0; FRAME_MAX],
                 out_l: [0; FRAME_MAX],
@@ -3147,6 +3158,7 @@ impl<'a, O: IoObserver> Msx<'a, O> {
                 dual: DualPsg::new(),
                 msx_audio: [MsxAudio::new(), MsxAudio::new()],
                 moon: Moon::new(),
+                y8960: None,
                 makoto: Makoto::new(),
                 music: MsxMusic {
                     opll_dev: false,
@@ -3263,6 +3275,9 @@ impl<'a, O: IoObserver> Msx<'a, O> {
         }
         if self.makoto_on() {
             self.ext.makoto.reset(); // 9.0.23 msx_reset: ym2608_reset + mk_time_reset
+        }
+        if let Some(y) = self.ext.y8960.as_mut() {
+            y.reset(now); // I/O 는 다시 꺼짐. SRAM·ADPCM 메모리는 그대로
         }
         if let Some(d) = self.ext.fmd.as_deref_mut() {
             d.reset(); // 9.0.23 msx_reset: 리셋하면 FM Towns 칩도 처음 상태로
@@ -3458,6 +3473,9 @@ impl<'a, O: IoObserver> Msx<'a, O> {
     /// 상태를 불러온 뒤 (`state::load_machine` 끝): 9.0.23 은 저장 상태에 호스트 함수 주소·진행 중 명령이 들어 있어 불러온 뒤 `netcard_reset` + 호스트를 다시 붙인다
     /// (`msx_state_load`). 호스트는 `net_host` 가 그대로 가지고 있다. IRQ 선은 다음 `sync_int` 때 맞는다 (9.0.23 도 같음).
     pub(crate) fn state_fixup(&mut self) {
+        if let Some(y) = self.ext.y8960.as_mut() {
+            y.fixup();
+        }
         self.ext.net.card.reset();
         self.net_default_on(); // (불러온 슬롯 표는 꺼진 카트리지도 보이게 해 두었으므로 부른 쪽이 이어서 [`net_reapply`] 로 다시 숨김)
         self.update_net();
@@ -3802,6 +3820,11 @@ impl<'a, O: IoObserver> Msx<'a, O> {
         self.ext.moon.ms_buf_l[self.ext.moon.ms_pos] = l.clamp(-32768, 32767) as i16;
         self.ext.moon.ms_buf_r[self.ext.moon.ms_pos] = r.clamp(-32768, 32767) as i16;
         self.ext.moon.ms_pos += 1;
+    }
+
+    /// Y8960 카트리지가 꽂혀 있고 칩이 끼워져 있는가
+    pub fn y8960_on(&self) -> bool {
+        self.ext.y8960.is_some() && self.cart_of(Mapper::Y8960).is_some()
     }
 
     /// Makoto 가 켜져 있는가: `enable_makoto` 로 켰고 ADPCM-B 램이 끼워져 있다 (9.0.23 `mk.on`)
@@ -4275,11 +4298,21 @@ impl<'a, O: IoObserver> Msx<'a, O> {
         }
     }
 
+    /// 기종 내장 Y8960 이 켜져 있는가
+    fn y8960_builtin(&self) -> bool {
+        self.ext.y8960.as_ref().is_some_and(|y| y.core.builtin)
+    }
+
+    /// 본체 OPLL 칩이 도는가: MSX-MUSIC 이 있어도 내장 Y8960 의 OPLL-EX 가 대신하면 아님 (FM-PAC 카트리지의 칩은 이것)
+    fn main_opll_on(&self) -> bool {
+        self.opll_on() && !(self.y8960_builtin() && self.cart_of(Mapper::FmPac).is_none())
+    }
+
     fn opll_write(&mut self, port: u32, v: u8) {
         if self.sound.gate.muted(Ch::Mm) && self.opll_on() {
             self.sound.gate.watch(Ch::Mm, port as u8, v); // FM-PAC 메모리 쓰기 길
         }
-        if self.opll_on() {
+        if self.main_opll_on() {
             self.ext.music.opll.write_io(port, v);
             self.ext.music.alt.write_io(port, v);
             self.ext.music.opll_quiet = 0;
@@ -5190,6 +5223,29 @@ impl<'a, O: IoObserver> Msx<'a, O> {
                     }
                 }
             }
+            // Y8960: 카트리지 안에서 좌우·그룹·마스터 음량까지 섞은 것에 믹서 채널 음량만
+            if self.y8960_on() {
+                let v = i32::from(self.sound.vol_y8960);
+                // 내장판의 OPLL-EX = 이 기종의 MSX-MUSIC: 그 칸의 끄기·음량·좌우를 따름
+                let mus = if self.ext.music.force == 1 { 0 } else { i32::from(self.sound.vol_mm) };
+                if let Some(y) = self.ext.y8960.as_mut() {
+                    let k = y.frame_end();
+                    if y.core.builtin && mus > 0 && k > 0 {
+                        for i in 0..n {
+                            let at = i.min(k - 1);
+                            let (l, r) = (y.core.mus_l[at] * mus / 100, y.core.mus_r[at] * mus / 100);
+                            add_stereo!(i, (l + r) / 2, l, r, Ch::Mm);
+                        }
+                    }
+                    if v > 0 && k > 0 {
+                        for i in 0..n {
+                            let at = i.min(k - 1);
+                            let (l, r) = (y.core.out_l[at] * v / 100, y.core.out_r[at] * v / 100);
+                            add_stereo!(i, (l + r) / 2, l, r, Ch::Y8960);
+                        }
+                    }
+                }
+            }
             // SFG(YM64): 55,930 Hz → 48 kHz 선형 보간, 좌우는 RL 비트 (합은 좌우 평균)
             // SFG 카트리지마다 자기 칩을 돌려 OPP 채널에 더함 (2026-11-28 카트리지마다 독립 — 하나면 9.0.23 과 같음)
             let vs = i32::from(self.sound.vol_sfg);
@@ -5348,7 +5404,7 @@ impl<'a, O: IoObserver> Msx<'a, O> {
                 a.opl_pos = 0;
             }
             // MSX-MUSIC: 49,716 Hz → 48 kHz (정수 누산 + 앞뒤 표본 선형 보간, 오래 무음이면 계산 생략 — 9.0.23 4.0.14)
-            if self.opll_on() && self.sound.vol_mm > 0 {
+            if self.main_opll_on() && self.sound.vol_mm > 0 {
                 for i in 0..n {
                     self.ext.music.opll_acc += 3_579_545 / 72;
                     while self.ext.music.opll_acc >= 48_000 {
@@ -5982,6 +6038,9 @@ impl<O: IoObserver> Devices for Msx<'_, O> {
                 }
                 0xA1 => {
                     self.yam_echo_out(c.now, p, v);
+                    if self.ext.y8960.as_ref().is_some_and(|y| y.core.psg_high()) {
+                        return true; // 내장 Y8960 의 SSG2·게인·팬 (10h 이상) — 본체 PSG 것이 아님
+                    }
                     self.sound.psg.sync(c.now);
                     if self.sound.psg.sel == 15 && self.io.mouse_port >= 0 {
                         self.mouse_pin_changed(c.now, v);
@@ -6206,6 +6265,31 @@ impl<O: IoObserver> Devices for Msx<'_, O> {
         self.obs.io(write, port, v, now);
     }
 
+    #[inline(always)]
+    fn io_snooping(&self) -> bool {
+        // 카트리지 한 장 찾기는 싸지만, 장치가 없는 기계는 그것도 안 함
+        self.ext.y8960.is_some() && self.y8960_on()
+    }
+    fn io_snoop_write(&mut self, c: &mut Ctx<'_, '_>, port: Port, v: u8) {
+        if port.low() & 0xFE == 0x7C {
+            let fmpac = self.cart_of(Mapper::FmPac).is_some();
+            if let Some(y) = self.ext.y8960.as_mut() {
+                y.core.fmpac = fmpac;
+            }
+        }
+        if let Some(y) = self.ext.y8960.as_mut()
+            && y.io_write(c.now, port.low(), v)
+        {
+            c.irq.set(IrqLine::Y8960, y.irq());
+        }
+    }
+    fn io_snoop_read(&mut self, c: &mut Ctx<'_, '_>, port: Port) -> Option<u8> {
+        let y = self.ext.y8960.as_mut()?;
+        let v = y.io_read(c.now, port.low())?;
+        c.irq.set(IrqLine::Y8960, y.irq());
+        Some(v)
+    }
+
     /// 9.0.23 `memdev.inc`: 읽기 사슬(Yamanooto 레지스터·SCC 창·MFR SCC+ FFFFh) · 쓰기 사슬(Lode Runner 0000~3FFF — 슬롯 상관없음,
     /// 매퍼 레지스터 `mc_hook`)
     fn mem_claims(&self, block: usize, ps: usize, ss: usize) -> Claims {
@@ -6237,6 +6321,18 @@ impl<O: IoObserver> Devices for Msx<'_, O> {
             }
         }
         let n = self.cart_in(ps, ss)?;
+        if let Some(cart) = self.slots.carts[n].as_ref()
+            && cart.mapper == Mapper::Y8960
+        {
+            let y = self.ext.y8960.as_mut()?;
+            if let Some(off) = cart.y8_scc_off(a) {
+                return Some(y.scc_read(off));
+            }
+            if a & 0xFFE0 == 0x7FE0 && cart.y8_mio_open() {
+                return y.mmio_read(c.now, a);
+            }
+            return None;
+        }
         if let Some(cart) = self.slots.carts[n].as_ref()
             && cart.mapper == Mapper::Sfg
             && usize::from(a >> 13) == usize::from(cart.plain_base) + 1
@@ -6298,6 +6394,20 @@ impl<O: IoObserver> Devices for Msx<'_, O> {
             return true;
         }
         if let Some(cart) = self.slots.carts[n].as_ref()
+            && cart.mapper == Mapper::Y8960
+            && let Some(y) = self.ext.y8960.as_mut()
+        {
+            if (matches!(a, 0x7FE0 | 0x7FE1) || a & 0xFFF0 == 0x7FF0) && cart.y8_mio_open() {
+                y.mmio_write(c.now, a, v);
+                c.irq.set(IrqLine::Y8960, y.irq());
+                return true;
+            }
+            if let Some(off) = cart.y8_scc_off(a) {
+                y.scc_write(c.now, off, v);
+                return true;
+            }
+        }
+        if let Some(cart) = self.slots.carts[n].as_ref()
             && cart.mapper == Mapper::Sfg
         {
             // 롬 0x3FF0~0x3FF7 (9.0.23 cw_sfg: 카트리지 안 오프셋)
@@ -6337,6 +6447,12 @@ impl<O: IoObserver> Devices for Msx<'_, O> {
         if self.makoto_on() && self.ext.makoto.timer_load_bits() != 0 {
             self.mk_sync(c.now); // Makoto 타이머가 돌면 줄마다 IRQ 확인 (sync_int 는 호출 쪽이 이어서 함)
             c.irq.set(IrqLine::Makoto, self.ext.makoto.irq());
+        }
+        if self.y8960_on()
+            && let Some(y) = self.ext.y8960.as_mut()
+        {
+            y.line(c.now); // MSX-TIMER·OPL2·OPM 타이머
+            c.irq.set(IrqLine::Y8960, y.irq());
         }
         if self.io.midi.needs_tick() {
             self.io.midi.tick(c.now.get()); // MSX-MIDI: 타이머 올라감·받은 바이트 (sync_int 는 호출 쪽이 이어서 함)
@@ -6383,6 +6499,9 @@ impl<O: IoObserver> Devices for Msx<'_, O> {
             c.psg.buf_n = 0; // 카트리지 안 PSG (PSG 가 없는 카트리지는 늘 0)
         }
         self.ext.joyrex.sn.buf_n = 0;
+        if let Some(y) = self.ext.y8960.as_mut() {
+            y.frame_start();
+        }
         self.frame_start = c.now;
         // 9.0.23 `vhd_frame` → `vhd_del_watch`: 가상 하드의 드라이브 표를 만들기 전까지 Del 을 누른 적을 매 프레임 기억.
         // 표를 만드는 한 순간(리셋 약 6 초 뒤)에만 보면 그때 떼어 있던 Del 은 놓친다
@@ -6430,6 +6549,11 @@ impl<O: IoObserver> Devices for Msx<'_, O> {
     fn frame_end(&mut self, c: &mut Ctx<'_, '_>) {
         // 9.0.23 msx_run_frame_inner 끝 psg_sync → msx_run_frame 의 섞기
         self.sound.psg.sync(c.now);
+        if self.y8960_on()
+            && let Some(y) = self.ext.y8960.as_mut()
+        {
+            y.render(c.now);
+        }
         self.io.midi.frame_end(); // 진단: 큐를 비우기 전에 잼
         self.io.tape.frame_end();
         if let Some(f) = self.ext.fork.0 {
@@ -6447,6 +6571,7 @@ impl<O: IoObserver> Devices for Msx<'_, O> {
         irq.set(IrqLine::Opl4, self.ms_on() && self.ext.moon.opl4.irq()); // 3.4.4: MoonSound FM 타이머 IRQ
         irq.set(IrqLine::Makoto, self.makoto_on() && self.ext.makoto.irq()); // 8.7.28: Makoto (YM2608) 타이머 IRQ
         irq.set(IrqLine::Midi, self.io.midi.irq()); // 3.4.4: MSX-MIDI 타이머·받기 IRQ
+        irq.set(IrqLine::Y8960, self.y8960_on() && self.ext.y8960.as_ref().is_some_and(|y| y.irq()));
         irq.set(IrqLine::Net, self.ext.net.card.irq_line()); // 5.0.57: 네트워크 카트리지 (IRQ 깃발·마스크)
         irq.set(IrqLine::Rs232, self.rs232().is_some_and(|r| r.irq())); // 5.2.48: RS-232C 카트리지 (8251 RxRDY·8253 타이머)
         let sfg = self.sfg_on();
@@ -6580,7 +6705,7 @@ impl<'p> Spec<'p> {
         while i < prof.n_regions {
             let r = prof.regions[i];
             let needs = !matches!(r.kind, RegionType::Ram | RegionType::RamMapper | RegionType::Pac)
-                && !(r.kind == RegionType::Cart && r.file.is_empty());
+                && !(matches!(r.kind, RegionType::Cart | RegionType::Y8960) && r.file.is_empty());
             if !needs {
                 i += 1;
                 continue;
@@ -6601,6 +6726,11 @@ impl<'p> Spec<'p> {
                     if n_missing < 4 {
                         missing[n_missing] = basename(r.file);
                         n_missing += 1;
+                    }
+                    // 내장 Y8960 은 확장 BASIC 롬이 없어도 칩은 있음
+                    if r.kind == RegionType::Y8960 {
+                        i += 1;
+                        continue;
                     }
                     prof.regions.copy_within(i + 1..prof.n_regions, i);
                     roms.copy_within(i + 1..prof.n_regions, i);
@@ -6742,6 +6872,15 @@ impl<'p> Spec<'p> {
                     rom_regions[n_rom] = (i, b);
                     n_rom += 1;
                     place[i] = Place::Jisyo(0, b);
+                }
+                RegionType::Y8960 if n_int < INT_CARTS && r.slot <= 3 && r.sub <= 3 && !place.iter().any(|p| matches!(p, Place::Cart(Mapper::Y8960, ..))) => {
+                    // 내장 Y8960 (한 장) = 내장 카트리지 자리, 버퍼는 카트리지와 같은 SRAM 256 KiB
+                    let size = crate::y8960::SRAM_SIZE;
+                    let b = (size.div_ceil(8192) + Cart::extra_blocks(Mapper::Y8960)) as u16;
+                    rom_regions[n_rom] = (i, b);
+                    n_rom += 1;
+                    place[i] = Place::Cart(Mapper::Y8960, 0, size as u32, 0, n_int);
+                    n_int += 1;
                 }
                 RegionType::Cart => {
                     // 9.0.23 rg_cart: 쓸 수 있는 매퍼(또는 파일 없음)는 버퍼(cart_size, 채움 값)에 파일을 옮김
@@ -7071,7 +7210,12 @@ pub fn build<'a, O: IoObserver>(spec: &Spec<'_>, arena: &'a mut [u8], obs: O) ->
                 buf.fill(0xFF);
                 buf[..size].fill(fill);
                 let img = spec.roms[i];
-                let l = img.len().min(size);
+                let mut l = img.len().min(size);
+                if mp == Mapper::Y8960 {
+                    // [`insert_y8960`] 과 같은 배치: 앞 128 KiB = FFh + 확장 BASIC 롬, 뒤 128 KiB = 0
+                    buf[..crate::y8960::BIOS_SIZE].fill(0xFF);
+                    l = img.len().min(crate::y8960::BIOS_SIZE);
+                }
                 buf[..l].copy_from_slice(&img[..l]);
                 let mut c = Cart::new(mp, &mut mem, first, size, s, q);
                 c.internal = true;
@@ -7266,7 +7410,7 @@ pub fn attach_moonsound<'a, O: IoObserver>(m: &mut Machine<'a, Msx<'a, O>>, n: u
 /// 한 대만 되는 롬 카트리지(X86 Multimedia — 포트 고정)가 슬롯 `n` 이 아닌 곳에 이미 있는가 (그러면 `mapper` 를 `n` 에 못 꽂음).
 /// X86 Network 는 유선 59·무선 68 을 합친 카트리지 한 대(`cartctl` 의 `x86_in_other_slot` 이 59·68 을 같은 종류로 보고 막음)라 여기서는 막지 않는다 — [`net_select`]
 pub fn one_only_busy<O: IoObserver>(m: &Msx<'_, O>, n: usize, mapper: Mapper) -> bool {
-    mapper == Mapper::Mmedia && m.slots.carts.iter().enumerate().any(|(i, c)| i != n && c.as_ref().is_some_and(|c| c.mapper == mapper))
+    matches!(mapper, Mapper::Mmedia | Mapper::Y8960) && m.slots.carts.iter().enumerate().any(|(i, c)| i != n && c.as_ref().is_some_and(|c| c.mapper == mapper))
 }
 
 /// 켜진 네트워크 카트리지의 슬롯 (`None` = 모두 꺼짐 또는 네트워크 카트리지 없음)
@@ -7822,6 +7966,44 @@ pub fn insert_cart_fill<O: IoObserver>(m: &mut Machine<'_, Msx<'_, O>>, n: usize
     })
 }
 
+/// Y8960 카트리지의 칩 메모리를 끼운다 (껍데기가 잡음 — 한 번 끼워 두면 카트리지를 빼고 꽂아도 다시 씀)
+/// 기종에 붙박인 Y8960 이 있으면(형식 207) 내장판으로 켠다.
+pub fn enable_y8960<'a, O: IoObserver>(m: &mut Machine<'a, Msx<'a, O>>, mut y: crate::y8960::Y8960<'a>) {
+    y.core.builtin = has_builtin_y8960(&m.dev);
+    if y.core.builtin {
+        y.power_on(m.cpu.cycles);
+    }
+    m.dev.ext.y8960 = Some(y);
+}
+
+/// 기종에 Y8960 이 붙박여 있는가 (내장 카트리지 자리) — 껍데기가 이것이면 칩 메모리를 잡아 [`enable_y8960`]
+pub fn has_builtin_y8960<O: IoObserver>(m: &Msx<'_, O>) -> bool {
+    m.slots.carts.iter().skip(CART_SLOTS).flatten().any(|c| c.mapper == Mapper::Y8960)
+}
+
+/// Y8960 카트리지를 슬롯 `n` 에 꽂는다 (칩은 [`enable_y8960`] 으로 먼저). `bios` = 확장 BASIC 롬(BANK#0 부터, 128 KiB 까지) — 비어 있으면 ROM 자리도 빈 채
+/// 소리만 쓴다. 카트리지 SRAM 256 KiB 를 영역에 잡는다. 꽂으면 전원을 켠 상태
+pub fn insert_y8960<O: IoObserver>(m: &mut Machine<'_, Msx<'_, O>>, n: usize, bios: &[u8]) -> bool {
+    use crate::y8960::{BIOS_SIZE, SRAM_SIZE};
+    if m.dev.ext.y8960.is_none() {
+        return false;
+    }
+    let ok = insert_cart_src(m, n, SRAM_SIZE, Mapper::Y8960, &mut |mem, first, blocks| {
+        let r = mem.region_mut(first, usize::from(blocks));
+        r.fill(0);
+        r[..BIOS_SIZE].fill(0xFF);
+        let k = bios.len().min(BIOS_SIZE);
+        r[..k].copy_from_slice(&bios[..k]);
+    });
+    if ok {
+        let now = m.cpu.cycles;
+        if let Some(y) = m.dev.ext.y8960.as_mut() {
+            y.power_on(now);
+        }
+    }
+    ok
+}
+
 fn insert_cart_src<O: IoObserver>(m: &mut Machine<'_, Msx<'_, O>>, n: usize, len: usize, mapper: Mapper, fill: &mut dyn FnMut(&mut MemoryMap<'_>, u16, u16)) -> bool {
     let Some(&Some((ps, ss))) = m.dev.slots.cart_at.get(n) else { return false };
     if one_only_busy(&m.dev, n, mapper) {
@@ -7890,6 +8072,10 @@ pub fn eject_cart<O: IoObserver>(m: &mut Machine<'_, Msx<'_, O>>, n: usize) -> b
         a.enable(false, None, p);
         irq |= a.mm_midi.present;
         a.mm_midi.set_present(false);
+    }
+    if c.mapper == Mapper::Y8960 {
+        // 타이머 IRQ 선을 내림 (칩 메모리는 남겨 다시 씀)
+        irq = true;
     }
     // X86 Multimedia·Network: 장치는 바깥 메모리 자리라 남지만 상태는 처음으로 (뽑으면 사라짐 — 다시 꽂으면 새 장치)
     match c.mapper {
@@ -8178,6 +8364,13 @@ impl<O: IoObserver> Msx<'_, O> {
         crate::st_fields!(v, self.io; kanji, kanji_hi_mask, kanji_a);
         crate::st_fields!(v, self.sys; free_block);
         crate::st_fields!(v, self.sound; audio, out_l, out_r, audio_n);
+        // Y8960 — 카트리지가 꽂힌 기계에서만 덩이를 둠 (다른 기계·옛 상태 파일은 그대로)
+        if self.y8960_on()
+            && let Some(y) = self.ext.y8960.as_mut()
+        {
+            v.chunk(*b"Y896");
+            y.st(v);
+        }
         if self.io.av {
             self.io.av_reg.st(v, "av_reg"); // AV 포트 값 — AV 기종에서만 (다른 기종의 파일은 예전과 바이트까지 같음, 2026-12-12)
         }

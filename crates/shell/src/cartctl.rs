@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-20
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! 실행 중 카트리지 넣기·빼기 (빠진 기능 M-6, 9.0.23 `fe.c` `cart_insert_file`·`special_apply`·`cart_remove`·`fe_extdev.inc` 의 기계 쪽).
 //! 메뉴(파일 고르기·특수 카트리지 목록 `msx_core::spcat`)는 UI 가 그리고, 여기 `pub fn` 들을 부른다. 파일 읽기(롬·zip·DB)는 부르는 쪽 몫:
 //! 롬 파일을 읽어 `insert_rom` 에 주거나(zip 이면 `msx_core::zipx::extract` 로 먼저 풀 것), 특수 카트리지는 `insert_special` 에 (롬이 필요한 종류는 `rom_candidates` 의 경로를 읽어) 준다.
@@ -58,6 +58,8 @@ pub enum Need {
     Moon,
     /// X86MSX 가상 하드 카트리지(49·73)의 볼륨 묶음(`m.dev.media.vhd_vols`) — 폴더 여섯 개의 FAT·덮개·작업 자리 (`vhdboot::make_vols`)
     Vhd,
+    /// HRA! Y8960 카트리지의 칩 메모리(`m.dev.ext.y8960`) — `msx::enable_y8960`
+    Y8960,
 }
 
 /// 꽂은 뒤 부르는 쪽이 마저 할 장치 일
@@ -165,9 +167,14 @@ pub fn needs_rom(sp: &SpCart) -> bool {
         )
 }
 
+/// 롬 파일을 찾아 읽어 볼 종류인가: 꼭 필요한 것([`needs_rom`]) + 있으면 쓰는 것(Y8960 의 확장 BASIC 롬)
+pub fn reads_rom(sp: &SpCart) -> bool {
+    needs_rom(sp) || sp.how == spcat::SPK_Y8960
+}
+
 /// 메뉴에서 롬 파일이 있는지 재서 없으면 흐리게 할 종류인가 (9.0.23 `sp_has_rom`: 후보 파일이 있는 종류, X86 Multimedia 는 빼고)
 pub fn rom_listed(sp: &SpCart) -> bool {
-    !sp.files.is_empty() && sp.how != spcat::SPK_MMEDIA
+    !sp.files.is_empty() && !matches!(sp.how, spcat::SPK_MMEDIA | spcat::SPK_Y8960)
 }
 
 /// 9.0.23 `sp_missing_toast` 의 자세한 글: 후보 둘까지 `Machines\a  /  Machines\b` — `out` 에 쓰고 길이
@@ -198,6 +205,7 @@ pub fn dev_need(sp: &SpCart) -> Option<Need> {
         spcat::SPK_MOON => Some(Need::Moon),
         spcat::SPK_VHD | spcat::SPK_VHD3 => Some(Need::Vhd),
         spcat::SPK_MMEDIA => Some(Need::Mm),
+        spcat::SPK_Y8960 => Some(Need::Y8960),
         _ => None,
     }
 }
@@ -220,6 +228,7 @@ fn has_mem<O: IoObserver>(m: &Machine<'_, Msx<'_, O>>, n: usize, need: Need) -> 
         Need::Moon => m.dev.ext.moon.moon_rom.len() >= 1 << 20 && m.dev.ext.moon.moon_ram.is_some(),
         Need::Vhd => m.dev.media.vhd_vols.is_some(),
         Need::Mm => m.dev.ext.mm.mvs.is_some(),
+        Need::Y8960 => m.dev.ext.y8960.is_some(),
     }
 }
 
@@ -229,6 +238,7 @@ fn over_limit<O: IoObserver>(m: &Machine<'_, Msx<'_, O>>, n: usize, sp: &SpCart)
     match sp.how {
         spcat::SPK_MOON => msx::moonsound_busy(&m.dev, n),
         spcat::SPK_MMEDIA => msx::one_only_busy(&m.dev, n, Mapper::Mmedia),
+        spcat::SPK_Y8960 => msx::one_only_busy(&m.dev, n, Mapper::Y8960),
         _ => dev_need(sp) == Some(Need::Opl) && msx::audio_seat_for(&m.dev, n).is_none(),
     }
 }
@@ -301,6 +311,8 @@ pub fn insert_special<'a, O: IoObserver>(
     enum Fill<'r> {
         Slice(&'r [u8]),
         Byte(u8, usize),
+        /// Y8960: 카트리지 SRAM 256 KiB, 앞 128 KiB 에 확장 BASIC 롬(없으면 빈 채)
+        Y8960(&'r [u8]),
     }
     let need_rom = || rom.ok_or(InsertError::NeedRom);
     let mut gouda_buf;
@@ -371,12 +383,14 @@ pub fn insert_special<'a, O: IoObserver>(
         spcat::SPK_MMEDIA => (Mapper::Mmedia, Fill::Slice(need_rom()?), false),
         // 9.0.23 special_apply SPK_VHD·SPK_VHD3: Nextor 롬에 X86MSX 드라이버 뱅크를 붙인 것(`msx_core::vhd::build_rom`, 부르는 쪽이 만들어 줌)을 `Mapper::Vhd` 로
         spcat::SPK_VHD | spcat::SPK_VHD3 => (Mapper::Vhd, Fill::Slice(need_rom()?), false),
+        spcat::SPK_Y8960 => (Mapper::Y8960, Fill::Y8960(rom.unwrap_or(&[])), false),
         spcat::SPK_NOT_YET => return Err(InsertError::Unsupported("not yet in X86MSX")),
         _ => return Err(InsertError::Unsupported(sp.name)),
     };
     let size = match &fill {
         Fill::Slice(s) => s.len(),
         Fill::Byte(_, k) => *k,
+        Fill::Y8960(_) => msx_core::y8960::SRAM_SIZE,
     };
     if !mapper.supported() {
         return Err(InsertError::Unsupported(mapper.name()));
@@ -389,6 +403,7 @@ pub fn insert_special<'a, O: IoObserver>(
         Fill::Slice(s) if sp.how == spcat::SPK_DISK => msx::insert_disk_interface(m, n, s, sp.arg),
         Fill::Slice(s) => msx::insert_cart(m, n, s, mapper),
         Fill::Byte(b, k) => msx::insert_cart_fill(m, n, b, k, mapper),
+        Fill::Y8960(bios) => msx::insert_y8960(m, n, bios),
     };
     if !ok {
         return Err(InsertError::Rejected);

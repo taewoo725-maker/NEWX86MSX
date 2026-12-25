@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-12
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! 기종 설정 (D2). 정답지: 9.0.23 `src/profile.c`(`profile_parse`·`profile_cart_buf`)·`profile.h`·`src/devcat.c`(장치 목록 표).
 //!
 //! blueMSX 형식 `config.ini` 를 읽어 [`Profile`] 로. 표준 라이브러리·할당 없음 — 글자열은 원문(`&'a str`)을 빌린다.
@@ -32,6 +32,8 @@ pub enum RegionType {
     Sunrise,
     Sfg,
     Cart,
+    /// 9.0.23 에 없음(2026-12-25): 기종에 붙박인 HRA! Y8960 (형식 207 — 블루MSX Y8960 판의 ROM_Y8960). 파일 = 확장 BASIC 롬(없어도 됨)
+    Y8960,
 }
 
 /// 9.0.23 `MapperType` 번호 중 장치 목록에 나오는 것 (`src/cart.h` 순서)
@@ -258,6 +260,8 @@ static CAT: &[Dev] = &[
     d(82, IN, MN),
     d(107, IN, MN),
     d(159, F(Df::MatsuTurbo), MN),
+    // 9.0.23 에 없음: 기종 내장 Y8960
+    d(207, IN, r(R::Y8960)),
 ];
 
 fn find(ty: i32) -> Option<&'static Dev> {
@@ -598,7 +602,11 @@ impl<'a> Profile<'a> {
                 return Ok(());
             }
         }
-        if !matches!(r.kind, RegionType::Ram | RegionType::RamMapper | RegionType::Pac)
+        if r.kind == RegionType::Y8960 {
+            // 뱅크 창은 늘 4000h~BFFFh. 롬 파일은 없어도 됨
+            (r.start, r.count) = (2, 4);
+            r.file = file;
+        } else if !matches!(r.kind, RegionType::Ram | RegionType::RamMapper | RegionType::Pac)
             && !(r.kind == RegionType::Cart && r.cart_size != 0)
         {
             if file.is_empty() {

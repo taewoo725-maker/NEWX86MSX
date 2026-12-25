@@ -17,7 +17,7 @@ MSX, MSX2, MSX2+, turbo R 의 게임과 프로그램을 키보드·마우스·�
 - **켜면 바로 MSX:** 남는 PC 나 노트북이 MSX 전용기가 됩니다.
 - **멈추지 않고, 끊기지 않게:** 소리 계산, USB·네트워크·저장 같은 느린 일을 CPU 의 다른 코어에 맡깁니다.
 - **MSX 의 모든 세대:** MSX1 부터 turbo R 까지, ColecoVision·SG-1000·SVI. V9990, V9968 과 geo3d 3D.
-- **풍부한 음원과 확장 장치:** FM-PAC, SCC, MSX-AUDIO, MoonSound, Makoto, GFX9000, IDE, SCSI
+- **풍부한 음원과 확장 장치:** FM-PAC, SCC, MSX-AUDIO, MoonSound, Makoto, HRA! Y8960, GFX9000, IDE, SCSI
 - **PC 하드웨어를 넓게 지원:** 무선랜(인텔·리얼텍·퀄컴·미디어텍), 유선랜, 내장·HDMI·USB 소리, USB·PS/2 입력, 노트북 터치패드 ([지원 하드웨어 표](#지원-하드웨어) — 칩마다 확인 상태가 다릅니다)
 - **폴더가 곧 하드 디스크:** USB 폴더에 파일을 넣으면 MSX 의 하드 디스크가 됩니다.
 - **쓰기 편함:** 상태 저장, 화면·소리·영상 녹화, 게임 데이터베이스, 카세트 녹음기와 카트리지 슬롯 창, 여러 언어
@@ -112,7 +112,7 @@ PCI 장치가 아닌 것은 PCI ID 칸에 USB·ACPI·SMBIOS 번호를 적었습�
 
 ## 소스에서 만들기
 
-이 저장소는 배포판(0.7.0)의 소스입니다. Rust 도구 모음은 `rust-toolchain.toml` 에 적혀 있습니다.
+이 저장소는 배포판(1.0.0)의 소스입니다. Rust 도구 모음은 `rust-toolchain.toml` 에 적혀 있습니다.
 
 ```
 cargo build --release --target x86_64-unknown-uefi -p shell --offline

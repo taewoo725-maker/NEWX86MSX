@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-21
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! 기계 뼈대: 버스와 줄 고리 (단계 2a). 정답지: 9.0.23 `msx.c` 의 `msx_run_frame_inner`·`mem_read`·`mem_write`·
 //! `io_read`·`io_write`·`sync_int`·`sched_run`, R800 시간 환산.
 //!
@@ -81,6 +81,18 @@ pub trait Devices {
     /// 쓰기는 사슬에 넘기기 전. `now` = 그 명령 시작 시각. 기본: 아무것도 안 함(코드 없음)
     #[inline(always)]
     fn io_observe(&mut self, _write: bool, _port: Port, _v: u8, _now: Cycles) {}
+
+    /// 사슬 앞에서 버스를 엿보는 장치(Y8960 — 본체 장치와 같은 포트를 같이 씀)가 있는가. 없으면 아래 둘은 안 부른다
+    #[inline(always)]
+    fn io_snooping(&self) -> bool {
+        false
+    }
+    /// 쓰기 엿보기: 그 뒤 사슬에도 그대로 넘어간다
+    fn io_snoop_write(&mut self, _c: &mut Ctx<'_, '_>, _port: Port, _v: u8) {}
+    /// 읽기 가로채기: `Some` 이면 사슬에 묻지 않고 이 값
+    fn io_snoop_read(&mut self, _c: &mut Ctx<'_, '_>, _port: Port) -> Option<u8> {
+        None
+    }
 
     /// 칸 사슬 읽기 (내 것이면 `Some`)
     fn mem_read(&mut self, _c: &mut Ctx<'_, '_>, _a: u16) -> Option<u8> {
@@ -259,7 +271,11 @@ impl<D: Devices> Bus for BusView<'_, '_, D> {
         self.ensure_io();
         let now = self.now;
         let p = Port::new(port);
-        let v = self.with_ctx(|d, io, c| io.read(port, |dev| d.io_read(c, dev, p)));
+        let snoop = if self.dev.io_snooping() { self.with_ctx(|d, _, c| d.io_snoop_read(c, p)) } else { None };
+        let v = match snoop {
+            Some(v) => v,
+            None => self.with_ctx(|d, io, c| io.read(port, |dev| d.io_read(c, dev, p))),
+        };
         self.dev.io_observe(false, p, v, now);
         v
     }
@@ -268,6 +284,9 @@ impl<D: Devices> Bus for BusView<'_, '_, D> {
         self.ensure_io();
         let p = Port::new(port);
         self.dev.io_observe(true, p, v, self.now);
+        if self.dev.io_snooping() {
+            self.with_ctx(|d, _, c| d.io_snoop_write(c, p, v));
+        }
         self.with_ctx(|d, io, c| io.write(port, |dev| d.io_write(c, dev, p, v)));
     }
 

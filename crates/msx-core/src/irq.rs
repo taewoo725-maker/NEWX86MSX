@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-11-25
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! 인터럽트 선 (단계 2a). 정답지: 9.0.23 `src/irqline.h`, `msx_irq_set`.
 //!
 //! 장치마다 선 하나(비트). 장치는 자기 선만 올리고 내린다. CPU /INT = 모든 선의 OR.
@@ -28,10 +28,12 @@ pub enum IrqLine {
     MmMidi,
     /// Makoto (YM2608) 타이머·ADPCM
     Makoto,
+    /// Y8960 (MSX-TIMER · OPL2 · OPM)
+    Y8960,
 }
 
 /// 선 수 (9.0.23 `IRQ_COUNT`)
-pub const IRQ_COUNT: usize = 10;
+pub const IRQ_COUNT: usize = 11;
 
 /// 모든 선의 상태.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
