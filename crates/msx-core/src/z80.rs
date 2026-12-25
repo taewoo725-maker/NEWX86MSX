@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-17
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! Z80 / R800 CPU 코어 (단계 1).
 //!
 //! **정답지**: 9.0.23 `src/z80.c`. 동작(레지스터·플래그·MEMPTR·Q·T-state·버스 접근 순서·R800 시간)은
@@ -307,7 +307,12 @@ impl Z80 {
     fn r8_mem(&mut self, a: u16) {
         let pg = i32::from(a >> 8);
         let d = u32::from(self.r8_delay[usize::from(a >> 14)]);
-        self.r8c = self.r8c.wrapping_add(1 + d + u32::from(pg != self.r8_page || d != 0));
+        self.r8c = self.r8c.wrapping_add(1 + u32::from(pg != self.r8_page || d != 0));
+        // 바깥 슬롯(대기 2 이상)은 3.5MHz 버스의 짝수 클럭에 맞춘 뒤 기다림 (openMSX 2026-12 — 카트리지 NOP 6)
+        if d >= 2 {
+            self.r8c = self.r8c.wrapping_add(self.r8_total.wrapping_add(self.r8c) & 1);
+        }
+        self.r8c = self.r8c.wrapping_add(d);
         self.r8_page = pg;
     }
     /// R800: 메모리·I/O 접근이 아닌 안쪽 클럭 (openMSX `R800.hh` 의 명령별 클럭에서)

@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-22
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! VDP — TMS9918A · V9938 · V9958 (단계 2b + D3). 정답지: 9.0.23 `src/vdp.c`(V9968 확장 — 256 KiB VRAM·확장 팔레트·
 //! 스프라이트 모드 3·LRMM/LFMM/LFMC·포트 9Ch — 은 뺌, 뒤 단계) + 커널 `vdpk.inc`.
 //!
@@ -199,6 +199,8 @@ pub struct Vdp<'a> {
     /// 방금 시작한 명령이 걸리는 시간 (VDP 클럭: 화면 안 / 화면 밖 속도). 기계가 읽고 `cmd_cost` 를 0 으로
     pub cmd_cost: u32,
     pub cmd_cost_off: u32,
+    /// R#46 에 새 명령(STOP 포함)이 써짐 — 기계가 앞 명령의 CE 시간을 버리고 `false` 로 돌림
+    pub cmd_issued: bool,
     /// 줄 단위 명령을 시간에 맞춰 조금씩 (9.0.23 `progressive` = 명령 시간 흉내, 기본 켬)
     pub progressive: bool,
     pub job_active: bool,
@@ -320,6 +322,7 @@ impl<'a> Vdp<'a> {
             reg: [0; 64],
             cmd_cost: 0,
             cmd_cost_off: 0,
+            cmd_issued: false,
             progressive: true,
             job_active: false,
             job_kind: 0,
@@ -642,7 +645,15 @@ impl<'a> Vdp<'a> {
                 }
                 r
             }
-            3..=6 | 8 | 9 => self.stat[s],
+            4 => self.stat[4] | 0xFE,
+            6 => self.stat[6] | 0xFC,
+            5 => {
+                // S#5 를 읽으면 충돌 좌표를 지움
+                let r = self.stat[5];
+                self.stat[3..7].fill(0);
+                r
+            }
+            3 | 8 | 9 => self.stat[s],
             _ => 0xFF,
         }
     }
@@ -1135,6 +1146,19 @@ impl<'a> Vdp<'a> {
     }
 
     /// 스프라이트 (9.0.23 `render_sprites`, 256 폭 좌표). `line` = 256 폭 색 번호, `g7` = SCREEN 8 색으로
+    /// 스프라이트 충돌: S#0 비트 5 를 세우고, V99x8 은 처음 겹친 좌표를 S#3~S#6 에 남김 (X = 점 + 12, Y = 화면 줄 + 8)
+    fn collide(&mut self, x: u32, y: usize) {
+        if self.stat[0] & 0x20 != 0 {
+            return;
+        }
+        self.stat[0] |= 0x20;
+        if self.v9938 {
+            let [x0, x1, ..] = (x + 12).to_le_bytes();
+            let [y0, y1, ..] = (y as u32 + 8).to_le_bytes();
+            self.stat[3..7].copy_from_slice(&[x0, x1, y0, y1]);
+        }
+    }
+
     fn render_sprites(&mut self, y: usize, line: &mut [u8; 256], mode2: bool, g7: bool) {
         if self.v9968 && self.reg[20] & 8 != 0 {
             return; // SP3: 스프라이트 모드 3 이 따로 그림 (render_into 끝)
@@ -1201,6 +1225,9 @@ impl<'a> Vdp<'a> {
         let mut hide = [0u8; 256];
         let line: &mut [u8; 256] = if self.spr_hide { &mut hide } else { line };
         let mut occupied = [false; 256];
+        // 충돌을 따지는 점: CC·IC 스프라이트는 빠지고, V99x8 은 TP=0 이면 색 0 도 빠짐 (MSX1 은 색 0 도 충돌)
+        let mut solid = [false; 256];
+        let mut hit_x = 256usize; // 이 줄에서 겹친 점 가운데 가장 왼쪽
         let mut shown = [false; 256];
         let mut chainvis = [false; 256];
         let mut acc = [0u8; 256];
@@ -1236,8 +1263,11 @@ impl<'a> Vdp<'a> {
                 }
                 let sx = sx as usize;
                 if !cc {
-                    if occupied[sx] && !ic {
-                        self.stat[0] |= 0x20; // 충돌
+                    if !ic && (col != 0 || tp || !self.v9938) {
+                        if solid[sx] {
+                            hit_x = hit_x.min(sx);
+                        }
+                        solid[sx] = true;
                     }
                     occupied[sx] = true;
                     acc[sx] = col;
@@ -1260,6 +1290,9 @@ impl<'a> Vdp<'a> {
                     line[sx] = paint(col);
                 }
             }
+        }
+        if hit_x < 256 {
+            self.collide(hit_x as u32, y);
         }
     }
 
@@ -1490,7 +1523,7 @@ impl<'a> Vdp<'a> {
                     let pxx = (v.pat >> (60 - pxn * 4)) & 15;
                     if pxx != 0 {
                         if col[dx as usize] != 0 {
-                            self.stat[0] |= 0x20;
+                            self.collide(dx.cast_unsigned(), y);
                             break;
                         }
                         col[dx as usize] = 1;
@@ -2252,6 +2285,7 @@ impl<'a> Vdp<'a> {
 
     /// R#46 쓰기 = 명령 시작 (9.0.23 `cmd_start`)
     fn cmd_start(&mut self) {
+        self.cmd_issued = true;
         if self.job_active {
             if self.reg[46] & 0xF0 == 0 {
                 self.job_active = false;
@@ -2288,11 +2322,56 @@ impl<'a> Vdp<'a> {
         }
         self.stat[2] |= 0x01; // CE
         self.stat[2] &= !0x20; // TR 다시 1
+        // SRCH 는 먼저 찾아 봄 — 걸리는 시간이 찾은 자리까지라서
+        let (mut srch_n, mut srch_hit) = (0u32, None);
+        if cmd == 0x60 {
+            let eq = arg & 2 != 0;
+            let c = self.reg[44] & if m == M_G5 { 3 } else if m == M_G7 { 0xFF } else { 15 };
+            let mut x = sx;
+            loop {
+                srch_n += 1;
+                let v = self.pget(m, x, sy);
+                if if eq { v != c } else { v == c } {
+                    srch_hit = Some(x);
+                    break;
+                }
+                x += dix;
+                if x < 0 || x >= w {
+                    break;
+                }
+            }
+        }
+        // LINE 은 화면 밖으로 나가면 멈추므로 실제 점 수·꺾임 수를 먼저 셈
+        let (mut line_n, mut line_minor) = (0i32, 0i32);
+        if cmd == 0x70 {
+            let y_major = arg & 1 != 0;
+            let mut last = None;
+            line_walk(dx, dy, line_nx, line_ny, dix, diy, y_major, w, |x, y| {
+                let other = if y_major { x } else { y };
+                line_minor += i32::from(last.is_some_and(|l| l != other));
+                last = Some(other);
+                line_n += 1;
+            });
+            if line_n == line_nx + 1 {
+                line_minor = line_ny.min(line_nx); // 잘리지 않은 선
+            }
+        }
         // 명령 시간 (VDP 클럭): 시작 지연 + 점·바이트마다 VRAM 접근(자리 간격으로 올림) + 줄 끝. 화면 안 / 밖 두 가지.
         {
             let p = ppb(m);
-            let bpl = (nx + p - 1) / p;
-            let dots = nx * ny;
+            // 시간은 화면 끝에서 잘린 뒤 실제로 처리하는 크기로 셈 (한 줄의 바이트·점 `run`, 줄 수 `rows`)
+            let (run, rows) = match cmd {
+                0x80 => (span1_px(dx, nx, w, dix), rows1(dy, ny, diy)),
+                0x90 => (span2_px(sx, dx, nx, w, dix), rows2(sy, dy, ny, diy)),
+                0xC0 => (span1_byte(dx & 511, raw_nx, w, p, dix), rows1(dy, ny, diy)),
+                0xD0 => (span2_byte(sx, dx, raw_nx, w, p, dix), rows2(sy, dy, ny, diy)),
+                0xE0 => (span1_byte(dx, 512, w, p, dix), rows2(sy, dy, ny, diy)),
+                // V9968 LFMM (가로 = NX×8 점)·LRMM
+                0x10 => (span1_px(dx, (self.r16(40) & 0x1FF) * 8, w, dix), rows1(0, ny, 1)),
+                0x30 => (span1_px(dx, self.r16(40) & 0x7FF, w, dix), rows1(dy, ny, diy)),
+                _ => (nx, ny),
+            };
+            let dots = run * rows;
             for pass in 0..2 {
                 let sp: u32 = if pass == 1 || self.reg[1] & 0x40 == 0 {
                     888
@@ -2304,18 +2383,18 @@ impl<'a> Vdp<'a> {
                 let acc = |d: u32| (d * 100).div_ceil(sp) * sp / 100;
                 let u = |x: i32| x.cast_unsigned();
                 let cc: u32 = match cmd {
-                    0xC0 => 112u32.wrapping_add(u(bpl * ny).wrapping_mul(acc(46))).wrapping_add(u(ny).wrapping_mul(58)),
-                    0xD0 => 100u32.wrapping_add(u(bpl * ny).wrapping_mul(acc(24) + acc(60))).wrapping_add(u(ny).wrapping_mul(68)),
-                    0xE0 => 100u32
-                        .wrapping_add(u(((w - (dx & 511)) / p + 1) * ny).wrapping_mul(acc(24) + acc(36)))
-                        .wrapping_add(u(ny).wrapping_mul(68)),
-                    0x80 => 88u32.wrapping_add(u(dots).wrapping_mul(acc(24) + acc(72))).wrapping_add(u(ny).wrapping_mul(58)),
-                    0x90 => 64u32.wrapping_add(u(dots).wrapping_mul(acc(32) + acc(24) + acc(60))).wrapping_add(u(ny).wrapping_mul(68)),
-                    0x70 => {
-                        let minor = line_ny.min(line_nx);
-                        112u32.wrapping_add(u(line_nx + 1).wrapping_mul(acc(24) + acc(84))).wrapping_add(u(minor).wrapping_mul(36))
-                    }
-                    0x60 => 88u32.wrapping_add(u(w - (sx & 511)).wrapping_mul(acc(88)) / 2),
+                    0xC0 => 112u32.wrapping_add(u(dots).wrapping_mul(acc(46))).wrapping_add(u(rows).wrapping_mul(58)),
+                    0xD0 => 100u32.wrapping_add(u(dots).wrapping_mul(acc(24) + acc(60))).wrapping_add(u(rows).wrapping_mul(68)),
+                    0xE0 => 100u32.wrapping_add(u(dots).wrapping_mul(acc(24) + acc(36))).wrapping_add(u(rows).wrapping_mul(68)),
+                    0x80 => 88u32.wrapping_add(u(dots).wrapping_mul(acc(24) + acc(72))).wrapping_add(u(rows).wrapping_mul(58)),
+                    0x90 => 64u32.wrapping_add(u(dots).wrapping_mul(acc(32) + acc(24) + acc(60))).wrapping_add(u(rows).wrapping_mul(68)),
+                    0x70 => 112u32.wrapping_add(u(line_n).wrapping_mul(acc(24) + acc(84))).wrapping_add(u(line_minor).wrapping_mul(36)),
+                    // SRCH: 본 점마다 (openMSX 계산값: 화면 꺼짐 92, 스프라이트 끔 97, 켬 124 VDP 클럭)
+                    0x60 => 88u32.wrapping_add(srch_n.wrapping_mul(match sp {
+                        888 => 92,
+                        1555 => 97,
+                        _ => 124,
+                    })),
                     0x50 => 88 + acc(24) + acc(24),
                     0x10 | 0x30 => 64u32.wrapping_add(u(dots).wrapping_mul(3)),
                     0x40 => 63 + acc(24),
@@ -2324,11 +2403,9 @@ impl<'a> Vdp<'a> {
                 // HS (R#20 비트 0): 호환 모드의 대기를 건너뜀 → 고속 엔진, 점·바이트당 3클럭 (9.0.23 8.0.102)
                 let cc = if self.v9968 && (self.force_hs || self.reg[20] & 1 != 0) {
                     match cmd {
-                        0xC0 | 0xD0 => 64u32.wrapping_add(u(bpl * ny).wrapping_mul(3)),
-                        0xE0 => 64u32.wrapping_add(u(((w - (dx & 511)) / p + 1) * ny).wrapping_mul(3)),
-                        0x80 | 0x90 => 64u32.wrapping_add(u(dots).wrapping_mul(3)),
-                        0x70 => 64u32.wrapping_add(u(line_nx + 1).wrapping_mul(3)),
-                        0x60 => 64u32.wrapping_add(u(w - (sx & 511)).wrapping_mul(3) / 2),
+                        0x80 | 0x90 | 0xC0 | 0xD0 | 0xE0 => 64u32.wrapping_add(u(dots).wrapping_mul(3)),
+                        0x70 => 64u32.wrapping_add(u(line_n).wrapping_mul(3)),
+                        0x60 => 64u32.wrapping_add(srch_n.wrapping_mul(3) / 2),
                         0x50 => 64 + 6,
                         0x40 => 64 + 3,
                         _ => cc,
@@ -2378,71 +2455,20 @@ impl<'a> Vdp<'a> {
                 self.cmd_done();
             }
             0x60 => {
-                // SRCH
-                let eq = arg & 2 != 0;
-                let mut x = sx;
-                let c = self.reg[44] & if m == M_G5 { 3 } else if m == M_G7 { 0xFF } else { 15 };
+                // SRCH (찾기는 위에서 함)
                 self.stat[2] &= !0x10;
-                loop {
-                    let v = self.pget(m, x, sy);
-                    let hit = if eq { v != c } else { v == c };
-                    if hit {
-                        self.stat[2] |= 0x10;
-                        let [x0, x1, ..] = x.to_le_bytes();
-                        self.stat[8] = x0;
-                        self.stat[9] = x1 | 0xFE;
-                        break;
-                    }
-                    x += dix;
-                    if x < 0 || x >= w {
-                        break;
-                    }
+                if let Some(x) = srch_hit {
+                    self.stat[2] |= 0x10;
+                    let [x0, x1, ..] = x.to_le_bytes();
+                    self.stat[8] = x0;
+                    self.stat[9] = x1 | 0xFE;
                 }
                 self.cmd_done();
             }
             0x70 => {
-                // LINE (주축 NX 걸음, 오차 누적기로 부축 NY 걸음)
-                let y_major = arg & 1 != 0;
-                let (mut x, mut y) = (dx, dy);
-                // i32 → u32 는 비트 그대로 (옛 u32 변환과 같음)
-                let mut err = ((line_nx - 1) >> 1).cast_unsigned();
-                let mut count = 0;
+                // LINE
                 let c = self.reg[44];
-                loop {
-                    self.pset(m, x & (w - 1), y & ym, c, op);
-                    if !y_major {
-                        x += dix;
-                        let end = count == line_nx;
-                        count += 1;
-                        if end || x & w != 0 {
-                            break;
-                        }
-                    } else {
-                        y += diy;
-                        if diy < 0 && y < 0 {
-                            break;
-                        }
-                    }
-                    if err < line_ny.cast_unsigned() {
-                        err = err.wrapping_add(line_nx.cast_unsigned());
-                        if !y_major {
-                            y += diy;
-                            if diy < 0 && y < 0 {
-                                break;
-                            }
-                        } else {
-                            x += dix;
-                        }
-                    }
-                    err = err.wrapping_sub(line_ny.cast_unsigned()) & 1023;
-                    if y_major {
-                        let end = count == line_nx;
-                        count += 1;
-                        if end || x & w != 0 {
-                            break;
-                        }
-                    }
-                }
+                line_walk(dx, dy, line_nx, line_ny, dix, diy, arg & 1 != 0, w, |x, y| self.pset(m, x, y & ym, c, op));
                 self.cmd_done();
             }
             0x80 => {
@@ -2558,6 +2584,48 @@ fn span1_byte(x: i32, nx: i32, w: i32, p: i32, dix: i32) -> i32 {
 }
 fn span2_byte(sx: i32, dx: i32, nx: i32, w: i32, p: i32, dix: i32) -> i32 {
     span2_px(sx / p, dx / p, nx / p, w / p, dix)
+}
+/// LINE 의 점을 차례로 (주축 NX 걸음, 오차 누적기로 부축 NY 걸음). 화면 좌우 밖이나 위로 나가면 끝
+#[allow(clippy::too_many_arguments)]
+fn line_walk(mut x: i32, mut y: i32, nx: i32, ny: i32, dix: i32, diy: i32, y_major: bool, w: i32, mut f: impl FnMut(i32, i32)) {
+    // i32 → u32 는 비트 그대로 (옛 u32 변환과 같음)
+    let mut err = ((nx - 1) >> 1).cast_unsigned();
+    let mut count = 0;
+    loop {
+        f(x & (w - 1), y);
+        if !y_major {
+            x += dix;
+            let end = count == nx;
+            count += 1;
+            if end || x & w != 0 {
+                break;
+            }
+        } else {
+            y += diy;
+            if diy < 0 && y < 0 {
+                break;
+            }
+        }
+        if err < ny.cast_unsigned() {
+            err = err.wrapping_add(nx.cast_unsigned());
+            if !y_major {
+                y += diy;
+                if diy < 0 && y < 0 {
+                    break;
+                }
+            } else {
+                x += dix;
+            }
+        }
+        err = err.wrapping_sub(ny.cast_unsigned()) & 1023;
+        if y_major {
+            let end = count == nx;
+            count += 1;
+            if end || x & w != 0 {
+                break;
+            }
+        }
+    }
 }
 fn rows1(y: i32, ny: i32, diy: i32) -> i32 {
     if diy < 0 && y + 1 < ny { y + 1 } else { ny }

@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-22
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! MSX 기계 (단계 2b + S1c + D1 + D2). 정답지: 9.0.23 `msx.c` 의 `msx_setup`(+ `regions.inc` 의 `rg_rom`·`rg_ram`·`rg_mapram`)·
 //! `msx_exp_layout`(카트리지 슬롯 배치)·`reset_common`·`msx_reset`·`mapper_map`, I/O `ior_*`/`iow_*`(VDP·RTC·시스템 ID·PSG·PPI·매퍼),
 //! `sync_int`, 줄 고리의 VDP 걸이, `msx_run_frame` 의 소리 섞기, 카트리지(`msx_insert_cart`·`memdev.inc` 의 SCC·쓰기 걸이),
@@ -3652,14 +3652,14 @@ impl<'a, O: IoObserver> Msx<'a, O> {
         }
     }
 
-    /// 슬롯 칸마다 R800 접근 대기 (9.0.23 `r800_delay`, openMSX): 바깥 슬롯(1·2) 2, 내장 RAM(3-0) 0, 내장 롬 1.
+    /// 슬롯 칸마다 R800 접근 대기 (9.0.23 `r800_delay`, openMSX): 바깥 슬롯(1·2) 3 (짝수 클럭에 맞춘 뒤), 내장 RAM(3-0) 0, 내장 롬 1.
     /// DRAM 모드(S1990 레지스터 6 비트 6 = 0)면 BIOS·BASIC(0-0)·서브롬·한자 드라이버(3-1)는 RAM 에서 돌아 0.
     fn r800_delays_of(&self, mem: &MemoryMap<'_>) -> [u8; 4] {
         let mut out = [0u8; 4];
         for (page, o) in out.iter_mut().enumerate() {
             let (ps, ss) = mem.slot_of_page(page);
             let mut d = if ps == 1 || ps == 2 {
-                2
+                3
             } else if ps == 3 && ss == 0 {
                 0
             } else {
@@ -4946,6 +4946,10 @@ impl<'a, O: IoObserver> Msx<'a, O> {
     /// VDP 레지스터를 쓴 뒤 (9.0.23 iow_vdp 99h·9Bh 꼬리): 인터럽트, 명령 시간, 줄 단위 명령 시작
     fn vdp_after_ctrl(&mut self, c: &mut Ctx<'_, '_>) {
         self.sync_vdp(c);
+        if core::mem::take(&mut self.video.vdp.cmd_issued) {
+            // 새 명령이나 STOP 이면 앞 명령의 CE 시간은 끝 (V9938 은 STOP 에서 바로 CE=0)
+            self.video.vdp_busy_until = c.now;
+        }
         if self.video.vdp.cmd_cost != 0 {
             self.video.vdp_busy_until = self.vdp_cmd_end(c.now);
             self.video.vdp.cmd_cost = 0;
