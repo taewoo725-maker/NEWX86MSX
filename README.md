@@ -1,6 +1,9 @@
 # X86MSX (NEWX86MSX)
 
-USB 메모리로 PC 를 켜면 바로 MSX 화면이 나오는 UEFI MSX 에뮬레이터입니다. MSX, MSX2, MSX2+, turbo R 과 여러 확장 음원·MIDI 음원을 지원합니다.
+**PC 를 켜면 바로 MSX 가 뜨는 UEFI 에뮬레이터**
+
+윈도도 리눅스도 필요 없습니다. USB 메모리 하나 꽂으면, 음원 장비까지 갖춘 MSX 가 됩니다.
+MSX, MSX2, MSX2+, turbo R 의 게임과 프로그램을 키보드·마우스·게임패드로 즐깁니다.
 
 ![X86MSX 첫 화면 (C-BIOS)](docs/manual_img/boot.png)
 
@@ -8,6 +11,42 @@ USB 메모리로 PC 를 켜면 바로 MSX 화면이 나오는 UEFI MSX 에뮬레
 - **사용설명서:** [docs/X86MSX_사용설명서.md](docs/X86MSX_사용설명서.md)
 - **MSX 프로그램 사용설명서** (X86MV·X86MP3·X86FC2·X86MIDI·X86VIEW): [docs/X86프로그램_사용설명서.md](docs/X86프로그램_사용설명서.md)
 - **기종·MIDI 음원 롬 이름 목록:** [docs/X86MSX_기종_MIDI_롬_목록.md](docs/X86MSX_기종_MIDI_롬_목록.md)
+
+## 장점
+
+- **켜면 바로 MSX:** 남는 PC 나 노트북이 MSX 전용기가 됩니다.
+- **멈추지 않고, 끊기지 않게:** 소리 계산, USB·네트워크·저장 같은 느린 일을 CPU 의 다른 코어에 맡깁니다.
+- **MSX 의 모든 세대:** MSX1 부터 turbo R 까지, ColecoVision·SG-1000·SVI. V9990, V9968 과 geo3d 3D.
+- **풍부한 음원과 확장 장치:** FM-PAC, SCC, MSX-AUDIO, MoonSound, Makoto, GFX9000, IDE, SCSI
+- **PC 하드웨어를 넓게 지원:** 무선랜(인텔·리얼텍·퀄컴·미디어텍), 유선랜, 내장·HDMI·USB 소리, USB·PS/2 입력, 노트북 터치패드 ([지원 하드웨어 표](#지원-하드웨어) — 칩마다 확인 상태가 다릅니다)
+- **폴더가 곧 하드 디스크:** USB 폴더에 파일을 넣으면 MSX 의 하드 디스크가 됩니다.
+- **쓰기 편함:** 상태 저장, 화면·소리·영상 녹화, 게임 데이터베이스, 카세트 녹음기와 카트리지 슬롯 창, 여러 언어
+
+<img src="docs/manual_img/cart_slots.png" width="560" alt="카트리지 슬롯 창">
+
+<img src="docs/manual_img/tape.png" width="560" alt="카세트 창">
+
+## X86MSX 의 특징
+
+
+### 1. 운영체제 없이, PC 가 곧 MSX
+X86MSX 는 펌웨어(UEFI)에서 바로 시작합니다.
+그래서 무선랜·유선랜·소리·터치패드 드라이버를 직접 가지고 있고, 드라이버는 `DRV\` 의 블록 파일로 끼워 넣습니다.
+
+### 2. MIDI 음원 장비가 안에
+MT-32, CM-32L, SC-55, SC-88, SC-8850, JV-1080, XV-3080 같은 음원을 안에서 직접 돌립니다. (음원 롬은 따로 준비)
+
+### 3. 실제 장비처럼 만지는 음원 앞면
+음원의 앞면이 화면에 나오고 LCD, 단추, 음량 손잡이가 움직입니다. USB 의 `.mid` 파일을 골라 바로 연주합니다.
+
+<img src="docs/manual_img/midi_front.png" width="760" alt="SC-55mkII 전면창">
+
+<img src="docs/manual_img/midi_front_mt32.png" width="760" alt="MT-32 전면창">
+
+### 4. X86 Multimedia 카트리지
+저희가 새로 만든 카트리지입니다. **MSX 에서 MP4·MKV 영상과 MP3 를 틉니다.**
+영상 해독과 소리 출력은 카트리지가 맡고, MSX 프로그램(X86MV·X86MP3)은 부르기만 합니다.
+MSX 화면 위에 영상을 겹칠 수 있고, USB 의 파일을 도스 드라이브 없이 바로 읽습니다.
 
 ## 써 보기
 
