@@ -12,6 +12,12 @@ MSX, MSX2, MSX2+, turbo R 의 게임과 프로그램을 키보드·마우스·�
 - **MSX 프로그램 사용설명서** (X86MV·X86MP3·X86FC2·X86MIDI·X86VIEW): [docs/X86프로그램_사용설명서.md](docs/X86프로그램_사용설명서.md)
 - **기종·MIDI 음원 롬 이름 목록:** [docs/X86MSX_기종_MIDI_롬_목록.md](docs/X86MSX_기종_MIDI_롬_목록.md)
 
+## 새 소식 — 1.0.2
+
+- **F12** 를 누를 때마다 믹서 → 세부 믹서 → 닫힘 으로 돕니다.
+- 세부 믹서: 음량은 **↑↓**, 음원 탭은 **Tab**(다음)·**Shift+Tab**(뒤로).
+- 가상 PC 에서 확인했고 실제 PC 에서는 확인하지 않았습니다.
+
 ## 새 소식 — 1.0.1
 
 - `옵션 > 사운드` 메뉴에 **믹서…**(F12) 줄을 넣고 그 아래에 **세부 믹서…**를 두었습니다. 가상 PC 에서 확인했고 실제 PC 에서는 확인하지 않았습니다.
@@ -129,7 +135,7 @@ PCI 장치가 아닌 것은 PCI ID 칸에 USB·ACPI·SMBIOS 번호를 적었습�
 
 ## 소스에서 만들기
 
-이 저장소는 배포판(1.0.1)의 소스입니다. Rust 도구 모음은 `rust-toolchain.toml` 에 적혀 있습니다.
+이 저장소는 배포판(1.0.2)의 소스입니다. Rust 도구 모음은 `rust-toolchain.toml` 에 적혀 있습니다.
 
 ```
 cargo build --release --target x86_64-unknown-uefi -p shell --offline

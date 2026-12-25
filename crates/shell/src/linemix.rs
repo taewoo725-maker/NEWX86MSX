@@ -5,7 +5,7 @@
 //! 음량·끄기는 설정 파일에 남는다(혼자 듣기는 안 남음). 꺼 둔 음원·이 기종에서 안 나는 음원은 탭이 없다.
 //! 창은 기계를 직접 만지지 않는다 — 부르는 쪽이 [`LineMixWin::set_chips`]·[`LineMixWin::feed`] 로 값을 넣고,
 //! 키·마우스가 낸 [`Ev::Op`] 를 기계에 넣는다.
-//! 키: ←→ 줄 · ↑↓ 칩 · `[` `]` 음량 ∓5 · `\` 처음 값 · Space·Enter 켜기/끄기 · S 이 줄만 듣기 · A 모두 켜기 · Esc 닫기.
+//! 키: ←→ 줄 · ↑↓ 음량 ±5 · Tab / Shift+Tab 칩 · `\` 처음 값 · Space·Enter 켜기/끄기 · S 이 줄만 듣기 · A 모두 켜기 · Esc 닫기.
 
 use crate::browse_ui::{ACC, CARD, CHIP, CHIPLINE, DARK, FAINT, LINE, MUTED, OK, ON_ACC, Scale, TEXT, boxed, pick, rect};
 use crate::mixwin::meter_db;
@@ -196,6 +196,11 @@ impl LineMixWin {
 
     /// 키 하나 (키 표 번호 = 세트 1, 확장 키는 + 0x80)
     pub fn key(&mut self, code: u8) -> Ev {
+        self.key_with(code, false)
+    }
+
+    /// Shift 가 눌렸는지까지 (Shift+Tab = 앞 칩)
+    pub fn key_with(&mut self, code: u8, shift: bool) -> Ev {
         let rows = self.rows().max(1);
         match code {
             0x01 => Ev::Close,
@@ -207,10 +212,12 @@ impl LineMixWin {
                 self.sel = (self.sel + 1) % rows;
                 Ev::None
             }
-            0x48 | 0xC8 => self.goto_tab((self.tab + self.n.max(1) - 1) % self.n.max(1)),
-            0x50 | 0xD0 => self.goto_tab((self.tab + 1) % self.n.max(1)),
-            0x1A => self.vol_op(self.sel, -i32::from(STEP)),
-            0x1B => self.vol_op(self.sel, i32::from(STEP)),
+            // Tab = 다음 칩, Shift+Tab = 앞 칩
+            0x0F if shift => self.goto_tab((self.tab + self.n.max(1) - 1) % self.n.max(1)),
+            0x0F => self.goto_tab((self.tab + 1) % self.n.max(1)),
+            // ↑↓ = 음량 (믹서 창과 같음)
+            0x48 | 0xC8 => self.vol_op(self.sel, i32::from(STEP)),
+            0x50 | 0xD0 => self.vol_op(self.sel, -i32::from(STEP)),
             0x2B => self.op(self.sel, LineOp::Vol(100)),
             0x39 | 0x1C | 0x9C => self.op(self.sel, LineOp::Toggle),
             0x1F => self.op(self.sel, LineOp::Solo),
@@ -220,7 +227,7 @@ impl LineMixWin {
     }
 
     /// 마우스·터치패드: 가리키면 그 줄 · 페이더를 누르면 그 음량(끌면 따라감) · 켜기 단추 = 켜기/끄기 · 탭 누르기 = 칩 ·
-    /// 휠 = `[` `]` · 오른쪽 단추 = 닫기
+    /// 휠 = ↑↓ · 오른쪽 단추 = 닫기
     pub fn mouse(&mut self, p: &Ptr) -> Ev {
         if p.press & 2 != 0 {
             return Ev::Close;
@@ -307,7 +314,7 @@ impl LineMixWin {
 
     fn draw_tabs(&mut self, c: &mut Canvas<'_>, k: Scale, x: u32, y: u32, w: u32) {
         let p = |v: u32| k.p(v);
-        let hint = pick("↑ ↓ 칩 바꾸기", "↑ ↓ chip", "↑ ↓ チップ");
+        let hint = pick("Tab / Shift+Tab 칩 바꾸기", "Tab / Shift+Tab chip", "Tab / Shift+Tab チップ");
         let hw = uifont::width(Face::Regular, hint, p(13));
         uifont::draw(c, Face::Regular, x + w.saturating_sub(hw + p(21)), y, p(30), hint, p(13), MUTED, hw + p(2));
         let room = w.saturating_sub(hw + p(21 + 21 + 16));
@@ -475,8 +482,6 @@ fn draw_footer(c: &mut Canvas<'_>, k: Scale, x: u32, y: u32, w: u32) {
     rect(c, x + k.line(), y, w.saturating_sub(2 * k.line()), k.line(), LINE);
     let won = if crate::lang::get() == 0 && uifont::width(Face::Bold, "₩", 16) > 0 { "₩" } else { "\\" };
     let hints = [
-        ("← →", pick("줄 고르기", "voice", "音を選ぶ")),
-        ("[ ]", pick("음량", "volume", "音量")),
         (won, pick("처음 값", "default", "初期値")),
         ("Space", pick("켜기/끄기", "on/off", "オン/オフ")),
         ("S", pick("이 줄만 듣기", "solo", "この音だけ")),

@@ -26,7 +26,7 @@ version = "0.5.8"
 
 [[package]]
 name = "drvmgr"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "drvabi",
  "wifi",
@@ -34,11 +34,11 @@ dependencies = [
 
 [[package]]
 name = "fs"
-version = "1.0.1"
+version = "1.0.2"
 
 [[package]]
 name = "hal"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "drvabi",
 ]
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "io-boot"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "drvabi",
  "drvmgr",
@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "io-svc"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "fs",
  "rt-sched",
@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "io-usb"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "drvabi",
  "fs",
@@ -112,7 +112,7 @@ checksum = "0ca88d725a0a943b096803bd34e73a4437208b6077654cc4ecb2947a5f91618d"
 
 [[package]]
 name = "msx-audio"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "libm",
  "msx-state",
@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "msx-codec"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "msx-simd",
  "msx-types",
@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "msx-core"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "msx-audio",
  "msx-codec",
@@ -144,32 +144,32 @@ dependencies = [
 
 [[package]]
 name = "msx-simd"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "msx-types",
 ]
 
 [[package]]
 name = "msx-state"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "msx-types",
 ]
 
 [[package]]
 name = "msx-synth"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "msx-types",
 ]
 
 [[package]]
 name = "msx-types"
-version = "1.0.1"
+version = "1.0.2"
 
 [[package]]
 name = "msx-video"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "msx-state",
  "msx-types",
@@ -183,7 +183,7 @@ checksum = "63fa2238e662d3d3c1a71168b3278f23422cf9bf76f6943ee6b1c2581d74eb5c"
 
 [[package]]
 name = "net"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "msx-core",
  "smoltcp",
@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "nic-pci"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "drvabi",
  "hal",
@@ -200,14 +200,14 @@ dependencies = [
 
 [[package]]
 name = "rt-sched"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "hal",
 ]
 
 [[package]]
 name = "shell"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "drvabi",
  "drvmgr",
@@ -244,11 +244,11 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "usb-host"
-version = "1.0.1"
+version = "1.0.2"
 
 [[package]]
 name = "wifi"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "net",
 ]

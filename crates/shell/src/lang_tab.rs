@@ -1079,7 +1079,7 @@ pub static TAB: [[&str; LANGS]; N] = [
     ["USB 를 넘겨받지 않아 쓸 수 없음", "Not available: the USB was not taken over", "使えません: USBを使っていません", "", "", "", "", "", "", ""],
     ["메모리가 모자람", "Out of memory", "メモリが足りません", "", "", "", "", "", "", ""],
     ["확인 (Enter)", "OK (Enter)", "OK (Enter)", "", "", "", "", "", "", ""],
-    ["Up/Down 줄, Left/Right 음량 -5/+5, Enter 켜기/끄기, Esc 닫기", "Up/Down row, Left/Right volume -5/+5, Enter on/off, Esc close", "Up/Down 行、Left/Right 音量 -5/+5、Enter オン/オフ、Esc 閉じる", "", "", "", "", "", "", ""],
+    ["Enter 켜기/끄기, Esc 닫기", "Enter on/off, Esc close", "Enter オン/オフ、Esc 閉じる", "", "", "", "", "", "", ""],
     ["마스터 (전체 음량)", "Master (overall volume)", "マスター (全体の音量)", "", "", "", "", "", "", ""],
     ["닫기", "Close", "閉じる", "", "", "", "", "", "", ""],
     ["Up/Down 줄, Enter = PC 키 정하기(그 키를 누름), Left = 이 MSX 키로 바꾼 것을 기본으로, Esc 닫기", "Up/Down row, Enter = set a PC key (press it), Left = reset keys mapped to this MSX key, Esc close", "Up/Down 行、Enter = PCキー設定 (そのキーを押す)、Left = このMSXキーへの変更を標準に戻す、Esc 閉じる", "", "", "", "", "", "", ""],

@@ -84,3 +84,13 @@ impl Win {
     }
 }
 
+/// 믹서 단축키(F12)를 믹서·세부 믹서가 떠 있을 때 받으면: 믹서 → 세부 믹서 → 닫힘 (마스터님 2026-12-25).
+/// `None` = 이 차례와 상관없는 창, `Some(다음 일)` = 지금 창을 닫고 할 일 (`Some(None)` = 다 닫음)
+pub fn mixer_key_next(open: Win) -> Option<Option<Act>> {
+    match open {
+        Win::Mixer => Some(Some(Act::LineMix)),
+        Win::LineMix => Some(None),
+        _ => None,
+    }
+}
+

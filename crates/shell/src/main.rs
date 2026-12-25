@@ -3869,7 +3869,8 @@ impl App<'_> {
                 None => match mk.poll_raw(t, usb.as_deref_mut()) {
                     Some(code) => {
                         content = true;
-                        run.win.key(code)
+                        // 창 키는 `poll_raw` 로 받으므로 Shift 는 단축키 거르개의 수식 키 상태로 (01 왼쪽 · 02 오른쪽)
+                        run.win.key_with(code, mk.hot_mods() & 0x03 != 0)
                     }
                     None => break,
                 },
@@ -14166,6 +14167,18 @@ impl App<'_> {
                 .release_all(&self.hid.remap, &mut self.hid.kbd16); // 창이 떠 있는 동안 놓친 뗌 신호 — 눌린 키 없이 시작 (keep 동작 뒤 메뉴를 다시 열 길은 수식 키를 그대로)
         }
         self.m.dev.io.kbd.copy_from_slice(&self.hid.kbd16[..11]);
+        // 믹서 단축키(F12)는 믹서 → 세부 믹서 → 닫힘 으로 돈다 (돌아갈 창·메뉴 없음)
+        if ur.mk.hot_act == Some(Act::PropsMix)
+            && let Some(next) = ur.choice.and_then(shell::win::mixer_key_next)
+        {
+            ur.mk.hot_act = None;
+            self.menu.hot = next;
+            (self.menu.ret, self.menu.ret_snap, self.menu.snap, self.menu.slot_menu) = (None, None, None, None);
+            if next.is_some() {
+                ur.run = None;
+                return;
+            }
+        }
         // 창이 단축키를 받았으면 다음 프레임에 그 일 (이 창을 연 단축키면 Esc 처럼 닫기만)
         if self.menu.hot_from(&mut ur.mk, opened, false) && self.menu.hot.is_some() {
             ur.run = None;
