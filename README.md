@@ -12,13 +12,17 @@ MSX, MSX2, MSX2+, turbo R 의 게임과 프로그램을 키보드·마우스·�
 - **MSX 프로그램 사용설명서** (X86MV·X86MP3·X86FC2·X86MIDI·X86VIEW): [docs/X86프로그램_사용설명서.md](docs/X86프로그램_사용설명서.md)
 - **기종·MIDI 음원 롬 이름 목록:** [docs/X86MSX_기종_MIDI_롬_목록.md](docs/X86MSX_기종_MIDI_롬_목록.md)
 
+## 새 소식 — 1.0.1
+
+- `옵션 > 사운드` 메뉴에 **믹서…**(F12) 줄을 넣고 그 아래에 **세부 믹서…**를 두었습니다. 가상 PC 에서 확인했고 실제 PC 에서는 확인하지 않았습니다.
+
 ## 새 소식 — 1.0.0
 
 첫 1.0 판입니다. 0.7.0 뒤에 새로 넣고 고친 내용입니다.
 
 - **새로: 세부 믹서** — `옵션 > 사운드 > 세부 믹서…` (믹서 창의 단추로도 열림). 음원의 줄마다 파형·음이름·음량·계기를 보고, 끄거나 그 줄만 듣습니다.
   PSG·SCC·OPLL·OPL·OPM·SN76489·MoonSound·Makoto·FM Towns·MIDI. 지금 있는 음원만 나오고 줄 설정은 `x86msx.ini` 에 남습니다. MIDI 는 파형·계기가 없고 바깥 USB MIDI 기기에는 먹지 않습니다.
-  (2026-12-25 에 세부 믹서를 넣어 같은 1.0.0 판으로 파일을 바꿨습니다. 그 전에 받으셨다면 다시 받아 주세요. 세부 믹서는 실제 PC 에서 확인하지 않았습니다.)
+  (세부 믹서는 실제 PC 에서 확인하지 않았습니다.)
 - **새로: HRA! Y8960 사운드 카트리지** — 카트리지 슬롯 창에서 `F3 > Sound > HRA! Y8960` (SSG 2개, OPLL-EX, OPL2+ADPCM, OPM, SCC, turbo R PCM).
   전용 BASIC 확장 롬(`y8960bas.rom`)은 들어 있지 않습니다. `Machines\Shared Roms\` 에 직접 넣으면 씁니다.
 - **새로: 기종 "FPGA MSX turbo R"** — FS-A1GT + V9968 + Y8960 내장. 기종 폴더와 FS-A1GT 롬은 들어 있지 않습니다.
@@ -125,7 +129,7 @@ PCI 장치가 아닌 것은 PCI ID 칸에 USB·ACPI·SMBIOS 번호를 적었습�
 
 ## 소스에서 만들기
 
-이 저장소는 배포판(1.0.0)의 소스입니다. Rust 도구 모음은 `rust-toolchain.toml` 에 적혀 있습니다.
+이 저장소는 배포판(1.0.1)의 소스입니다. Rust 도구 모음은 `rust-toolchain.toml` 에 적혀 있습니다.
 
 ```
 cargo build --release --target x86_64-unknown-uefi -p shell --offline

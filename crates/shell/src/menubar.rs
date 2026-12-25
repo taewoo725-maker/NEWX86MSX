@@ -412,6 +412,7 @@ pub fn items(m: Menu, out: &mut [Item; MAX_ITEMS]) -> usize {
         // 9.0.23 m_sound: 소리 설정, 구분선, 음량 올리기·내리기·무음, 구분선, 음량 정보 줄 (스테레오는 단축키 RAlt+F9 만 — 대조 점검 44번)
         Menu::Sound => &[
             a(S::MbSoundSet, Act::PropsSound),
+            a(S::MbMixerMenu, Act::PropsMix),
             A(
                 Label::Text(crate::browse_ui::pick("세부 믹서…", "Detail mixer…", "詳細ミキサー…")),
                 Act::LineMix,
