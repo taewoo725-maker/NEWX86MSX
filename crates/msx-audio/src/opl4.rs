@@ -318,6 +318,10 @@ pub struct Opl4 {
     fm_prev_l: i32,
     pcm_last_l: i32,
     pcm_prev_l: i32,
+    /// FM 18 채널마다 음량·끄기 (세부 믹서, 상태에는 안 적음)
+    pub fm_lines: crate::lines::Lines<18>,
+    /// 웨이브 24 채널마다 음량·끄기 (세부 믹서, 상태에는 안 적음)
+    pub wave_lines: crate::lines::Lines<24>,
 }
 
 impl Default for Opl4 {
@@ -551,7 +555,42 @@ impl Opl4 {
             fm_prev_l: 0,
             pcm_last_l: 0,
             pcm_prev_l: 0,
+            fm_lines: crate::lines::Lines::new(),
+            wave_lines: crate::lines::Lines::new(),
         }
+    }
+
+    /// FM 채널 `c`(0~17)의 연결 방식과 지금 음. 4연산자의 둘째 자리는 [`crate::lines::Voice::Pair`], 리듬 채널은 [`crate::lines::Voice::Rhythm`]
+    pub fn line_fm_voice(&self, c: usize) -> (crate::lines::Voice, crate::lines::Note) {
+        use crate::lines::{Note, Voice, note_of};
+        let c = c.min(17);
+        let (b, cc) = (c / 9, c % 9);
+        let con4 = if self.is_new() { self.fmreg[0x104] & 0x3F } else { 0 };
+        if cc < 6 && con4 >> (b * 3 + cc % 3) & 1 != 0 && cc >= 3 {
+            return (Voice::Pair, Note::Off);
+        }
+        let ch = &self.ch[c];
+        let r = self.fmreg[0xBD];
+        if r & 0x20 != 0 && b == 0 && cc >= 6 {
+            // 6 = BD, 7 = HH+SD, 8 = TOM+CYM (Note::Drums 비트: 0 BD · 1 SD · 2 TOM · 3 CYM · 4 HH)
+            let bits = match cc {
+                6 => r >> 4 & 1,
+                7 => (r >> 2 & 2) | (r << 4 & 16),
+                _ => (r & 4) | (r << 2 & 8),
+            };
+            return (Voice::Rhythm, if bits == 0 { Note::Off } else { Note::Drums(bits) });
+        }
+        let voice = Voice::Fm(ch.cnt & 1);
+        let note = if ch.kon == 0 { Note::Off } else { note_of((u64::from(ch.fnum) * u64::from(FM_RATE_HZ) * 1000) << ch.block >> 20) };
+        (voice, note)
+    }
+
+    /// 웨이브 채널 `c`(0~23)의 웨이브 번호와 울림 (표본마다 음높이가 달라 음이름은 없음)
+    pub fn line_wave_voice(&self, c: usize) -> (crate::lines::Voice, crate::lines::Note) {
+        use crate::lines::{Note, Voice};
+        let c = c.min(23);
+        let num = u16::try_from(self.r_wave_num(c)).unwrap_or(0);
+        (Voice::Sample(num), if self.pch[c].eg_state == 0 { Note::Off } else { Note::Play })
     }
 
     /// 원본 `opl4_reset` (웨이브 메모리는 건드리지 않음)
@@ -835,6 +874,10 @@ impl Opl4 {
                 let fbm = self.fb_mod(m, ch.fb);
                 let o1 = self.op_out(m, &ch, fbm, -1);
                 out = if ch.cnt & 1 != 0 { o1 + self.op_out(k, &ch, 0, -1) } else { self.op_out(k, &ch, o1, -1) };
+            }
+            let out = self.fm_lines.gain(c, out);
+            if self.fm_lines.watching() {
+                self.fm_lines.tap(c, out * 4);
             }
             let ol = if nw { ch.outl != 0 } else { true };
             let orr = if nw { ch.outr != 0 } else { true };
@@ -1257,6 +1300,10 @@ impl Opl4 {
             env = W_MAX_ATT;
         }
         let v = vol_factor(vol_factor(smp, env as u32), self.pch[c].total_level >> 8);
+        let v = self.wave_lines.gain(c, v);
+        if self.wave_lines.watching() {
+            self.wave_lines.tap(c, v);
+        }
         out[0] += (v * cache.pan_l as i32) >> 5;
         out[1] += (v * cache.pan_r as i32) >> 5;
         let step = if lfo_on && cache.pm_depth != 0 {

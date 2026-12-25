@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-07
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! YM64 (YM2164 OPP / YM2151 OPM FM 음원, Yamaha SFG 카트리지용) — 9.0.23 `src/ym64.c`·`ym64.h`·`ym64_tab.h` 이식.
 //!
 //! 8채널 × 연산자 4, 알고리즘 8, 되먹임, DT1·DT2·MUL, 엔벌로프(AR·D1R·D1L·D2R·RR, 키 스케일), LFO(톱니·사각·삼각·잡음, AM·PM),
@@ -196,6 +196,8 @@ pub struct Ym64 {
     inc_dirty: u8,
     /// true = YM2164(OPP, 타이머 B 가 2048 클록 단위), false = YM2151(OPM, 1024 클록). 리셋해도 그대로.
     pub opp: bool,
+    /// 줄(채널 8개)마다 음량·끄기 (세부 믹서, 상태에는 안 적음)
+    pub lines: crate::lines::Lines<8>,
 }
 
 /// 위상 증가: 반음 1/64 단위 S (A4 = 3584) → 32비트 위상 증가
@@ -235,6 +237,7 @@ impl Ym64 {
             noise_out: 0,
             inc_dirty: 0,
             opp,
+            lines: crate::lines::Lines::new(),
         };
         o.reset();
         o
@@ -271,6 +274,7 @@ impl Ym64 {
     /// 리셋. 칩 종류(`opp`)는 그대로 둔다.
     pub fn reset(&mut self) {
         let opp = self.opp;
+        self.lines.clear();
         self.reg = [0; 256];
         self.addr = 0;
         self.op = [OpmOp::default(); 32];
@@ -631,6 +635,10 @@ impl Ym64 {
                 };
                 out = out - self.op[31].out + nz;
             }
+            out = self.lines.gain(ch, out);
+            if self.lines.watching() {
+                self.lines.tap(ch, out * 2);
+            }
             if c & 0x40 != 0 {
                 sl_ += out;
             }
@@ -639,6 +647,20 @@ impl Ym64 {
             }
         }
         (sl_, sr)
+    }
+
+    /// 채널 `ch`(0~7)의 알고리즘과 지금 음 (3.58 MHz 의 KC 음이름 기준)
+    pub fn line_voice(&self, ch: usize) -> (crate::lines::Voice, crate::lines::Note) {
+        use crate::lines::{Note, Voice};
+        let ch = ch.min(7);
+        let voice = Voice::Alg(self.reg[0x20 + ch] & 7);
+        if !(0..4).any(|k| self.op[k * 8 + ch].key != 0) {
+            return (voice, Note::Off);
+        }
+        let kc = i32::from(self.reg[0x28 + ch] & 0x7F);
+        let n = kc & 15;
+        // KC 음 번호 0 = C#, A = 8 번째 → MIDI (A4 = 69)
+        (voice, Note::Midi(((kc >> 4) * 12 + n - (n >> 2) + 13).clamp(0, 127) as u8))
     }
 
     /// 울리는 연산자가 있으면 true.

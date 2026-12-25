@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-11
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! 껍데기 동작 번호 [`Act`] — 9.0.23 `kernel/fe.c` 의 `A_*` 열거(메뉴 항목·단축키가 부르는 일)에서 R 의 메뉴 막대·단축키 표가 쓰는 것.
 //!
 //! 단축키 표([`crate::shortcuts`])와 메뉴 막대([`crate::menubar`])는 이 값만 주고받고, 하는 일은 `main.rs` 의 동작 처리(`run_act`)가 한다.
@@ -112,6 +112,8 @@ pub enum Act {
     Camera,
     PropsMix,
     MidiMix,
+    /// 세부 믹서 (음원 칩의 소리 줄마다, `linemix`)
+    LineMix,
     /// MIDI 전면창 (MIDI 설정과 별개의 창: 음원 전면판을 보고 만진다)
     MidiFront,
     LangWin,

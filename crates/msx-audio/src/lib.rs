@@ -21,6 +21,7 @@ use msx_state::st_fields;
 pub mod dacband;
 pub mod engine;
 pub mod fmtchip;
+pub mod lines;
 pub mod nuked_opll;
 pub mod opl;
 pub mod opl4;

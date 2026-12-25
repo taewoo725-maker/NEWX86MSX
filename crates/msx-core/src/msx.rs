@@ -527,6 +527,12 @@ pub struct Sound {
     /// 음소거·꺼진 칩 살피기 (설정 창 소리 탭)
     pub gate: SndGate,
     pub pcm: Pcm,
+    /// turbo R PCM·카트리지 DAC 줄의 음량·끄기 (세부 믹서, 저장하지 않음)
+    pub pcm_lines: msx_audio::lines::Lines<1>,
+    /// 세부 믹서에서 남기는 음량·끄기 (설정 — 상태 파일에는 안 적음)
+    pub line_cfg: linemix::LineCfg,
+    /// 세부 믹서가 파형을 모으는 탭
+    pub(crate) line_watched: Option<linemix::LineChip>,
     /// PCM(DAC) 대역 제한기 (소리 흐름의 일시 값이라 저장하지 않음)
     pub dac: msx_audio::dacband::DacBand,
     /// FM 칩 → 48 kHz 를 창 사인으로 할지 (설정, 저장하지 않음. 꺼져 있으면 9.0.23 과 같은 직선 보간)
@@ -830,6 +836,8 @@ pub struct MidiSynth<'a> {
     dev_lvl: [i32; crate::mididev::MIDI_DEV_MAX],
     /// 기계 틀이 없을 때의 소프트웨어 음원 한 대의 크기 맞춤 배수 (Q12)
     solo_lvl: i32,
+    /// 세부 믹서의 MIDI 채널 줄 (음원에 가는 바이트를 고침)
+    lines: linemix::LineMidi,
 }
 
 /// 미리 만들어 두는 쿠션 깊이의 최대 (프레임). 2026-12-13: 예전(늦은 뒤에야 생기는 쿠션 — 첫 늦음은 16 ms 무음)을 바꿔, 처음부터 이만큼 쌓아 두고 튼다.
@@ -1760,6 +1768,7 @@ impl MidiSynth<'_> {
             jack_off: 0,
             midibus: None,
             midi_dev_eng: [MidiEngine::None; crate::mididev::MIDI_DEV_MAX],
+            lines: linemix::LineMidi::new(),
             soft_midi_idle: true,
             midi_rendered: 0,
             midi_idle_frames: 0,
@@ -3040,6 +3049,9 @@ impl<'a, O: IoObserver> Msx<'a, O> {
                 gate: SndGate::new(),
                 psg: Psg::new(),
                 pcm: Pcm { da: 0x80, last: 0, n: 0, t: [0; PCM_MAX], v: [0; PCM_MAX] },
+                pcm_lines: msx_audio::lines::Lines::new(),
+                line_cfg: linemix::LineCfg::new(),
+                line_watched: None,
                 dac: msx_audio::dacband::DacBand::new(0x80),
                 fm_sinc: false,
                 sinc: msx_audio::sincres::SincTab::empty(),
@@ -3196,6 +3208,7 @@ impl<'a, O: IoObserver> Msx<'a, O> {
                     mt_meter: None,
                     pipe: None,
                     away: false,
+                    lines: linemix::LineMidi::new(),
                     mirror: GsMirror::none(),
                     want_mirror: false,
                     gw: GapWatch::EMPTY,
@@ -3245,6 +3258,7 @@ impl<'a, O: IoObserver> Msx<'a, O> {
             g.reset(); // 슬롯 리셋이 Geo3D 엔진도 리셋 (9.0.23 8.7.0)
         }
         self.io.ppi_c = 0;
+        self.lines_reset();
         self.io.f4_status = if self.io.f4 == 2 { 0xFF } else { 0x00 };
         self.io.av_reg = [0; 3];
         // 9.0.23 fw_reset: mat_turbo·SRAM·mat_switch 는 그대로
@@ -3473,6 +3487,7 @@ impl<'a, O: IoObserver> Msx<'a, O> {
     /// 상태를 불러온 뒤 (`state::load_machine` 끝): 9.0.23 은 저장 상태에 호스트 함수 주소·진행 중 명령이 들어 있어 불러온 뒤 `netcard_reset` + 호스트를 다시 붙인다
     /// (`msx_state_load`). 호스트는 `net_host` 가 그대로 가지고 있다. IRQ 선은 다음 `sync_int` 때 맞는다 (9.0.23 도 같음).
     pub(crate) fn state_fixup(&mut self) {
+        self.lines_reset(); // 불러온 상태에는 줄 설정이 없으므로 남긴 값을 다시
         if let Some(y) = self.ext.y8960.as_mut() {
             y.fixup();
         }
@@ -3497,6 +3512,7 @@ impl<'a, O: IoObserver> Msx<'a, O> {
     /// MSX-AUDIO(9.0.23 은 한 대 = 자리 0)가 켜져 있고 파일에서도 켜져 있었으면(`audio_on`) 리셋한 뒤 20h~FFh·08h·01h 를(`Y895` 덩이) 쓰고 ADPCM 샘플 RAM 을(`YRAM`) 덮는다.
     /// 9.0.23 은 `audio_on` 이 꺼진 파일이면 칩을 끈다: 이 판은 슬롯 없는 자리(기종 내장)만 끈다 (카트리지가 가진 자리는 그 카트리지가 정함 — 상태 가져오기는 같은 카트리지일 때만 받으므로 어긋나지 않음)
     pub(crate) fn c_sound_fixup(&mut self, opll: &[u8; 64], y895: &[u8; 256], audio_on: bool, yram: Option<&[u8]>) {
+        self.lines_reset();
         if self.opll_on() {
             let mu = &mut self.ext.music;
             mu.opll.reset(); // OPLL_reset
@@ -3955,6 +3971,7 @@ impl<'a, O: IoObserver> Msx<'a, O> {
         let away = self.ext.synth.away;
         let mut dropped = 0u32;
         let pend = &mut self.ext.synth.pend;
+        let lm = &mut self.ext.synth.lines;
         // MT-32 엔진은 하나 — 바이트마다 MSX 가 보낸 시각(프레임 안)을 붙여 흐름 해석기에 (프레임 경계에 음이 몰리지 않게)
         let mut mt = self.ext.synth.mt32.as_deref_mut();
         let mut cm = self.ext.synth.cm.as_deref_mut();
@@ -3963,6 +3980,7 @@ impl<'a, O: IoObserver> Msx<'a, O> {
             let ahead = mt32_ahead(t);
             let mut to = |i: usize, x: u8| {
                 let e = eng.get(i).copied().unwrap_or(MidiEngine::None);
+                let x = lm.filter(i, x); // 세부 믹서 (모두 켜짐·100 이면 그대로)
                 match e {
                     // GM·SC-55 는 쌓아 두었다가 다음 렌더에서 시각 자리에 넣음 (가득 차면 바로 — 음원이 일꾼에 가 있으면 넣을 곳이 없어 버림)
                     MidiEngine::Gm => {
@@ -4025,6 +4043,7 @@ impl<'a, O: IoObserver> Msx<'a, O> {
             self.ext.synth.sc_quiet = 0;
         }
         self.ext.synth.pipe_stat.dropped = self.ext.synth.pipe_stat.dropped.saturating_add(dropped);
+        self.line_midi_flush();
     }
 
     /// 이번 프레임에 MSX 가 UART(MSX-MIDI·SFG·Music Module)로 보낸 바이트를 꽂힌 기계들에게. 기계 틀이 없으면 아무 일도 안 함
@@ -4126,6 +4145,8 @@ impl<'a, O: IoObserver> Msx<'a, O> {
     pub fn midi_apply(&mut self) {
         self.midi_apply_inner();
         self.ext.synth.level_refresh(); // 기계마다 정한 음원에 맞춰 소리 크기 맞춤 배수도 (음원은 이 코어에 있음 — 위에서 `midi_home`)
+        self.ext.synth.lines.resend(); // 새로 켜진 음원에 세부 믹서의 채널 음량
+        self.line_midi_flush();
     }
 
     fn midi_apply_inner(&mut self) {
@@ -4193,7 +4214,10 @@ impl<'a, O: IoObserver> Msx<'a, O> {
             let Some(bus) = self.ext.synth.midibus.as_deref_mut() else { return };
             let (mut gm, mut mt, mut sc) = (self.ext.synth.gm.as_deref_mut(), self.ext.synth.mt32.as_deref_mut(), self.ext.synth.sc55.as_deref_mut());
             let (mut b, mut k) = ([0u8; 256], 0usize); // MT-32 흐름 해석기에는 모아서
-            bus.replay(i, &mut |_, x| match e {
+            let lm = &mut self.ext.synth.lines;
+            bus.replay(i, &mut |_, x| {
+                let x = lm.filter(i, x);
+                match e {
                 MidiEngine::Gm => {
                     if let Some(g) = gm.as_deref_mut() {
                         g.midi(i, x);
@@ -4215,6 +4239,7 @@ impl<'a, O: IoObserver> Msx<'a, O> {
                     }
                 }
                 MidiEngine::None => {}
+                }
             });
             if k > 0
                 && let Some(s) = mt
@@ -5061,6 +5086,7 @@ impl<'a, O: IoObserver> Msx<'a, O> {
 
     /// 9.0.23 `msx_run_frame` 끝의 섞기 (PSG ×1.196 + 카트리지 DAC + 두 번째 PSG ×1.14 + SCC 카트리지들, 이 기계에 있는 음원만). 합(audio)과 좌우(out_l/out_r).
     fn mix(&mut self, now: Cycles) {
+        self.lines_frame(); // 세부 믹서에 남긴 값 (새로 꽂은 카트리지·새로 만든 칩에도)
         self.mix_sel(now, None);
     }
 
@@ -5165,7 +5191,11 @@ impl<'a, O: IoObserver> Msx<'a, O> {
                 let mut band = [0i32; FRAME_MAX];
                 self.sound.dac.run(init, &p.t[..p.n], &p.v[..p.n], frame_t, &mut band[..n]);
                 for (i, &lv) in band[..n].iter().enumerate() {
-                    add_mono!(i, lv * 55 * i32::from(self.sound.vol_pcm) / 100 / 256, Ch::Pcm);
+                    let v = self.sound.pcm_lines.gain(0, lv * 55 * i32::from(self.sound.vol_pcm) / 100 / 256);
+                    if self.sound.pcm_lines.watching() {
+                        self.sound.pcm_lines.tap(0, v * 2);
+                    }
+                    add_mono!(i, v, Ch::Pcm);
                 }
             }
             self.sound.pcm.last = self.sound.pcm.da;
@@ -5416,7 +5446,8 @@ impl<'a, O: IoObserver> Msx<'a, O> {
                         }
                         if self.ext.music.opll_quiet < 8192 {
                             self.ext.music.opll_last = i32::from(self.ext.music.alt.calc(&mut self.ext.music.opll));
-                            if self.ext.music.opll_last != 0 {
+                            // 세부 믹서로 줄을 꺼서 조용한 것은 "쉼" 으로 보지 않음
+                            if self.ext.music.opll_last != 0 || self.ext.music.alt.line_held(&self.ext.music.opll) {
                                 self.ext.music.opll_quiet = 0;
                             } else {
                                 self.ext.music.opll_quiet += 1;
@@ -8378,6 +8409,8 @@ impl<O: IoObserver> Msx<'_, O> {
 }
 
 mod sndeng;
+/// 세부 믹서: 칩마다 소리 줄
+pub mod linemix;
 
 /// 진단 칸이라 기계 비교(저장·불러오기 시험의 `{:?}`)에는 넣지 않는다 — 저장되지 않고, 켠 뒤 센 프레임만 다르다
 impl core::fmt::Debug for GapWatch {

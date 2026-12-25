@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-23
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! 파일 고르기 창의 새 모양 — 시안 `docs/ui_시안_20261203/Browse.dc.html` 의 치수·색을 그대로 옮긴 것(1280×800 기준 점).
 //! 시안에 없는 지금 항목(`ROMtype` 칸, F2·F3·F4·F5·Ins·Del 키)은 같은 모양으로 남긴다.
 
@@ -68,6 +68,15 @@ impl Scale {
             Self { num: w, den: 1080 }
         } else {
             Self { num: h, den: 800 }
+        }
+    }
+
+    /// `uw`×`uh` 점 설계가 화면에 들어가는 배율 (세부 믹서: 1280×800)
+    pub(crate) fn fit(w: u32, h: u32, uw: u32, uh: u32) -> Self {
+        if u64::from(w) * u64::from(uh) < u64::from(h) * u64::from(uw) {
+            Self { num: w, den: uw }
+        } else {
+            Self { num: h, den: uh }
         }
     }
 

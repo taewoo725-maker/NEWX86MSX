@@ -698,6 +698,7 @@ fn behind_popup_act(a: Act) -> bool {
             | Act::NetWired
             | Act::MidiMix
             | Act::MidiFront
+            | Act::LineMix
             | Act::LangWin
             | Act::LangMenu
             | Act::MachineSel
@@ -1586,6 +1587,14 @@ struct MixRun {
     redraw: bool,
     done: bool,
     /// 계기를 마지막으로 넣은 기계 프레임
+    fed: u64,
+}
+
+/// 세부 믹서 창의 상태 (`App::linemix_open`·`App::linemix_step`)
+struct LmRun {
+    win: shell::linemix::LineMixWin,
+    done: bool,
+    /// 값을 마지막으로 넣은 때 (기계 프레임 / 2 — 30 번/초면 충분)
     fed: u64,
 }
 
@@ -3620,7 +3629,7 @@ impl App<'_> {
     ) {
         self.front_behind(t, fw, ur.sc);
         if a == Act::PropsMix {
-            let mut mx = self.mixer_open(t);
+            let mut mx = self.mixer_open(t, false);
             while !mx.done {
                 self.mixer_step(t, tsc_hz, &mut *ui.pers, &mut ur.mk, ui.live.usbio.as_mut(), ur.sc, &mut mx);
                 if let Some(h) = ur.mk.hot_act.take() {
@@ -3694,8 +3703,12 @@ impl App<'_> {
         self.disp.blit_all(t);
     }
 
-    fn mixer_open(&mut self, t: &BspToken) -> MixRun {
-        let win = shell::mixwin::MixerWin::new(|c| self.m.dev.ch_present(c));
+    /// `detail` = "세부 믹서…" 단추를 둠 (MIDI 전면창 위에서는 다른 창을 열 수 없어 뺌)
+    fn mixer_open(&mut self, t: &BspToken, detail: bool) -> MixRun {
+        let mut win = shell::mixwin::MixerWin::new(|c| self.m.dev.ch_present(c));
+        if detail {
+            win = win.with_detail();
+        }
         self.win_open(t);
         self.disp.live_dirty = None;
         MixRun {
@@ -3793,8 +3806,93 @@ impl App<'_> {
                     };
                 }
                 shell::mixwin::MixEvent::Close => run.done = true,
+                shell::mixwin::MixEvent::Detail => {
+                    // 단축키를 누른 것처럼 넘김: 세부 믹서를 닫으면 이 창으로 돌아옴
+                    run.done = true;
+                    mk.hot_act = Some(Act::LineMix);
+                }
                 shell::mixwin::MixEvent::None => {}
             }
+        }
+    }
+    /// 세부 믹서 열기: 화면 아래 팝업, MSX 는 계속 돈다
+    fn linemix_open(&mut self, t: &BspToken) -> LmRun {
+        self.win_open(t);
+        self.disp.live_dirty = None;
+        LmRun {
+            win: shell::linemix::LineMixWin::new(),
+            done: false,
+            fed: u64::MAX,
+        }
+    }
+    /// 세부 믹서의 줄 값(이름·음·음량, `wave` 면 파형·계기도)을 기계에서 창으로
+    fn linemix_feed(&mut self, win: &mut shell::linemix::LineMixWin, wave: bool) {
+        use msx::linemix::{LineChip, MAX_CHIPS, WAVE};
+        let mut chips = [LineChip::Psg; MAX_CHIPS];
+        let n = self.m.dev.line_chips(&mut chips);
+        win.set_chips(&chips[..n], |c| self.m.dev.line_rows(c));
+        let Some(c) = win.chip() else { return };
+        self.m.dev.line_watch(Some(c));
+        for r in 0..win.rows() {
+            let info = self.m.dev.line_info(c, r);
+            if wave {
+                let mut w = [0i16; WAVE];
+                let peak = self.m.dev.line_read(c, r, &mut w);
+                win.feed(r, info, &w, peak);
+            } else {
+                win.set_info(r, info);
+            }
+        }
+    }
+    /// 세부 믹서의 한 프레임: 키·마우스를 기계에 바로 넣고, 바뀐 타일만 다시 그림. 닫히면 `run.done`
+    fn linemix_step(
+        &mut self,
+        t: &BspToken,
+        mk: &mut MenuKeys,
+        mut usb: Option<&mut io_boot::Storage>,
+        sc: u32,
+        run: &mut LmRun,
+    ) {
+        use shell::linemix::Ev;
+        let mut content = false;
+        let tick = self.m.frame.wrapping_add(self.midi.held_frames) / 2;
+        if tick != run.fed {
+            run.fed = tick;
+            self.linemix_feed(&mut run.win, true);
+            content = true;
+        }
+        let mouse = self.win_ptr().map(|p| run.win.mouse(&p));
+        let mut next = mouse;
+        loop {
+            let ev = match next.take() {
+                Some(e) => e,
+                None => match mk.poll_raw(t, usb.as_deref_mut()) {
+                    Some(code) => {
+                        content = true;
+                        run.win.key(code)
+                    }
+                    None => break,
+                },
+            };
+            match ev {
+                Ev::Op(c, r, op) => {
+                    self.m.dev.line_op(c, r, op);
+                    self.cur.linemix = *self.m.dev.line_cfg(); // 자동 저장에 함께 (혼자 듣기는 안 남음)
+                    self.linemix_feed(&mut run.win, false);
+                    content = true;
+                }
+                Ev::Chip => {
+                    self.linemix_feed(&mut run.win, false);
+                    content = true;
+                }
+                Ev::Close => run.done = true,
+                Ev::None => {}
+            }
+        }
+        content |= mouse.is_some();
+        if core::mem::take(&mut self.disp.live_redraw) || content {
+            let ptr = self.ptr_draw(sc);
+            self.disp.paint_tiles(t, ptr, content, |cv| run.win.draw(cv));
         }
     }
     /// 입력 장치 창 열기 (9.0.23 속성 창 조이스틱·마우스 탭): 화면을 올리고 상태를 만든다
@@ -4175,6 +4273,7 @@ impl App<'_> {
         // 믹서는 이 고리가 가진다 (MSX 밖 기계, 마스터님 2026-12-12): MSX 는 프레임 끝에 채널 입력판(MSX 음원 / MIDI)만 채우고,
         // 섞기(`Sound::mix_down`)는 아래에서 프레임마다 이 고리가 부른다 — MSX 가 멈춰 있어도 MIDI 판은 섞여 나간다
         self.m.dev.sound.ext_mix = true;
+        self.m.dev.set_line_cfg(&self.cur.linemix); // 저장한 세부 믹서 값 (같으면 바로 돌아옴)
         // 전면창이 MSX 를 멈춰 둔 동안(MSX 가 MIDI 를 내지 않을 때 연 전면창)도 일시 정지처럼 MIDI 만
         if self.misc.mode.paused() || self.midi.hold {
             // MIDI 기기·믹서는 MSX 와 따로 도는 기계 (마스터님 2026-12-12): MSX 가 멈춰도 MIDI 는 제 박자로 — 울리던 음이 이어지고 스피커로 나간다.
@@ -13488,7 +13587,7 @@ impl App<'_> {
         match ur.choice {
             Some(Win::Mixer) => {
                 // 믹서 창: 바꾸면 곧바로 기계·출력에 넣는다(닫은 뒤 첫 프레임부터 들림). "설정 저장" = 지금 설정 통째로(옵트인, 넘겨받은 USB 에만)
-                let mut mx = self.mixer_open(t);
+                let mut mx = self.mixer_open(t, true);
                 while !mx.done && ur.mk.hot_act.is_none() {
                     self.mixer_step(
                         t,
@@ -13501,6 +13600,15 @@ impl App<'_> {
                     );
                     self.live_wait_mk(&mut ui.live, &mut ur.mk);
                 }
+            }
+            Some(Win::LineMix) => {
+                // 세부 믹서: 칩의 소리 줄마다 음량·끄기 (설정에 저장)·혼자 듣기 (저장 안 함). 닫으면 파형 모으기를 끔
+                let mut lm = self.linemix_open(t);
+                while !lm.done && ur.mk.hot_act.is_none() {
+                    self.linemix_step(t, &mut ur.mk, ui.live.usbio.as_mut(), ur.sc, &mut lm);
+                    self.live_wait_mk(&mut ui.live, &mut ur.mk);
+                }
+                self.m.dev.line_watch(None);
             }
             Some(Win::MidiMix) => {
                 // MIDI 믹서 창 (U-15, 9.0.23 `fe_midimix.inc` 창 19): 기계마다 음량·좌우·끄기·받는 채널. 값은 기계에 바로 (MSX 는 계속 돈다).

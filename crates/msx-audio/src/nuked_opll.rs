@@ -743,7 +743,14 @@ pub struct NukedOpll {
     head: u16,
     len: u16,
     wait: u8,
+    /// 직전 표본에서 줄 음량을 곱하기 전 값이 0 이 아니었나 (줄을 꺼서 조용한 것과 진짜 조용함 가르기)
+    live: bool,
 }
+
+/// 걸음(한 표본 18 개) 가운데 이 자리의 가락 출력이 어느 줄인가 (`None` = 줄이 아님). 줄 번호는 [`crate::opll::Opll`] 의 출력 14 개와 같음
+const MELODY_LINE: [Option<u8>; 18] = [None, Some(6), Some(7), Some(8), None, None, None, Some(0), Some(1), Some(2), None, None, None, Some(3), Some(4), Some(5), None, None];
+/// 리듬 출력 자리: 9 BD · 10 HH · 11 SD · 12 TOM · 13 CYM
+const RHYTHM_LINE: [Option<u8>; 18] = [Some(12), Some(9), Some(11), Some(10), Some(9), Some(12), Some(11), None, None, None, Some(13), Some(10), None, None, None, None, None, Some(9)];
 
 impl Default for NukedOpll {
     fn default() -> Self {
@@ -753,7 +760,7 @@ impl Default for NukedOpll {
 
 impl NukedOpll {
     pub fn new() -> Self {
-        let mut s = Self { chip: Core::default(), queue: [0; QUEUE], head: 0, len: 0, wait: 0 };
+        let mut s = Self { chip: Core::default(), queue: [0; QUEUE], head: 0, len: 0, wait: 0, live: false };
         s.reset();
         s
     }
@@ -775,7 +782,8 @@ impl NukedOpll {
         self.len += 1;
     }
 
-    fn step(&mut self) -> i32 {
+    /// 쓰기 줄을 한 걸음 처리하고 칩을 한 걸음 돌림 → (가락, 리듬) 출력
+    fn step_pair(&mut self) -> (i16, i16) {
         if self.wait > 0 {
             self.wait -= 1;
         } else if self.len > 0 {
@@ -786,8 +794,17 @@ impl NukedOpll {
             self.chip.write(port, w as u8);
             self.wait = if port != 0 { WAIT_DATA } else { WAIT_ADDR } - 1;
         }
-        let (m, r) = self.chip.clock();
+        self.chip.clock()
+    }
+
+    fn step(&mut self) -> i32 {
+        let (m, r) = self.step_pair();
         i32::from(m) + i32::from(r)
+    }
+
+    /// 지난 표본에 (줄 음량을 곱하기 전) 소리가 있었나
+    pub fn live(&self) -> bool {
+        self.live
     }
 
     /// 표본 하나 (clk/72 Hz). 크기는 emu2413 에 맞춤 (칸 하나 ±255 → ±2040)
@@ -796,6 +813,39 @@ impl NukedOpll {
         for _ in 0..18 {
             sum += self.step();
         }
+        self.live = sum != SILENCE;
+        crate::sat_i16((sum - SILENCE) * 8)
+    }
+
+    /// [`NukedOpll::calc`] 에 줄마다 음량·파형을 더한 것 (세부 믹서). 모두 켜짐·100 이면 값이 같음.
+    /// 자리마다 쉬는 값(1)에서 벗어난 만큼에 음량을 곱한다 — 끄면 그 자리는 아무것도 안 낼 때와 같음
+    pub fn calc_lines(&mut self, lines: &mut crate::lines::Lines<14>) -> i16 {
+        if !lines.cut() && !lines.watching() {
+            return self.calc();
+        }
+        let (mut sum, mut raw) = (0i32, 0i32);
+        let mut one = [0i32; 14];
+        for _ in 0..18 {
+            let at = self.chip.cycles as usize % 18;
+            let (m, r) = self.step_pair();
+            for (v, line) in [(i32::from(m), MELODY_LINE[at]), (i32::from(r), RHYTHM_LINE[at])] {
+                raw += v;
+                sum += match line {
+                    Some(l) => {
+                        let d = lines.gain(usize::from(l), v - 1);
+                        one[usize::from(l)] += d;
+                        1 + d
+                    }
+                    None => v,
+                };
+            }
+        }
+        if lines.watching() {
+            for (i, &v) in one.iter().enumerate() {
+                lines.tap(i, v * 8 * 6);
+            }
+        }
+        self.live = raw != SILENCE;
         crate::sat_i16((sum - SILENCE) * 8)
     }
 }

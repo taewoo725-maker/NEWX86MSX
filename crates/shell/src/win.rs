@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-10
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! 화면 위 창 [`Win`] — 메뉴·단축키로 고른 동작이 여는 창 (구조조정 P4 단계 1, 옛 `main.rs` 의 `win_choice` 번호 2~41).
 //!
 //! 창을 여는 동작([`Act`])은 [`Win::of_act`] 로 창이 되고, `main.rs` 의 창 블록이 이 값으로 받는다.
@@ -28,6 +28,8 @@ pub enum Win {
     MidiMix,
     /// MIDI 전면창 (새 창 — 옛 번호 없음, 42 를 붙임, `midifront`)
     MidiFront,
+    /// 세부 믹서 (새 창 — 옛 번호 없음, 43 을 붙임, `linemix`)
+    LineMix,
     /// X86MSX R 에 대하여 (옛 32, `aboutwin`)
     About,
     /// 카메라 창 (`camwin`)
@@ -57,6 +59,7 @@ impl Win {
             Act::About => Some(Win::About),
             Act::MidiMix => Some(Win::MidiMix),
             Act::MidiFront => Some(Win::MidiFront),
+            Act::LineMix => Some(Win::LineMix),
             _ => None,
         }
     }
@@ -73,6 +76,7 @@ impl Win {
             Win::Input => 8,
             Win::MidiMix => 19,
             Win::MidiFront => 42,
+            Win::LineMix => 43,
             Win::About => 32,
             Win::Camera => 10,
             Win::Props => 41,

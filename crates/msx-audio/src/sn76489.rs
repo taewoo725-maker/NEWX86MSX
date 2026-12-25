@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-11-28
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! TI SN76489 (Joyrex PSG 카트리지의 칩, 포트 F0h 쓰기 전용) — 9.0.23 `src/sn76489.c` 를 한 줄씩 옮긴 것.
 //!
 //! blueMSX `SN76489.c` (Daniel Vik, GPL v2 이상) 의 알고리즘: 감쇠표(VOL_FULL), 레지스터 쓰기 규칙, 톤 반전·꼭대기 보간(`tone_interp`),
@@ -49,6 +49,8 @@ pub struct Sn76489 {
     pub next_sample_fp: u64,
     pub buf: [i16; FRAME_MAX],
     pub buf_n: usize,
+    /// 줄(톤 3 + 잡음)마다 음량·끄기 (세부 믹서, 상태에는 안 적음)
+    pub lines: crate::lines::Lines<4>,
 }
 
 impl Sn76489 {
@@ -70,6 +72,7 @@ impl Sn76489 {
             next_sample_fp: 0,
             buf: [0; FRAME_MAX],
             buf_n: 0,
+            lines: crate::lines::Lines::new(),
         }
     }
 
@@ -129,13 +132,22 @@ impl Sn76489 {
     fn gen_sample(&mut self) {
         let mut sample: i32 = 0;
         for i in 0..3 {
-            if self.tone_interp[i] > FLT_MIN {
-                sample += (VOLT_TABLE[self.regs[2 * i + 1] as usize] as f32 * self.tone_interp[i]) as i32;
+            let v = if self.tone_interp[i] > FLT_MIN {
+                (VOLT_TABLE[self.regs[2 * i + 1] as usize] as f32 * self.tone_interp[i]) as i32
             } else {
-                sample += VOLT_TABLE[self.regs[2 * i + 1] as usize] * self.tone_flip[i];
+                VOLT_TABLE[self.regs[2 * i + 1] as usize] * self.tone_flip[i]
+            };
+            let v = self.lines.gain(i, v);
+            if self.lines.watching() {
+                self.lines.tap(i, v);
             }
+            sample += v;
         }
-        sample += VOLT_TABLE[self.regs[7] as usize] * (self.shift_reg & 0x1) * 2;
+        let v = self.lines.gain(3, VOLT_TABLE[self.regs[7] as usize] * (self.shift_reg & 0x1) * 2);
+        if self.lines.watching() {
+            self.lines.tap(3, v);
+        }
+        sample += v;
 
         // DC 오프셋 제거
         self.ctrl_vol = sample.wrapping_sub(self.old_vol).wrapping_add(0x3fe7i32.wrapping_mul(self.ctrl_vol) / 0x4000);
@@ -216,6 +228,24 @@ impl Sn76489 {
             self.gen_sample();
             self.next_sample_fp += T_PER_SAMPLE_FP;
         }
+    }
+
+    /// 줄 `c`(0~2 톤, 3 잡음)의 지금 음
+    pub fn line_voice(&self, c: usize) -> (crate::lines::Voice, crate::lines::Note) {
+        use crate::lines::{Note, Voice, note_of};
+        let c = c.min(3);
+        let voice = if c == 3 { Voice::Noise } else { Voice::Tone };
+        let note = if self.regs[2 * c + 1] == 0xF {
+            Note::Off
+        } else if c == 3 {
+            Note::Noise
+        } else {
+            match u64::try_from(self.regs[2 * c]) {
+                Ok(p) if p > 0 => note_of(msx_types::MSX_CLOCK_HZ * 1000 / 32 / p),
+                _ => Note::Off,
+            }
+        };
+        (voice, note)
     }
 
     /// 소리가 날 수 있는 상태인가 (감쇠 < 15 인 채널이 있음, 9.0.23 `sn_active`)

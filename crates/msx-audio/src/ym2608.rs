@@ -849,7 +849,7 @@ static SSG_AMPS: [i16; 32] = [
     9963, 11976, 14132, 16382,
 ];
 
-fn ssg_output(s: &mut Ssg, out: &mut [i32; 3]) {
+fn ssg_output(s: &mut Ssg, out: &mut [i32; 3], lines: &crate::lines::Lines<11>) {
     let r13 = u32::from(s.regs[0x0d]);
     let (ec, ea, eal, eh) = (bf(r13, 3, 1), bf(r13, 2, 1), bf(r13, 1, 1), bf(r13, 0, 1));
     let envelope_volume = if (eh | (ec ^ 1)) != 0 && s.env_state >= 32 {
@@ -881,7 +881,7 @@ fn ssg_output(s: &mut Ssg, out: &mut [i32; 3]) {
             }
             v
         };
-        out[chan as usize] = i32::from(SSG_AMPS[volume as usize]);
+        out[chan as usize] = lines.gain(6 + chan as usize, i32::from(SSG_AMPS[volume as usize]));
     }
 }
 
@@ -939,6 +939,8 @@ pub struct Ym2608 {
     b_accumulator: i32,
     b_prev_accum: i32,
     b_step: i32,
+    /// 줄마다 음량·끄기 (세부 믹서, 상태에는 안 적음): 0~5 FM · 6~8 SSG · 9 리듬(ADPCM-A) · 10 ADPCM-B
+    pub lines: crate::lines::Lines<11>,
 }
 
 impl Default for Ym2608 {
@@ -958,6 +960,7 @@ impl Ym2608 {
             status: 0,
             clock_prescale: 6,
             irq_mask: STATUS_TIMERA | STATUS_TIMERB,
+            lines: crate::lines::Lines::new(),
             irq_state: 0,
             timer_running: [0; 2],
             total_clocks: 0,
@@ -1031,6 +1034,59 @@ impl Ym2608 {
             }
         }
         false
+    }
+
+    /// FM 채널 `c`(0~5)의 알고리즘과 지금 음 (`clock` = 칩 클록)
+    pub fn line_fm_voice(&self, c: usize, clock: u32) -> (crate::lines::Voice, crate::lines::Note) {
+        use crate::lines::{Note, Voice, note_of};
+        let c = c.min(5);
+        let off = c % 3 + 0x100 * (c / 3);
+        let voice = Voice::Alg(self.regdata[0xB0 + off] & 7);
+        if !self.ch[c].opidx.iter().any(|&i| self.op[usize::from(i)].key_state != 0) {
+            return (voice, Note::Off);
+        }
+        let hi = self.regdata[0xA4 + off];
+        let fnum = u64::from(self.regdata[0xA0 + off]) | u64::from(hi & 7) << 8;
+        // f = fnum × (clock / 144) × 2^block / 2^21
+        (voice, note_of((fnum * u64::from(clock) * 1000 / 144) << (hi >> 3 & 7) >> 21))
+    }
+
+    /// SSG 줄 `c`(0~2)의 종류와 지금 음 (`clock` = 칩 클록, 분주는 기본값)
+    pub fn line_ssg_voice(&self, c: usize, clock: u32) -> (crate::lines::Voice, crate::lines::Note) {
+        use crate::lines::{Note, Voice, note_of};
+        let c = c.min(2);
+        let r = &self.ssg.regs;
+        let (tone, noise) = (r[7] >> c & 1 == 0, r[7] >> (c + 3) & 1 == 0);
+        let vol = r[8 + c] & 0x1F;
+        let voice = match (vol & 0x10 != 0, tone, noise) {
+            (true, _, _) => Voice::Envelope,
+            (_, true, true) => Voice::ToneNoise,
+            (_, false, true) => Voice::Noise,
+            _ => Voice::Tone,
+        };
+        let period = u64::from(ssg_tone_period(&self.ssg, c).max(1));
+        let note = if vol == 0 || !(tone || noise) {
+            Note::Off
+        } else if !tone {
+            Note::Noise
+        } else {
+            note_of(u64::from(clock) / 4 * 1000 / 16 / period)
+        };
+        (voice, note)
+    }
+
+    /// 리듬(ADPCM-A) 북 가운데 지금 울리는 것
+    pub fn line_rhythm(&self) -> crate::lines::Note {
+        use crate::lines::Note;
+        // ADPCM-A 차례: 0 BD · 1 SD · 2 CYM · 3 HH · 4 TOM · 5 RIM → Note::Drums 비트: 0 BD · 1 SD · 2 TOM · 3 CYM · 4 HH
+        const BIT: [u8; 6] = [1, 2, 8, 16, 4, 2];
+        let bits = self.ach.iter().zip(BIT).filter(|(a, _)| a.playing != 0).fold(0, |m, (_, b)| m | b);
+        if bits == 0 { Note::Off } else { Note::Drums(bits) }
+    }
+
+    /// ADPCM-B 가 재생 중인가
+    pub fn line_adpcm_playing(&self) -> bool {
+        self.b_status & B_STATUS_PLAYING != 0
     }
 
     /// 기계가 줄마다 타이머를 볼지 정하려고: 레지스터 0x27 의 아래 2비트(타이머 A·B 적재)
@@ -1189,7 +1245,18 @@ impl Ym2608 {
         let chanmask = chanmask & self.active_channels;
         for chnum in 0..CHS {
             if bf(chanmask, chnum as u32, 1) != 0 {
-                ch_output_4op(&self.regdata, self.lfo_am, &self.op, &mut self.ch[chnum], out, rshift, clipmax);
+                if !self.lines.cut() && !self.lines.watching() {
+                    ch_output_4op(&self.regdata, self.lfo_am, &self.op, &mut self.ch[chnum], out, rshift, clipmax);
+                } else {
+                    let mut one = [0i32; 2];
+                    ch_output_4op(&self.regdata, self.lfo_am, &self.op, &mut self.ch[chnum], &mut one, rshift, clipmax);
+                    let (l, r) = (self.lines.gain(chnum, one[0]), self.lines.gain(chnum, one[1]));
+                    if self.lines.watching() {
+                        self.lines.tap(chnum, (l + r) / 2);
+                    }
+                    out[0] += l;
+                    out[1] += r;
+                }
             }
         }
     }
@@ -1226,7 +1293,7 @@ impl Ym2608 {
 
     fn rs_clock_and_add(&mut self, s: &mut [i32; 3], scale: i32) {
         ssg_clock(&mut self.ssg);
-        ssg_output(&mut self.ssg, &mut self.rs_last);
+        ssg_output(&mut self.ssg, &mut self.rs_last, &self.lines);
         self.rs_add_last(s, scale);
     }
 
@@ -1263,7 +1330,7 @@ impl Ym2608 {
                     };
                     if self.rs_sampindex.is_multiple_of(mult) {
                         ssg_clock(&mut self.ssg);
-                        ssg_output(&mut self.ssg, &mut self.rs_last);
+                        ssg_output(&mut self.ssg, &mut self.rs_last, &self.lines);
                     }
                     let last = self.rs_last;
                     self.rs_write(out, last, 1);
@@ -1392,7 +1459,8 @@ impl Ym2608 {
         }
     }
 
-    fn a_output(&self, out: &mut [i32; 2], chanmask: u32) {
+    fn a_output(&mut self, out: &mut [i32; 2], chanmask: u32) {
+        let mut rhythm = 0;
         for ch in 0..6usize {
             if bf(chanmask, ch as u32, 1) == 0 {
                 continue;
@@ -1405,12 +1473,17 @@ impl Ym2608 {
             let mul = 15 - (vol & 7);
             let shift = 4 + 1 + (vol >> 3);
             let value = (((i32::from((h.accumulator << 4) as i16) * mul) >> shift) & !3) as i16;
+            let value = self.lines.gain(9, i32::from(value));
             if bf(u32::from(self.aregs[ch + 0x08]), 7, 1) != 0 {
-                out[0] += i32::from(value);
+                out[0] += value;
             }
             if bf(u32::from(self.aregs[ch + 0x08]), 6, 1) != 0 {
-                out[1] += i32::from(value);
+                out[1] += value;
             }
+            rhythm += value;
+        }
+        if self.lines.watching() {
+            self.lines.tap(9, rhythm);
         }
     }
 
@@ -1564,13 +1637,17 @@ impl Ym2608 {
         self.b_step = clampi((self.b_step * i32::from(B_STEP_SCALE[bf(u32::from(data), 0, 3) as usize])) / 64, B_STEP_MIN, B_STEP_MAX);
     }
 
-    fn b_output(&self, out: &mut [i32; 2], rshift: u32) {
+    fn b_output(&mut self, out: &mut [i32; 2], rshift: u32) {
         let mut result = self
             .b_prev_accum
             .wrapping_mul(((self.b_position ^ 0xffff) + 1) as i32)
             .wrapping_add(self.b_accumulator.wrapping_mul(self.b_position as i32))
             >> 16;
         result = result.wrapping_mul(self.b_level() as i32) >> (8 + rshift);
+        result = self.lines.gain(10, result);
+        if self.lines.watching() {
+            self.lines.tap(10, result);
+        }
         if self.b_pan_left() {
             out[0] += result;
         }
@@ -1812,6 +1889,11 @@ impl Ym2608 {
         self.engine_output(&mut fm, 1, 32767, fmmask);
         self.a_output(&mut fm, 0x3f);
         self.b_output(&mut fm, 1);
+        if self.lines.watching() {
+            for c in 0..3 {
+                self.lines.tap(6 + c, self.rs_last[c]);
+            }
+        }
         self.last_fm[0] = clampi(fm[0], -32768, 32767);
         self.last_fm[1] = clampi(fm[1], -32768, 32767);
     }

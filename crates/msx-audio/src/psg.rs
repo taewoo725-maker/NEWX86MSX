@@ -5,6 +5,7 @@
 //! 샘플 구간(74.57 T, 16.16 고정 소수)의 평균을 낸다. 레지스터를 쓰기 직전까지 [`Psg::sync`] 로 미리 만든다.
 //! 정수만 쓴다(결정성).
 
+use crate::lines::{Lines, Note, Voice, note_of};
 use msx_types::{Cycles, MSX_CLOCK_HZ, SAMPLE_RATE_HZ};
 
 /// 한 프레임(59.92 Hz) 최대 샘플 수 (보통 801)
@@ -50,6 +51,8 @@ pub struct Psg {
     /// 이번 프레임 샘플
     pub buf: [i16; FRAME_MAX],
     pub buf_n: usize,
+    /// 줄마다 음량·끄기 (세부 믹서, 상태에는 안 적음)
+    pub lines: Lines<3>,
 }
 
 impl Psg {
@@ -78,6 +81,7 @@ impl Psg {
             acc_n: 0,
             buf: [0; FRAME_MAX],
             buf_n: 0,
+            lines: Lines::new(),
         }
     }
 
@@ -167,7 +171,7 @@ impl Psg {
             let noise_on = (mix >> (c + 3)) & 1 != 0 || self.noise_out != 0;
             if tone_on && noise_on {
                 let a = self.reg[8 + c];
-                sum += VOL_TABLE[if a & 0x10 != 0 { env } else { usize::from(a & 0x0F) }];
+                sum += self.lines.gain(c, VOL_TABLE[if a & 0x10 != 0 { env } else { usize::from(a & 0x0F) }]);
             }
         }
         if sum != 0 {
@@ -178,6 +182,41 @@ impl Psg {
             sum += CLICK_LEVEL * i32::from(self.vol_click) / 100;
         }
         sum
+    }
+
+    /// 세부 믹서 파형: 지금 순간의 줄마다 크기
+    fn tap_lines(&mut self) {
+        let mix = self.reg[7];
+        let env = ((self.env_step ^ self.env_attack) & 0x0F) as usize;
+        for c in 0..3 {
+            let on = ((mix >> c) & 1 != 0 || self.tone_out[c] != 0) && ((mix >> (c + 3)) & 1 != 0 || self.noise_out != 0);
+            let a = self.reg[8 + c];
+            let v = if on { VOL_TABLE[if a & 0x10 != 0 { env } else { usize::from(a & 0x0F) }] } else { 0 };
+            let v = self.lines.gain(c, v) * 2;
+            self.lines.tap(c, v);
+        }
+    }
+
+    /// 줄 `c` 의 지금 음과 종류
+    pub fn line_voice(&self, c: usize) -> (Voice, Note) {
+        let c = c.min(2);
+        let (tone, noise) = (self.reg[7] >> c & 1 == 0, self.reg[7] >> (c + 3) & 1 == 0);
+        let vol = self.reg[8 + c] & 0x1F;
+        let voice = match (vol & 0x10 != 0, tone, noise) {
+            (true, _, _) => Voice::Envelope,
+            (_, true, true) => Voice::ToneNoise,
+            (_, false, true) => Voice::Noise,
+            _ => Voice::Tone,
+        };
+        let period = (u64::from(self.reg[c * 2]) | u64::from(self.reg[c * 2 + 1] & 0x0F) << 8).max(1);
+        let note = if vol == 0 || !(tone || noise) {
+            Note::Off
+        } else if !tone {
+            Note::Noise
+        } else {
+            note_of(MSX_CLOCK_HZ * 1000 / 32 / period)
+        };
+        (voice, note)
     }
 
     /// `now`(CPU 시각)까지 샘플을 만든다 (9.0.23 `psg_sync`)
@@ -202,6 +241,9 @@ impl Psg {
             }
             self.acc = 0;
             self.acc_n = 0;
+            if self.lines.watching() {
+                self.tap_lines();
+            }
             self.next_sample_fp += T_PER_SAMPLE_FP;
         }
     }

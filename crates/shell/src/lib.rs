@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-22
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! L5 새 껍데기 (S1). 펌웨어를 모르는 부분만 여기(호스트에서 시험) — 진입점·펌웨어 호출은 `main.rs` + `hal`.
 //!
 //! - [`screen`] — 화면 배치·그리기 (9.0.23 `kernel/fe.c` 의 `layout`·`draw_margins`·`fill_side_margins`·`pres_line`·`recompute_palette`)
@@ -10,6 +10,7 @@
 //! - [`keys`] — 키보드 앞단: 바이트 해석·단축키·오른쪽 Alt·잃은 뗌, USB 보고 → 세트 1 (9.0.23 `fe.c`·`usbkbd.c`)
 //! - [`menu`] — USB 카트리지 메뉴의 순수한 부분(목록 정리·경로·키 새 누름)
 //! - [`font`]·[`overlay`] — 화면 글꼴(Galmuri11)과 창 겹쳐 그리기·목록 메뉴 (S2a)
+//! - [`linemix`] — 세부 믹서 창(음원 칩의 소리 줄마다)
 //! - [`mixwin`] — 믹서 창(F10 → Mixer, S2c — 9.0.23 믹서 값·키 규칙)
 //! - [`settings`] — 설정 파일 `X86MSX-R\X86MSX.INI`(9.0.23 `x86msx.ini` 꼴, 시험용 표식 파일을 대신함 — S2b)
 //! - [`stfile`] — 상태 파일의 껍데기 덩이 `RFHD`(기종·매체 경로, S2d — 9.0.23 `FEHD` 자리)·파일 이름·불러오기 목록
@@ -76,6 +77,7 @@ pub mod midilist;
 pub mod midimix;
 pub mod midistat;
 pub mod miditype;
+pub mod linemix;
 pub mod mixwin;
 pub mod mousein;
 pub mod netsaved;

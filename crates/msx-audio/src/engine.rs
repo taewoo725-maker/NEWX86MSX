@@ -117,7 +117,16 @@ impl MusicAlt {
     pub fn calc(&mut self, def: &mut Opll) -> i16 {
         match &mut self.chip {
             MusicChip::Default => def.calc(),
-            MusicChip::Nuked(c) => c.calc(),
+            MusicChip::Nuked(c) => c.calc_lines(&mut def.lines),
         }
+    }
+
+    /// 지난 표본이 줄 음량 때문에 조용해진 것인가 (칩을 쉬게 하면 안 됨)
+    pub fn line_held(&self, def: &Opll) -> bool {
+        def.lines.cut()
+            && match &self.chip {
+                MusicChip::Default => def.ch_out().iter().any(|&v| v != 0),
+                MusicChip::Nuked(c) => c.live(),
+            }
     }
 }

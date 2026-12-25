@@ -308,6 +308,7 @@ impl Slot {
     }
 }
 
+use crate::lines::{Lines, Note, Voice, note_of};
 use crate::rateconv::RateConv;
 
 /// YM2413. `OPLL_calc` 는 clk/72 Hz 로 한 표본씩 돌려준다(속도 변환기가 있으면 출력 주파수로).
@@ -342,6 +343,8 @@ pub struct Opll {
     bank: [u8; 9],
     /// 뱅크 음색을 푼 칸 (슬롯마다 하나 — `slot.patch` 가 39 이상이면 여기)
     bank_patch: [Patch; 18],
+    /// 줄(출력 14개)마다 음량·끄기 (세부 믹서, 상태에는 안 적음)
+    pub lines: Lines<14>,
 }
 
 fn default_patches() -> [Patch; 39] {
@@ -383,6 +386,7 @@ impl Opll {
             conv: None,
             bank: [0; 9],
             bank_patch: [Patch::default(); 18],
+            lines: Lines::new(),
         };
         o.reset();
         o.patch = default_patches(); // OPLL_resetPatch(0)
@@ -396,6 +400,7 @@ impl Opll {
         self.am_phase = 0;
         self.noise = 1;
         self.mask = 0;
+        self.lines.clear();
         self.bank = [0; 9];
         self.rhythm_mode = false;
         self.slot_key_status = 0;
@@ -928,6 +933,18 @@ impl Opll {
         for &c in &self.ch_out {
             out = out.wrapping_add(c);
         }
+        if self.lines.cut() {
+            out = 0;
+            for (i, &c) in self.ch_out.iter().enumerate() {
+                out = out.wrapping_add(self.lines.gain(i, i32::from(c)) as i16);
+            }
+        }
+        if self.lines.watching() {
+            for i in 0..14 {
+                let v = self.lines.gain(i, i32::from(self.ch_out[i])) * 6;
+                self.lines.tap(i, v);
+            }
+        }
         if let Some(c) = self.conv.as_mut() {
             c.put(out);
         } else {
@@ -1056,6 +1073,26 @@ impl Opll {
             self.mix_out = c.get();
         }
         self.mix_out
+    }
+
+    /// 선율 채널 `ch`(0~8)의 악기와 지금 음. 리듬 모드의 6~8 번은 음 없음
+    pub fn line_voice(&self, ch: usize) -> (Voice, Note) {
+        let ch = ch.min(8);
+        let inst = self.reg[0x30 + ch] >> 4;
+        let voice = if self.bank[ch] != 0 && inst != 0 { Voice::Bank(self.bank[ch], inst) } else { Voice::Inst(inst) };
+        let r2 = self.reg[0x20 + ch];
+        if r2 & 0x10 == 0 || self.rhythm_mode && ch >= 6 {
+            return (voice, Note::Off);
+        }
+        let fnum = u64::from(self.reg[0x10 + ch]) | u64::from(r2 & 1) << 8;
+        (voice, note_of((fnum * 49_716 * 1000) << ((r2 >> 1) & 7) >> 19))
+    }
+
+    /// 리듬에서 지금 누른 북 (비트 0 BD · 1 SD · 2 TOM · 3 CYM · 4 HH)
+    pub fn line_rhythm(&self) -> Note {
+        let r = self.reg[0x0E];
+        let bits = (r >> 4 & 1) | (r >> 2 & 2) | (r & 4) | (r << 2 & 8) | (r << 4 & 16);
+        if r & 0x20 == 0 || bits == 0 { Note::Off } else { Note::Drums(bits) }
     }
 
     /// 레지스터 64 개(마지막 쓴 값)

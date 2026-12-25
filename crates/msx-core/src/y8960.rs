@@ -125,13 +125,13 @@ pub struct Y8960Core {
     sys_sel: bool,
     sys_func: bool,
     // ---- SSG 2개
-    ssg: [Psg; 2],
+    pub(crate) ssg: [Psg; 2],
     ssg_sel: u8,
     ssg_gain: [u8; 6],
     ssg_pan: [u8; 6],
     ssg_frac: u32,
     // ---- OPLL-EX
-    opll: Opll,
+    pub(crate) opll: Opll,
     opll_adr: u8,
     opll_bank: [u8; 9],
     opll_pan: [u8; 9],
@@ -141,12 +141,12 @@ pub struct Y8960Core {
     opl_pan: [u8; 10],
     opl_s: Lerp,
     // ---- OPM
-    opm: Ym64,
+    pub(crate) opm: Ym64,
     opm_adr: u8,
     opm_t: u64,
     opm_s: Lerp,
     // ---- SCC
-    scc: Scc,
+    pub(crate) scc: Scc,
     scc_pan: [u8; 5],
     /// 이번 프레임에 SCC 를 만든 적이 있음
     scc_live: bool,
@@ -187,6 +187,10 @@ pub struct Y8960Core {
     pub(crate) mus_l: [i32; FRAME_MAX],
     pub(crate) mus_r: [i32; FRAME_MAX],
     pub n: usize,
+    /// turbo R PCM 줄의 음량·끄기 (세부 믹서, 상태에는 안 적음. SSG·FM·SCC 는 칩마다)
+    pub(crate) pcm_lines: msx_audio::lines::Lines<1>,
+    /// ADPCM 줄 — OPL2 와 다른 탭이라 따로 (OPL2 의 혼자 듣기가 ADPCM 을 끄지 않게)
+    pub(crate) adpcm_lines: msx_audio::lines::Lines<1>,
 }
 
 impl Y8960Core {
@@ -248,6 +252,8 @@ impl Y8960Core {
             mus_l: [0; FRAME_MAX],
             mus_r: [0; FRAME_MAX],
             n: 0,
+            pcm_lines: msx_audio::lines::Lines::new(),
+            adpcm_lines: msx_audio::lines::Lines::new(),
         };
         c.ssg[0].reset(Cycles::ZERO);
         c.ssg[1].reset(Cycles::ZERO);
@@ -460,6 +466,10 @@ impl Y8960<'_> {
                 for (ch, &x) in lv.iter().enumerate() {
                     let i = k * 3 + ch;
                     let x = x * vol(c.ssg_gain[i]) / 128 * 1196 / 1000 * vol(c.vol[V_SSG]) / 128;
+                    let x = p.lines.gain(ch, x);
+                    if p.lines.watching() {
+                        p.lines.tap(ch, x * 2);
+                    }
                     let (gl, gr) = pan_gain(c.ssg_pan[i]);
                     l += (x * gl) >> 8;
                     r += (x * gr) >> 8;
@@ -480,11 +490,16 @@ impl Y8960<'_> {
                             _ => 8,
                         };
                         let (gl, gr) = pan_gain(pan[ch]);
-                        sl += (i32::from(x) * gl) >> 8;
-                        sr += (i32::from(x) * gr) >> 8;
+                        let x = opll.lines.gain(i, i32::from(x));
+                        sl += (x * gl) >> 8;
+                        sr += (x * gr) >> 8;
                     }
                     (sl, sr)
                 });
+                // 줄을 꺼서 조용한 것은 "쉼" 으로 보지 않음 (칩은 계속 돌아야 다시 켰을 때 이어짐)
+                if c.opll.lines.cut() && c.opll.ch_out().iter().any(|&v| v != 0) {
+                    c.opll_s.quiet = 0;
+                }
                 let xl = xl * 548 / 200 * vol(c.vol[V_OPLL]) / 128;
                 let xr = xr * 548 / 200 * vol(c.vol[V_OPLL]) / 128;
                 if c.builtin {
@@ -496,7 +511,7 @@ impl Y8960<'_> {
             }
             // OPL2 + ADPCM: 타이머·ADPCM 이 표본 수로 가므로 도는 동안은 소리가 없어도 계산
             if c.opl_s.quiet < QUIET || self.opl.timer_running() || self.opl.adpcm_playing() {
-                let (opl, pan) = (&mut *self.opl, &c.opl_pan);
+                let (opl, pan, adpcm) = (&mut *self.opl, &c.opl_pan, &mut c.adpcm_lines);
                 let (xl, xr) = c.opl_s.step(CLOCK / 72, || {
                     let _ = opl.calc();
                     let (mut sl, mut sr) = (0i32, 0i32);
@@ -509,11 +524,23 @@ impl Y8960<'_> {
                             _ => 9, // ADPCM
                         };
                         let (gl, gr) = pan_gain(pan[ch]);
-                        sl += (i32::from(x) * gl) >> 8;
-                        sr += (i32::from(x) * gr) >> 8;
+                        let x = if i == 14 {
+                            let x = adpcm.gain(0, i32::from(x));
+                            if adpcm.watching() {
+                                adpcm.tap(0, x * 6);
+                            }
+                            x
+                        } else {
+                            opl.lines.gain(i, i32::from(x))
+                        };
+                        sl += (x * gl) >> 8;
+                        sr += (x * gr) >> 8;
                     }
                     (sl, sr)
                 });
+                if (self.opl.lines.cut() || c.adpcm_lines.cut()) && self.opl.ch_out().iter().any(|&v| v != 0) {
+                    c.opl_s.quiet = 0;
+                }
                 l += xl * 272 / 100 * vol(c.vol[V_OPL]) / 128;
                 r += xr * 272 / 100 * vol(c.vol[V_OPL]) / 128;
             } else {
@@ -531,6 +558,10 @@ impl Y8960<'_> {
             // BASIC 확장 롬이 MUTE 를 풀지 않아 OPL2·SCC·OPM 이 안 난다 — 블루MSX 판처럼 함 (마스터님 2026-12-25 "바꿔줘")
             let pcm = c.dac_sample(t);
             let pcm = if c.pcm_ctrl & 2 != 0 { pcm } else { 0 };
+            let pcm = c.pcm_lines.gain(0, pcm);
+            if c.pcm_lines.watching() {
+                c.pcm_lines.tap(0, pcm * 2);
+            }
             let x = if c.onebit { CLICK } else { 0 };
             c.bit_y = x - c.bit_x + c.bit_y * 255 / 256;
             c.bit_x = x;

@@ -13,6 +13,7 @@
 /// 한 프레임 버퍼 크기 (PSG 와 같음)
 pub const BUF_MAX: usize = 1024;
 
+use crate::lines::{Lines, Note, Voice, note_of};
 use crate::psg::RATE;
 use msx_types::MSX_CLOCK_HZ;
 
@@ -43,6 +44,8 @@ pub struct Scc {
     bufr: [i16; BUF_MAX],
     lpl: i32,
     lpr: i32,
+    /// 줄마다 음량·끄기 (세부 믹서, 상태에는 안 적음)
+    pub lines: Lines<5>,
 }
 
 impl Default for Scc {
@@ -59,7 +62,7 @@ fn low_pass(state: &mut i32, x: i32) -> i16 {
 
 impl Scc {
     pub const fn new() -> Self {
-        Self { wave: [[0; 32]; 5], period: [0; 5], vol: [0; 5], enable: 0, deform: 0, phase: [0; 5], buf: [0; BUF_MAX], pos: 0, lp: 0, pan: [0; 5], st: false, gain: None, bufl: [0; BUF_MAX], bufr: [0; BUF_MAX], lpl: 0, lpr: 0 }
+        Self { wave: [[0; 32]; 5], period: [0; 5], vol: [0; 5], enable: 0, deform: 0, phase: [0; 5], buf: [0; BUF_MAX], pos: 0, lp: 0, pan: [0; 5], st: false, gain: None, bufl: [0; BUF_MAX], bufr: [0; BUF_MAX], lpl: 0, lpr: 0, lines: Lines::new() }
     }
 
     /// 전원 상태로 (좌우 배치도 지워짐 — Yamanooto 는 리셋 뒤 [`Scc::set_stereo`] 를 다시 부름)
@@ -114,6 +117,14 @@ impl Scc {
         (area / n) * 16 + (area % n) * 16 / n
     }
 
+    /// 줄 `c` 의 지금 음
+    pub fn line_voice(&self, c: usize) -> (Voice, Note) {
+        let c = c.min(4);
+        let p = u64::from(self.period[c]);
+        let note = if self.enable & (1 << c) == 0 || self.vol[c] == 0 || p <= 8 { Note::Off } else { note_of(MSX_CLOCK_HZ * 1000 / (32 * (p + 1))) };
+        (Voice::Wave, note)
+    }
+
     /// 이번 프레임 버퍼를 `upto` 샘플까지 채움
     pub fn render(&mut self, upto: usize) {
         let upto = upto.min(BUF_MAX);
@@ -133,7 +144,14 @@ impl Scc {
             for c in 0..5 {
                 let x = self.run_channel(c, inc[c]); // 꺼진 채널도 계수기는 돈다
                 if self.enable & (1 << c) == 0 {
+                    if self.lines.watching() {
+                        self.lines.tap(c, 0);
+                    }
                     continue;
+                }
+                let x = self.lines.gain(c, x);
+                if self.lines.watching() {
+                    self.lines.tap(c, x * 8);
                 }
                 sum += x;
                 if self.st {

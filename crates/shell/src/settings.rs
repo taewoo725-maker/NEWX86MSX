@@ -13,6 +13,7 @@
 //! `tools/ini_ref` 가 C 를 컴파일해 만든 기대값과 비교한다(`opt_table_matches_9023`).
 
 use msx_core::msx::Ch;
+use msx_core::msx::linemix::{CFG_ROWS, KINDS, LineCfg};
 
 /// 이름 칸 최대(바이트) — SoundFont 파일 이름·공유기 이름·암호 칸
 pub const NAME_MAX: usize = 64;
@@ -417,6 +418,8 @@ pub struct Settings {
     pub mix_mute: [Option<bool>; Ch::N],
     /// 채널 좌우 팬 −100(왼쪽)~100(오른쪽) (9.0.23 `Balance<키>`, 팬이 되는 채널만)
     pub mix_pan: [Option<i8>; Ch::N],
+    /// 세부 믹서의 줄마다 음량·끄기 (`LineMix.<칩>.<차례>=줄:음량[x],…` — x = 끔, 처음 값인 칩은 줄을 안 씀)
+    pub linemix: LineCfg,
     // ---- 3차 A: 9.0.23 설정 표(`fe_opts[]`) 가운데 R 에 기능이 있는 것 — 키·뜻·범위 처리(`OPT_BOOL` = 숫자가 없으면 0)가 9.0.23 과 같다
     /// 롬 카트리지를 꽂은 뒤 리셋 (`ResetAfterInsert`, 기본 켬)
     pub reset_after_insert: Option<bool>,
@@ -1123,6 +1126,7 @@ impl Settings {
             mix: [None; Ch::N],
             mix_mute: [None; Ch::N],
             mix_pan: [None; Ch::N],
+            linemix: LineCfg::new(),
             reset_after_insert: None,
             disk_reset_after_insert: None,
             vdp_cmd_timing: None,
@@ -1868,6 +1872,16 @@ impl Settings {
             "Mute" => s.mute = Some(int(v).unwrap_or(0) != 0),
             // 아는 키지만 할 일 없음 (`Shortcuts2` 뒤의 옛 키)
             "Shortcuts" => {}
+            k if k.starts_with("LineMix.") => {
+                let Some((name, ord)) = k[8..].split_once('.') else { return false };
+                let (Some(kind), Ok(ord)) = (KINDS.iter().position(|&n| n == name), ord.parse::<u8>()) else { return false };
+                for item in v.split(',') {
+                    let Some((row, val)) = item.trim().split_once(':') else { continue };
+                    let (val, off) = val.strip_suffix('x').map_or((val, false), |x| (x, true));
+                    let (Ok(row), Ok(vol)) = (row.parse::<usize>(), val.parse::<u8>()) else { continue };
+                    s.linemix.set_row(kind as u8, ord, row, vol.min(100), off);
+                }
+            }
             k if k.starts_with("Balance") => {
                 // 채널 좌우 팬 (9.0.23 `Balance<키>`): −100~100 으로 자름, 팬이 안 되는 채널·모르는 키는 무시.
                 // 3.6.x 이름 `BalanceSFG` 도 OPP 로 (9.0.23 `mix_key_is` 를 Mix·Mute 와 같이 씀)
@@ -2296,6 +2310,22 @@ impl Settings {
                 }
                 w.num(p.unsigned_abs())?.s("\r\n")?;
             }
+        }
+        for e in self.linemix.entries() {
+            w.s("LineMix.")?.s(KINDS[usize::from(e.kind)])?.s(".")?.num(e.ord)?.s("=")?;
+            let mut sep = "";
+            for row in 0..CFG_ROWS {
+                let off = e.off >> row & 1 != 0;
+                if e.vol[row] >= 100 && !off {
+                    continue;
+                }
+                w.s(sep)?.num(row as u8)?.s(":")?.num(e.vol[row])?;
+                if off {
+                    w.s("x")?;
+                }
+                sep = ",";
+            }
+            w.s("\r\n")?;
         }
         for (k, v) in [
             ("ResetAfterInsert", self.reset_after_insert),

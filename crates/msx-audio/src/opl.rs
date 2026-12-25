@@ -798,6 +798,8 @@ pub struct Opl {
     y8960: bool,
     /// 0..8: 톤, 9: BD, 10: HH, 11: SD, 12: TOM, 13: CYM, 14: ADPCM
     ch_out: [i16; 15],
+    /// 줄(출력 15개)마다 음량·끄기 (세부 믹서, 상태에는 안 적음)
+    pub lines: crate::lines::Lines<15>,
     mix_out: i16,
     timer1_counter: u32,
     timer2_counter: u32,
@@ -842,6 +844,7 @@ impl Opl {
             pm_mode: 0,
             y8960: false,
             ch_out: [0; 15],
+            lines: crate::lines::Lines::new(),
             mix_out: 0,
             timer1_counter: 0,
             timer2_counter: 0,
@@ -865,6 +868,7 @@ impl Opl {
         self.am_phase = 0;
         self.noise = 1;
         self.mask = 0;
+        self.lines.clear();
         self.rhythm_mode = 0;
         self.slot_key_status = 0;
         self.eg_counter = 0;
@@ -1287,6 +1291,18 @@ impl Opl {
         for &c in self.ch_out.iter() {
             out = out.wrapping_add(c);
         }
+        if self.lines.cut() {
+            out = 0;
+            for (i, &c) in self.ch_out.iter().enumerate() {
+                out = out.wrapping_add(self.lines.gain(i, i32::from(c)) as i16);
+            }
+        }
+        if self.lines.watching() {
+            for i in 0..15 {
+                let v = self.lines.gain(i, i32::from(self.ch_out[i])) * 6;
+                self.lines.tap(i, v);
+            }
+        }
         self.mix_out = out;
     }
 
@@ -1330,6 +1346,27 @@ impl Opl {
             return status | 0x80;
         }
         status & 0x7f
+    }
+
+    /// 선율 채널 `ch`(0~8)의 연결 방식과 지금 음. 리듬 모드의 6~8 번은 음 없음
+    pub fn line_voice(&self, ch: usize) -> (crate::lines::Voice, crate::lines::Note) {
+        use crate::lines::{Note, Voice, note_of};
+        let ch = ch.min(8);
+        let voice = Voice::Fm(self.reg[0xC0 + ch] & 1);
+        let b0 = self.reg[0xB0 + ch];
+        if b0 & 0x20 == 0 || self.reg[0xBD] & 0x20 != 0 && ch >= 6 {
+            return (voice, Note::Off);
+        }
+        let fnum = u64::from(self.reg[0xA0 + ch]) | u64::from(b0 & 3) << 8;
+        (voice, note_of((fnum * 49_716 * 1000) << ((b0 >> 2) & 7) >> 20))
+    }
+
+    /// 리듬에서 지금 누른 북 (비트 0 BD · 1 SD · 2 TOM · 3 CYM · 4 HH)
+    pub fn line_rhythm(&self) -> crate::lines::Note {
+        use crate::lines::Note;
+        let r = self.reg[0xBD];
+        let bits = (r >> 4 & 1) | (r >> 2 & 2) | (r & 4) | (r << 2 & 8) | (r << 4 & 16);
+        if r & 0x20 == 0 || bits == 0 { Note::Off } else { Note::Drums(bits) }
     }
 
     /// `OPL_writeReg`

@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-13
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! 믹서 창 (S2c) — F10 메뉴의 "Mixer". 9.0.23 믹서(`fe.c draw_mixer`·키 처리)의 값과 규칙을 따르되, 창은 S2b 파일 창과 같은 목록 꼴:
 //! 줄 차례는 9.0.23 `mix_visible` 처럼 이 기계에 있는 음원(`Msx::ch_present`) 다음 마스터, 끝에 이 판의 "설정 저장"·"닫기". 처음 고른 줄 = 마스터(9.0.23 8.7.16).
 //! 키(9.0.23 믹서 키 그대로): ←→ 채널 고르기(돌아감) · ↑ 음량 +5(끔 풀림) · ↓ 음량 −5 · Space·Enter·키패드 Enter 끄기/켜기
@@ -21,6 +21,8 @@ pub enum Row {
     Spk,
     Master,
     Ch(Ch),
+    /// "세부 믹서…" (아래 줄 단추 — [`MixerWin::with_detail`] 일 때만)
+    Detail,
     Save,
     Close,
 }
@@ -33,6 +35,8 @@ pub enum MixEvent {
     Changed,
     /// "설정 저장"을 골랐다
     Save,
+    /// 세부 믹서를 열어 달라
+    Detail,
     Close,
 }
 
@@ -57,13 +61,15 @@ pub fn meter_db(v: u32) -> i32 {
 }
 
 pub struct MixerWin {
-    rows: [Row; Ch::N + 4],
+    rows: [Row; Ch::N + 5],
     n: usize,
     pub sel: usize,
     /// 계기 0~1000 (채널 [`Ch::ALL`] 차례, 마지막 = 마스터) — 오르면 즉시, 내릴 때 ×7/8 (9.0.23 `mix_meter_frame`)
     meter: [i32; Ch::N + 1],
     /// 마지막으로 그린 띠 자리 (마우스 맞춤용)
     geo: Geo,
+    /// 마지막으로 그린 "세부 믹서…" 단추 자리 (x, y, 폭, 높이)
+    detail_at: (u32, u32, u32, u32),
     /// 막대를 누른 채 끌고 있는 띠 (줄 번호)
     drag: Option<usize>,
 }
@@ -82,7 +88,7 @@ struct Geo {
 impl MixerWin {
     /// `present(c)` = 이 기계에 그 음원이 있는가
     pub fn new(present: impl Fn(Ch) -> bool) -> Self {
-        let mut rows = [Row::Close; Ch::N + 4];
+        let mut rows = [Row::Close; Ch::N + 5];
         let mut n = 0;
         for c in Ch::ALL {
             if present(c) {
@@ -109,7 +115,17 @@ impl MixerWin {
                 bh: 0,
             },
             drag: None,
+            detail_at: (0, 0, 0, 0),
         }
+    }
+
+    /// 아래 줄에 "세부 믹서…" 단추를 더한다 (마스터 → 스피커 → 세부 믹서 → 저장 → 닫기)
+    pub fn with_detail(mut self) -> Self {
+        let at = self.n - 2;
+        self.rows.copy_within(at..self.n, at + 1);
+        self.rows[at] = Row::Detail;
+        self.n += 1;
+        self
     }
 
     /// 계기에 한 프레임 값을 넣는다: `lvl` = 기계의 채널별 최대 진폭, `master_peak` = 합 소리의 최대 진폭 × 마스터 음량 / 100.
@@ -210,6 +226,7 @@ impl MixerWin {
                     MixEvent::Changed
                 }
                 Row::Save => MixEvent::Save,
+                Row::Detail => MixEvent::Detail,
                 Row::Close => MixEvent::Close,
                 _ => {
                     if let Some(m) = mute {
@@ -226,6 +243,11 @@ impl MixerWin {
     pub fn mouse(&mut self, p: &Ptr, mx: &mut Mixer) -> MixEvent {
         if p.press & 2 != 0 {
             return MixEvent::Close;
+        }
+        let d = self.detail_at;
+        let (x, y) = (p.x.max(0) as u32, p.y.max(0) as u32);
+        if p.press & 1 != 0 && x >= d.0 && x < d.0 + d.2 && y >= d.1 && y < d.1 + d.3 {
+            return MixEvent::Detail;
         }
         let mut changed = false;
         if p.wheel != 0 {
@@ -644,10 +666,16 @@ impl MixerWin {
         };
         ui.text_fit(c, x, desc_y, full, col::MUTED, w.saturating_sub(300 * s));
         let mut bxr = x + w;
-        for (r, label) in [(Row::Close, tr(S::Close)), (Row::Save, tr(S::SaveSettings)), (Row::Spk, spk_label(mx.spk))] {
+        for (r, label) in [(Row::Close, tr(S::Close)), (Row::Save, tr(S::SaveSettings)), (Row::Detail, detail_label()), (Row::Spk, spk_label(mx.spk))] {
+            if r == Row::Detail && !self.rows().contains(&r) {
+                continue;
+            }
             let on = self.rows().get(self.sel) == Some(&r);
             let bw = ui.tw(label) + 28 * s;
             bxr = bxr.saturating_sub(bw);
+            if r == Row::Detail {
+                self.detail_at = (bxr, desc_y.saturating_sub(4 * s), bw, lh + 8 * s);
+            }
             ui.rframe(
                 c,
                 bxr,
@@ -862,10 +890,16 @@ impl MixerWin {
             _ => status,
         };
         let mut right = f.x + f.w - p(21);
-        for (r, label) in [(Row::Close, tr(S::Close)), (Row::Save, tr(S::SaveSettings)), (Row::Spk, spk_label(mx.spk))] {
+        for (r, label) in [(Row::Close, tr(S::Close)), (Row::Save, tr(S::SaveSettings)), (Row::Detail, detail_label()), (Row::Spk, spk_label(mx.spk))] {
+            if r == Row::Detail && !self.rows().contains(&r) {
+                continue;
+            }
             let on = self.rows().get(self.sel) == Some(&r);
             let w = uifont::width(Face::Bold, label, p(14)) + p(34);
             right = right.saturating_sub(w);
+            if r == Row::Detail {
+                self.detail_at = (right, ry, w, p(38));
+            }
             boxed(
                 c,
                 right,
@@ -903,6 +937,10 @@ impl MixerWin {
             right.saturating_sub(lx),
         );
     }
+}
+
+fn detail_label() -> &'static str {
+    crate::browse_ui::pick("세부 믹서…", "Detail mixer…", "詳細ミキサー…")
 }
 
 fn spk_label(v: u8) -> &'static str {

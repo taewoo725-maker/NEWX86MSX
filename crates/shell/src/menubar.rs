@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-20
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! 메뉴 막대(파일·실행·옵션·도구·도움말) — 9.0.23 `kernel/fe.c` 의 `m_file`·`m_run`·`m_options`·`m_tools`·`m_help`·`m_media`·`m_cart1~8`·`m_diska/b`·
 //! `m_tape`·`m_hd`·`m_prn`·`m_system`·특수 카트리지 메뉴(`sp_menu`, `msx_core::spcat` 표)의 구조와 키·마우스 조작.
 //!
@@ -412,6 +412,10 @@ pub fn items(m: Menu, out: &mut [Item; MAX_ITEMS]) -> usize {
         // 9.0.23 m_sound: 소리 설정, 구분선, 음량 올리기·내리기·무음, 구분선, 음량 정보 줄 (스테레오는 단축키 RAlt+F9 만 — 대조 점검 44번)
         Menu::Sound => &[
             a(S::MbSoundSet, Act::PropsSound),
+            A(
+                Label::Text(crate::browse_ui::pick("세부 믹서…", "Detail mixer…", "詳細ミキサー…")),
+                Act::LineMix,
+            ),
             Sep,
             a(S::MbVolUp, Act::VolUp),
             a(S::MbVolDown, Act::VolDown),
@@ -911,7 +915,7 @@ fn item_h(it: &Item, f: &Font, sc: u32, env: &dyn Env) -> u32 {
 fn item_icon(it: &Item) -> Option<usize> {
     use crate::status::ic;
     match it {
-        Item::Act(_, Act::PropsMix) => Some(ic::MIXER),
+        Item::Act(_, Act::PropsMix | Act::LineMix) => Some(ic::MIXER),
         Item::Act(_, Act::PropsKb) => Some(ic::KEYBOARD),
         Item::Act(_, Act::PropsEmu) => Some(ic::GEAR),
         Item::Sub(_, Menu::Cart(_)) => Some(ic::CART),

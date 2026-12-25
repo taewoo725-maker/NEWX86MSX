@@ -54,6 +54,10 @@ pub struct FmtChip {
     pub rf_prev: [i32; 2],
     pub rf_cur: [i32; 2],
     pub ym_last: [i32; 2],
+    /// YM2612 DAC 줄의 음량·끄기 (세부 믹서, 상태에는 안 적음. FM 은 [`Ym2608::lines`])
+    pub dac_lines: crate::lines::Lines<1>,
+    /// RF5C68 8 채널마다 음량·끄기 (세부 믹서, 상태에는 안 적음)
+    pub rf_lines: crate::lines::Lines<8>,
 }
 
 impl Default for FmtChip {
@@ -83,6 +87,8 @@ impl FmtChip {
             rf_prev: [0; 2],
             rf_cur: [0; 2],
             ym_last: [0; 2],
+            dac_lines: crate::lines::Lines::new(),
+            rf_lines: crate::lines::Lines::new(),
         }
     }
 
@@ -177,12 +183,13 @@ impl FmtChip {
                 }
                 self.rf[i].addr = self.rf[i].addr.wrapping_add(u32::from(c.step));
                 let sv = i32::from(s & 0x7F);
-                if s & 0x80 != 0 {
-                    l += (sv * lv) >> 5;
-                    r += (sv * rv) >> 5;
-                } else {
-                    l -= (sv * lv) >> 5;
-                    r -= (sv * rv) >> 5;
+                let a = self.rf_lines.gain(i, (sv * lv) >> 5);
+                let b = self.rf_lines.gain(i, (sv * rv) >> 5);
+                let sign = if s & 0x80 != 0 { 1 } else { -1 };
+                l += a * sign;
+                r += b * sign;
+                if self.rf_lines.watching() {
+                    self.rf_lines.tap(i, (a + b) / 2 * sign);
                 }
             }
         }
@@ -253,7 +260,10 @@ impl FmtChip {
             sl += self.ym_last[0];
             sr += self.ym_last[1];
             if self.dac_en != 0 {
-                let d = (self.dac_v - 128) * 64;
+                let d = self.dac_lines.gain(0, (self.dac_v - 128) * 64);
+                if self.dac_lines.watching() {
+                    self.dac_lines.tap(0, d);
+                }
                 if self.dac_pan & 2 != 0 {
                     sl += d;
                 }
