@@ -109,6 +109,9 @@ pub mod sramfile;
 pub mod statewin;
 pub mod status;
 pub mod stfile;
+// 프로그램 안에서 CPU 로 직접 그리던 3D 시험 (지금은 구운 방 그림 `room3d` 를 쓴다 — 호스트 시험으로만 남김)
+pub mod msxtext;
+pub mod room3d;
 pub mod sysdesk;
 pub mod sysview;
 pub mod tapewin;

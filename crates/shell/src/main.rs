@@ -1699,6 +1699,21 @@ struct PicBufs {
     /// 시스템 보기를 열 때의 MSX 화면 작은 그림 (화소 4 바이트씩)
     thumb: &'static mut [u8],
     thumb_ok: bool,
+    /// 작은 그림을 새로 딸 때마다 올리는 번호 (방 그림의 모니터 화면을 다시 겹칠지 가림)
+    thumb_gen: u32,
+    /// 구워 둔 방 그림(`Icons\Room3D\room.pan`): 처음 배치 탭을 열 때 자리를 잡고 조금씩 읽는다. 파일이 없거나 메모리가 모자라면 `None` 인 채(`room_tried`) 옛 그림으로
+    room: Option<shell::room3d::Room<'static>>,
+    room_tried: bool,
+    /// 방 그림 읽기가 실패한 뒤 다음에 해 볼 때(TSC — USB 가 바쁠 때 0.5 초 사이를 두고 다시)·머리 읽기 실패 수·읽기 시작 때(TSC, 기록용)
+    room_wait: u64,
+    /// 방 그림 자리를 못 잡음: 돌려줄 수 없는 할당이라 다시 해 보지 않는다
+    room_nomem: bool,
+    room_miss: u32,
+    room_t0: u64,
+    /// 방 그림 읽기에서 가장 오래 걸린 한 걸음(TSC, 기록용)
+    room_worst: u64,
+    /// 옛 그림 위에 마지막으로 보인 읽기 알림(10 % 단위 + 1, 0 = 없음, 255 = 못 읽음)
+    room_shown: u32,
     /// 펌웨어 메모리 지도 받는 자리 (시스템 보기 > 메모리)
     mm: &'static mut [u8],
     /// MIDI 전면창: 고른 탭 그림을 화면 크기로 늘려 둔 자리 (처음 열 때 잡음 — 배율이 더 커지면 다시)
@@ -2506,6 +2521,93 @@ impl App<'_> {
         }
         pb.sv_art = art;
     }
+    /// 구워 둔 방 그림을 한 걸음 더 읽는다 (배치 탭이 열려 있는 동안 프레임마다). 다 읽었으면 참.
+    /// 처음 부를 때 파일 머리를 보고 자리(큰 그림 약 42 MB)를 잡는다 — 파일이 없거나 자리가 없으면 그 뒤로는 아무것도 안 하고 옛 그림을 쓴다.
+    /// 읽기는 IO 코어가 하고, 한 번에 2 ms 어치 조각만 받아 넣는다 (MSX 와 소리를 막지 않게)
+    fn room_step(
+        &mut self,
+        t: &BspToken,
+        tsc_hz: u64,
+        usb: Option<&mut io_boot::Storage>,
+        aw: u32,
+        ah: u32,
+    ) -> bool {
+        use shell::room3d::{HEAD0, Info, Room};
+        const PATH: &str = "Icons/Room3D/room.pan";
+        const TAG: u32 = 0x5233_0000; // 'R3'
+        let bgr = self.disp.scr.bgr;
+        let Some(pb) = self.pics.as_mut() else {
+            return false;
+        };
+        if pb.room.as_ref().is_some_and(Room::ready) {
+            return true;
+        }
+        if pb.room.as_ref().is_some_and(Room::failed) || (pb.room.is_none() && pb.room_tried) {
+            return false;
+        }
+        // 넘겨받은 USB 에서만 읽는다. 펌웨어 길(나눠 줄 코어 없음)에서 35 MB 를 읽으면 MSX·소리가 끊겨 옛 그림을 씀
+        let Some(st) = usb else {
+            return false;
+        };
+        let vol: &mut dyn usbmenu::Vol = st;
+        // 읽기가 실패한 뒤에는 0.5 초 쉬었다가 다시 (폴더형 가상 하드가 읽는 동안은 "바쁨" 이 올 수 있다)
+        if hal::time::tsc() < pb.room_wait {
+            return false;
+        }
+        // 실패한 읽기가 0.2 초 넘게 막혔으면 되풀이하지 않는다 (응답 없는 USB 에서 MSX 가 거듭 서지 않게)
+        let stall = tsc_hz / 5;
+        if pb.room.is_none() {
+            let ta = hal::time::tsc();
+            let info = vol
+                .read(tsc_hz, TAG, PATH, 0, HEAD0, pb.scratch)
+                .filter(|&n| n == HEAD0)
+                .and_then(|_| Info::parse(&pb.scratch[..HEAD0]));
+            let Some(info) = info else {
+                pb.room_miss += 1;
+                pb.room_wait = hal::time::tsc() + tsc_hz / 2;
+                pb.room_tried = pb.room_miss >= shell::room3d::MISS_MAX || hal::time::tsc().wrapping_sub(ta) > stall;
+                return false;
+            };
+            pb.room_tried = true;
+            pb.room_t0 = hal::time::tsc();
+            let made = (|| {
+                Room::new(
+                    info,
+                    hal::uefi::alloc_pages(t, info.pano_off as usize, false)?,
+                    zeroed_slice::<u32>(t, info.pano_px())?,
+                    zeroed_slice::<u32>(t, info.bak_px())?,
+                    zeroed_slice::<u32>(t, (aw * ah) as usize)?,
+                    zeroed_slice::<i32>(t, aw as usize * 3)?,
+                    bgr,
+                )
+            })();
+            pb.room = made;
+            pb.room_nomem = pb.room.is_none();
+        }
+        let Some(room) = pb.room.as_mut() else {
+            return false;
+        };
+        let (t0, lim) = (hal::time::tsc(), tsc_hz / 500);
+        let mut n = 0u32;
+        room.load_step(
+            &mut |off, dst| {
+                n = n.wrapping_add(1);
+                let len = dst.len().min(io_boot::CH);
+                vol.read(tsc_hz, TAG | (n & 0xffff), PATH, off, len, dst)
+            },
+            pb.scratch,
+            &mut || hal::time::tsc().wrapping_sub(t0) < lim,
+        );
+        pb.room_worst = pb.room_worst.max(hal::time::tsc().wrapping_sub(t0));
+        // 읽은 만큼을 25 % 마다 남김 (다 읽기 전에 창을 닫아도 어디까지 갔는지 보이게)
+        if room.misses() > 0 {
+            pb.room_wait = hal::time::tsc() + tsc_hz / 2;
+            if hal::time::tsc().wrapping_sub(t0) > stall {
+                room.give_up();
+            }
+        }
+        room.ready()
+    }
     /// 그림 풀이 자리를 처음 쓸 때 한 번 잡는다 (파일·압축 자료·풀린 줄 자료·원본 RGBA·키보드 도안·시스템 보기 줄인 그림)
     fn alloc_pics(t: &BspToken) -> Option<PicBufs> {
         Some(PicBufs {
@@ -2527,6 +2629,15 @@ impl App<'_> {
             mm: hal::uefi::alloc_pages(t, 65_536, false)?,
             thumb: hal::uefi::alloc_pages(t, (SV_TW * SV_TH * 4) as usize, false)?,
             thumb_ok: false,
+            thumb_gen: 0,
+            room: None,
+            room_tried: false,
+            room_wait: 0,
+            room_nomem: false,
+            room_miss: 0,
+            room_t0: 0,
+            room_worst: 0,
+            room_shown: 0,
             front: &mut [],
             front_kinds: None,
             front_pic: [None; shell::midifront::MAX],
@@ -2910,6 +3021,15 @@ impl App<'_> {
                 }
             }
             pb.thumb_ok = true;
+            pb.thumb_gen = pb.thumb_gen.wrapping_add(1);
+            // 방 그림: 지난번에 못 읽었으면 창을 다시 열 때 한 번 더 해 본다
+            if pb.room.is_none() && !pb.room_nomem {
+                pb.room_tried = false;
+            }
+            if let Some(r) = pb.room.as_mut() {
+                r.retry();
+            }
+            (pb.room_wait, pb.room_miss) = (0, 0);
         }
         SysRun {
             buf,
@@ -3022,10 +3142,46 @@ impl App<'_> {
                 run.io_rn = n;
             }
         }
+        // 배치 탭: 구워 둔 방 그림을 조금씩 읽고(다 읽으면 그때 화면이 바뀜), 고개를 돌린 뒤의 고운 그림을 이어서 그린다
+        let room_area = shell::sysview::scene_area(self.disp.mn.w, self.disp.mn.h, &font::SMALL, sc);
+        let mut room_on = false;
+        if run.view.tab == 1 {
+            let was = self.pics.as_ref().is_some_and(|pb| pb.room.as_ref().is_some_and(shell::room3d::Room::ready));
+            room_on = self.room_step(t, tsc_hz, usb.as_deref_mut(), room_area.2, room_area.3);
+            if room_on != was {
+                run.redraw = true;
+            }
+            // 읽는 동안의 알림은 10 % 바뀔 때마다만 다시 그림
+            if let Some(pb) = self.pics.as_mut() {
+                let now = match pb.room.as_ref() {
+                    Some(r) if r.failed() => 255,
+                    Some(r) if !r.ready() => r.percent() / 10 + 1,
+                    _ => 0,
+                };
+                if pb.room_shown != now {
+                    pb.room_shown = now;
+                    run.redraw = true;
+                }
+            }
+            if room_on
+                && !run.redraw
+                && let Some(room) = self.pics.as_mut().and_then(|pb| pb.room.as_mut())
+            {
+                let (t0, lim) = (hal::time::tsc(), tsc_hz / 800);
+                if room.frame(room_area.2, room_area.3, &mut || hal::time::tsc().wrapping_sub(t0) < lim) {
+                    run.redraw = true;
+                }
+            }
+        }
         if run.redraw || core::mem::take(&mut self.disp.live_redraw) {
             run.redraw = false;
             // 배치 탭: USB 그림(Icons\Sysview·Machines)을 읽어 책상 장면으로 (없으면 간단한 내장 그림)
-            if run.view.tab == 1 {
+            // 구운 방 그림이 있으면(읽는 중이거나 다 읽음) 옛 그림 조각은 읽지 않는다
+            let room_here = self
+                .pics
+                .as_ref()
+                .is_some_and(|pb| pb.room.as_ref().is_some_and(|r| !r.failed()));
+            if run.view.tab == 1 && !room_here {
                 let area =
                     shell::sysview::scene_area(self.disp.mn.w, self.disp.mn.h, &font::SMALL, sc);
                 let k = shell::sysdesk::scene_k(area.2, area.3);
@@ -3221,15 +3377,41 @@ impl App<'_> {
                     joy_on[1].then_some(tx_j[1].as_str()),
                 ],
             };
+            // 방 그림: 지금 꽂힌 기기 조각과 MSX 화면을 겹치고(구성이 바뀌었을 때만), 보는 방향의 그림을 만든다
+            if room_on
+                && let Some(pb) = self.pics.as_mut()
+                && let Some(room) = pb.room.as_mut()
+            {
+                let thumb = pb.thumb_ok.then_some((&*pb.thumb, SV_TW, SV_TH, pb.thumb_gen));
+                room.set_scene(&mut |id| shell::sysdesk::room_want(&dd, id), thumb);
+                let (t0, lim) = (hal::time::tsc(), tsc_hz / 800);
+                if room.frame(room_area.2, room_area.3, &mut || hal::time::tsc().wrapping_sub(t0) < lim) && !room.settled() {
+                    run.redraw = true; // 고운 그림이 아직 남았다 — 다음 프레임에 이어서
+                }
+            }
             let scene =
                 self.pics
                     .as_ref()
-                    .filter(|pb| pb.sv_art.ok())
+                    .filter(|pb| pb.sv_art.ok() || pb.room.is_some())
                     .map(|pb| shell::sysdesk::Scene {
                         store: &*pb.sv_store,
                         art: &pb.sv_art,
                         data: &dd,
                         thumb: pb.thumb_ok.then_some((&*pb.thumb, SV_TW, SV_TH)),
+                        loading: match pb.room_shown {
+                            0 => None,
+                            255 => Some(None),
+                            n => Some(Some((n - 1) * 10)),
+                        },
+                        room: pb.room.as_ref().filter(|_| room_on).and_then(|r| {
+                            r.image().map(|(img, w, h, id)| shell::sysdesk::RoomPic {
+                                img,
+                                w,
+                                h,
+                                id,
+                                pts: r.points(),
+                            })
+                        }),
                     });
             let ptr = self.ptr_draw(sc);
             self.disp.paint(t, ptr, |cv| {
@@ -3251,6 +3433,27 @@ impl App<'_> {
         let (keys, nk) = mk.poll(t, usb.as_deref_mut());
         for k in keys.iter().take(nk).flatten() {
             run.redraw = true;
+            // 방 그림이 떠 있으면 화살표 = 고개 돌리기 (한 번에 4 도쯤), Space = 처음 자리
+            if room_on
+                && run.view.tab == 1
+                && let Some(room) = self.pics.as_mut().and_then(|pb| pb.room.as_mut())
+            {
+                let (dy, dt) = match k {
+                    overlay::Key::Left => (-40, 0),
+                    overlay::Key::Right => (40, 0),
+                    overlay::Key::Up => (0, 30),
+                    overlay::Key::Down => (0, -30),
+                    overlay::Key::Space => {
+                        room.look = shell::room3d::Look::HOME;
+                        (0, 0)
+                    }
+                    _ => (0, 0),
+                };
+                room.turn(dy, dt, room_area.2, room_area.3);
+                if matches!(k, overlay::Key::Up | overlay::Key::Down) {
+                    continue;
+                }
+            }
             match k {
                 overlay::Key::Up => run.view.sel = run.view.sel.saturating_sub(1),
                 overlay::Key::Down => run.view.sel = (run.view.sel + 1).min(2),
@@ -5987,6 +6190,7 @@ impl App<'_> {
 
     /// 창 안 대기: 다음 프레임 때가 되면 한 프레임(MIDI 롬 읽기 이어가기 + `live_tick`), 아니면 잠깐 쉼 (옛 매크로 `live_wait!` 의 몸통)
     fn live_wait(&mut self, l: &mut LiveLoc<'_, '_>) {
+        // 시험판: 어느 창이든 떠 있는 동안에도 기록을 파일에 (창을 연 채 전원을 끄면 남지 않았음). 2 초마다, IO 코어에 걸어만 두고 기다리지 않음
         self.misc.mode = self.misc.mode.waiting(); // 대기 고리 = 창이 떠 있음 (메뉴 막대는 `Menu` 그대로)
         bootlog::run_beat(9); // 창이 떠 있는 대기 고리
         if self.frame_due() {
@@ -7623,7 +7827,6 @@ impl App<'_> {
                     if $renamed {
                         redraw = true;
                     }
-                    // 시험판: 창이 떠 있는 동안의 접속 기록도 파일에 (창에서 바로 전원을 끄면 남지 않았음). 걸어만 두고 기다리지 않음
                 }
             };
         }
@@ -17362,10 +17565,11 @@ fn boot_special_carts<'a>(
                         note(
                             t,
                             format_args!(
-                                "special cartridge: slot {} = {} ({})\n",
+                                "special cartridge: slot {} = {} ({}), rom file {} bytes\n",
                                 (b'A' + n as u8) as char,
                                 sp.name,
-                                ins.mapper.name()
+                                ins.mapper.name(),
+                                rom.map_or(0, <[u8]>::len)
                             ),
                         );
                     }

@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-03
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! 시스템 보기 배치 탭의 책상 그림 — 9.0.23 `fe_sysview.inc`(`sv_sprites_load`·`draw_sysview`): USB `Icons\Sysview\*.png`(모니터·드라이브·하드·MIDI·조이스틱·마우스·테이프·카트리지)와
 //! `Icons\Machines\<기종>.png`(본체 사진)를 장면 배율에 맞춰 줄여 책상 위에 놓는다. 그림을 읽고 줄이는 일은 부르는 쪽(`main.rs`)이 하고, 이 파일은 줄이기·.png.txt 읽기·장면 그리기만(호스트 시험).
 //! 장면 = 1200×626 시안, 배율 `k`(1/1024 단위)로 창 안에 맞춘다.
@@ -265,6 +265,66 @@ pub struct Scene<'a> {
     pub art: &'a Art,
     pub data: &'a DeskData<'a>,
     pub thumb: Option<(&'a [u8], u32, u32)>,
+    /// 구워 둔 방 그림이 준비됐으면 그것으로 그린다 (없으면 위의 그림 조각들로)
+    pub room: Option<RoomPic<'a>>,
+    /// 방 그림이 아직이면 옛 그림 위에 알림: `Some(Some(읽은 %))` = 읽는 중, `Some(None)` = 못 읽음
+    pub loading: Option<Option<u32>>,
+}
+
+/// 방 둘러보기 그림 한 장: 화면 화소 값(장면 칸과 같은 크기), 바뀔 때마다 달라지는 번호, 이름표 자리([`crate::room3d::POINTS`] 차례, 그림 안의 점)
+#[derive(Clone, Copy)]
+pub struct RoomPic<'a> {
+    pub img: &'a [u32],
+    pub w: u32,
+    pub h: u32,
+    pub id: u32,
+    pub pts: [Option<(i32, i32)>; crate::room3d::POINTS.len()],
+}
+
+/// 확장 박스가 아닌 둘째 슬롯(또는 둘째 확장 박스)의 첫 카트리지가 `carts` 의 몇 번째인가: 첫째 슬롯이 넷으로 나뉘었으면 4, 아니면 1
+fn second_first(expand: u8) -> usize {
+    if expand & 1 != 0 { 4 } else { 1 }
+}
+
+/// 구운 방의 조각 `id` 를 지금 구성에서 올리나 (꽂힌 것만): 하드·드라이브·디스크·레코더·MIDI 칸·카트리지·확장 박스·마우스·조이스틱
+pub fn room_want(d: &DeskData<'_>, id: &str) -> bool {
+    let x = d.expand;
+    let cart = |i: usize| d.carts.get(i).is_some_and(Option::is_some);
+    let midi = |n: usize, mt: bool| d.midi.iter().flatten().nth(n).is_some_and(|u| u.mt32 == mt);
+    match id {
+        "hd" => d.hd.is_some(),
+        "fdA" => d.drives >= 1,
+        "fdA_d" => d.drives >= 1 && d.disk_a.is_some(),
+        "fdB" => d.drives >= 2,
+        "fdB_d" => d.drives >= 2 && d.disk_b.is_some(),
+        "tape" => d.tape,
+        "midi0mt" => midi(0, true),
+        "midi0gm" => midi(0, false),
+        "midi1mt" => midi(1, true),
+        "midi1gm" => midi(1, false),
+        "midi2mt" => midi(2, true),
+        "midi2gm" => midi(2, false),
+        "s1" => x & 1 == 0 && cart(0),
+        "s2" => x & 2 == 0 && cart(second_first(x)),
+        "exp1" => x & 1 != 0,
+        "exp2" => x & 2 != 0,
+        "mouse" => d.mouse.is_some(),
+        "joy1" => d.joy[0].is_some(),
+        "joy2" => d.joy[1].is_some(),
+        _ => {
+            // e<박스>c<칸>
+            let b = id.as_bytes();
+            if b.len() != 4 || b[0] != b'e' || b[2] != b'c' || !(b'0'..=b'3').contains(&b[3]) {
+                return false;
+            }
+            let j = usize::from(b[3] - b'0');
+            match b[1] {
+                b'1' => x & 1 != 0 && cart(j),
+                b'2' => x & 2 != 0 && cart(second_first(x) + j),
+                _ => false,
+            }
+        }
+    }
 }
 
 /// 장면 배율 `k`(1/1024 단위): 시안 1200×626 이 `aw × ah` 에 들어가는 가장 큰 값 (9.0.23 `sv_layout`)
@@ -282,6 +342,15 @@ pub fn draw_scene(
     k: u32,
     area: (u32, u32, u32, u32),
 ) {
+    if let Some(room) = scene.room {
+        draw_room(c, f, sc, scene.data, &room, area);
+        return;
+    }
+    // 방 그림을 읽는 동안은 옛 그림을 그리지 않고 진행 막대만 (옛 그림이 먼저 보였다가 바뀌지 않게)
+    if let Some(Some(p)) = scene.loading {
+        draw_loading(c, f, sc, p, area);
+        return;
+    }
     let (store, art, d) = (scene.store, scene.art, scene.data);
     let ui = Ui::new(f, sc);
     let lh = f.height * sc;
@@ -606,5 +675,153 @@ pub fn draw_scene(
         txt(c, tx, ty, t, dark, sl(140));
     }
     let _ = (col::TEXT, aw);
+    // 방 그림 파일은 있는데 못 읽었으면 옛 그림 위에 알림
+    if scene.loading == Some(None) {
+        use crate::browse_ui::pick;
+        let t = pick("방 그림을 못 읽었습니다 (창을 다시 열면 다시 읽음)", "Could not load the room (reopen to retry)", "部屋の絵を読めません");
+        let tw = width(t) as i32;
+        let (x, y) = (ax as i32 + aw as i32 / 2 - tw / 2, ay as i32 + sl(8));
+        c.fill_rect((x - sl(10)).max(0) as u32, y.max(0) as u32, (tw + sl(20)).max(0) as u32, lh + sl(8).max(0) as u32, rgb([0x1c, 0x20, 0x27]));
+        txt(c, x, y + sl(4), t, [0xf2, 0xf4, 0xf7], aw as i32);
+    }
+}
+
+/// 방 그림을 읽는 동안의 칸: 어두운 바탕, 가운데에 글과 진행 막대
+fn draw_loading(c: &mut Canvas<'_>, f: &Font, sc: u32, percent: u32, area: (u32, u32, u32, u32)) {
+    use crate::browse_ui::pick;
+    let (ax, ay, aw, ah) = area;
+    c.fill_rect(ax, ay, aw, ah, rgb([0x1c, 0x20, 0x27]));
+    let ui = Ui::new(f, sc);
+    let new = uifont::ready();
+    let px = crate::browse_ui::Scale::of(c.w, c.h).p(14);
+    let lh = if new { px * 3 / 2 } else { f.height * sc };
+    let mut t = crate::toolwin::Txt::<64>::new();
+    t.push(pick("방 그림 읽는 중 ", "Loading the room ", "部屋の絵を読み込み中 ")).num(u64::from(percent)).push("%");
+    let tw = if new { uifont::width(Face::Regular, t.as_str(), px) } else { ui.tw(t.as_str()) };
+    let (tx, ty) = (ax + aw.saturating_sub(tw) / 2, ay + (ah / 2).saturating_sub(lh));
+    if new {
+        uifont::draw(c, Face::Regular, tx, ty, lh, t.as_str(), px, [0xf2, 0xf4, 0xf7], tw);
+    } else {
+        ui.text_fit(c, tx, ty, t.as_str(), [0xf2, 0xf4, 0xf7], tw);
+    }
+    let (bw, bh) = (aw / 3, (sc * 4).max(4));
+    let (bx, by) = (ax + (aw - bw) / 2, ay + ah / 2 + lh / 2);
+    c.fill_rect(bx, by, bw, bh, rgb([0x3a, 0x40, 0x4c]));
+    c.fill_rect(bx, by, bw * percent.min(100) / 100, bh, rgb([0x4b, 0x8b, 0xff]));
+}
+
+/// 구운 방 그림을 장면 칸에 올리고, 꽂힌 기기마다 이름표(어두운 딱지)를 그 기기 위에 붙인다
+fn draw_room(c: &mut Canvas<'_>, f: &Font, sc: u32, d: &DeskData<'_>, room: &RoomPic<'_>, area: (u32, u32, u32, u32)) {
+    use crate::browse_ui::pick;
+    use crate::toolwin::Txt;
+    let (ax, ay, aw, ah) = area;
+    c.blit(ax, ay, room.w.min(aw), room.h.min(ah), room.img, room.id);
+    let ui = Ui::new(f, sc);
+    let new = uifont::ready();
+    let px = crate::browse_ui::Scale::of(c.w, c.h).p(12);
+    let lh = if new { px * 3 / 2 } else { f.height * sc };
+    let pad = (lh / 3).max(2);
+    // 딱지 하나: 줄들을 `(x, y)` 바로 위에 가운데로 (장면 칸 밖으로는 안 나감). 먼저 놓인 딱지와 겹치면 그 위로 올린다
+    let mut placed = [(0u32, 0u32, 0u32, 0u32); 16];
+    let mut np = 0usize;
+    let mut tag = |c: &mut Canvas<'_>, at: Option<(i32, i32)>, lines: &[&str]| {
+        let lines = || lines.iter().filter(|l| !l.is_empty());
+        let (Some((x, y)), n) = (at, lines().count() as u32) else {
+            return;
+        };
+        let width = |s: &str| if new { uifont::width(Face::Regular, s, px) } else { ui.tw(s) };
+        let tw = lines().map(|l| width(l)).max().unwrap_or(0).min(aw / 3);
+        if n == 0 || tw == 0 {
+            return;
+        }
+        let (bw, bh) = (tw + 2 * pad, n * lh + pad);
+        let bx = (ax as i32 + x - bw as i32 / 2).clamp(ax as i32, (ax + aw).saturating_sub(bw) as i32) as u32;
+        let mut by = (ay as i32 + y - bh as i32).clamp(ay as i32, (ay + ah).saturating_sub(bh) as i32) as u32;
+        let gap = sc.max(1) * 2;
+        for _ in 0..np {
+            let hit = placed[..np].iter().find(|&&(qx, qy, qw, qh)| bx < qx + qw && qx < bx + bw && by < qy + qh + gap && qy < by + bh + gap);
+            match hit {
+                Some(&(_, qy, _, _)) if qy >= ay + bh + gap => by = qy - bh - gap,
+                _ => break,
+            }
+        }
+        if np < placed.len() {
+            placed[np] = (bx, by, bw, bh);
+            np += 1;
+        }
+        c.fill_rect(bx, by, bw, bh, rgb([0x1c, 0x20, 0x27]));
+        c.fill_rect(bx, by + bh - sc.max(1), bw, sc.max(1), rgb([0x4b, 0x8b, 0xff]));
+        for (i, l) in lines().enumerate() {
+            let (tx, ty) = (bx + pad, by + pad / 2 + i as u32 * lh);
+            if new {
+                uifont::draw(c, Face::Regular, tx, ty, lh, l, px, [0xf2, 0xf4, 0xf7], tw);
+            } else {
+                ui.text_fit(c, tx, ty, l, [0xf2, 0xf4, 0xf7], tw);
+            }
+        }
+    };
+    let pt = |name: &str| crate::room3d::POINTS.iter().position(|p| *p == name).and_then(|i| room.pts[i]);
+    tag(c, pt("body"), &[d.machine]);
+    if let Some(name) = d.hd {
+        tag(c, pt("hd"), &[name]);
+    }
+    // 드라이브: 위가 B, 아래가 A
+    let nd = d.drives.min(2);
+    let drive = |q: u8, name: Option<&str>| {
+        let mut t = Txt::<48>::new();
+        t.push(if q == 0 { "A: " } else { "B: " }).push(name.unwrap_or_else(|| pick("빈 드라이브", "empty", "空")));
+        t
+    };
+    let (da, db) = (drive(0, d.disk_a), drive(1, d.disk_b));
+    match nd {
+        1 => tag(c, pt("fd1"), &[da.as_str()]),
+        2 => tag(c, pt("fd2"), &[db.as_str(), da.as_str()]),
+        _ => {}
+    }
+    if d.tape {
+        let mut t = Txt::<64>::new();
+        t.push(pick("데이터 레코더", "Data recorder", "データレコーダ"));
+        if let Some(n) = d.tape_name {
+            t.push(" \u{b7} ").push(n);
+        }
+        tag(c, pt("tape"), &[t.as_str()]);
+    }
+    // MIDI: 아래부터 쌓였으니 이름은 위에서 아래로 거꾸로
+    let mut names = [""; 3];
+    let mut km = 0;
+    for u in d.midi.iter().flatten() {
+        names[km] = u.name;
+        km += 1;
+    }
+    names[..km].reverse();
+    if km > 0 {
+        tag(c, pt(["midi1", "midi2", "midi3"][km - 1]), &names[..km]);
+    }
+    // 카트리지: 본체에 바로 꽂힌 것, 확장 박스에 꽂힌 것(칸 번호와 함께)
+    let x = d.expand;
+    let second = second_first(x);
+    for (bit, first, direct, boxed, title) in [(1u8, 0usize, "s1", "exp1", "SLOT 1"), (2, second, "s2", "exp2", "SLOT 2")] {
+        if x & bit == 0 {
+            if let Some(Some(name)) = d.carts.get(first) {
+                tag(c, pt(direct), &[name]);
+            }
+            continue;
+        }
+        let mut rows = [Txt::<48>::new(), Txt::<48>::new(), Txt::<48>::new(), Txt::<48>::new()];
+        for (j, row) in rows.iter_mut().enumerate() {
+            if let Some(Some(name)) = d.carts.get(first + j) {
+                row.push(["1: ", "2: ", "3: ", "4: "][j]).push(name);
+            }
+        }
+        tag(c, pt(boxed), &[title, rows[0].as_str(), rows[1].as_str(), rows[2].as_str(), rows[3].as_str()]);
+    }
+    if let Some(t) = d.mouse {
+        tag(c, pt("mouse"), &[t]);
+    }
+    for (q, t) in d.joy.iter().enumerate() {
+        if let Some(t) = t {
+            tag(c, pt(["joy1", "joy2"][q]), &[t]);
+        }
+    }
 }
 

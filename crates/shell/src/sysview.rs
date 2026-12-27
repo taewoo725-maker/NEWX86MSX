@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-05
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! 시스템 보기 — 9.0.23 `fe_sysview.inc`·`fe_sysperf.inc`: 화면 가득한 카드, 탭 "1 성능 · 2 배치".
 //! 성능: 왼쪽 CPU·메모리·디스크 작은 그래프 목록, 오른쪽 선택한 항목의 최근 60 초 그래프(코어 칸)·범례·수치 넷.
 //! 배치: 책상 위 지금 꽂힌 주변기기(모니터·본체·카트리지·디스크·카세트·MIDI) 그림.
@@ -222,7 +222,16 @@ fn draw_new(
         hints[2],
         hints[3],
     ];
-    let list: &[(&str, &str)] = if v.tab == 0 { &five } else { &hints };
+    // 방 둘러보기 그림일 때: Space = 처음 보던 자리로 (화살표로 둘러보는 것은 누구나 아는 키라 안 적음)
+    let room_on = scene.as_ref().is_some_and(|s| s.room.is_some());
+    let look = [hints[0], hints[1], ("Space", tt("처음 자리", "Front view")), hints[2], hints[3]];
+    let list: &[(&str, &str)] = if v.tab == 0 {
+        &five
+    } else if room_on {
+        &look
+    } else {
+        &hints
+    };
     let fr = frame(
         c,
         k,
@@ -286,7 +295,7 @@ fn draw_new(
     }
     let area = scene_area_new(c.w, c.h);
     match scene {
-        Some(sn) if sn.art.ok() => {
+        Some(sn) if sn.art.ok() || sn.room.is_some() || sn.loading.is_some() => {
             crate::sysdesk::draw_scene(c, f, sc, &sn, crate::sysdesk::scene_k(area.2, area.3), area)
         }
         _ => desk_new(c, k, area, d),
@@ -911,6 +920,7 @@ pub fn draw(
     }
     let ui = Ui::new(f, sc);
     let (s, lh) = (sc, f.height * sc);
+    let room_on = scene.as_ref().is_some_and(|s| s.room.is_some());
     let o = ui.full_rect(c);
     ui.backdrop(c);
     let b = ui.card(
@@ -943,7 +953,7 @@ pub fn draw(
     } else {
         match scene {
             // USB 그림(Icons\Sysview·Machines)이 있으면 책상 그림, 없으면 내장 간단한 그림
-            Some(sn) if sn.art.ok() => {
+            Some(sn) if sn.art.ok() || sn.room.is_some() || sn.loading.is_some() => {
                 let area = scene_area(c.w, c.h, f, sc);
                 crate::sysdesk::draw_scene(
                     c,
@@ -971,6 +981,8 @@ pub fn draw(
             hints[2],
             hints[3],
         ]
+    } else if room_on {
+        &[hints[0], hints[1], ("Space", tt("처음 자리", "Front view")), hints[2], hints[3]]
     } else {
         &hints
     };
