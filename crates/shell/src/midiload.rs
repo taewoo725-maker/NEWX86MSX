@@ -120,6 +120,16 @@ impl Default for XvBoot {
     }
 }
 
+/// 읽기 진행 알림 글 (`Cx::say`). 시험판(`diag`)과 시험에서만 낸다 — 제품판은 알림을 받는 쪽이 빈 함수라,
+/// 여기서 부르지 않아야 글자 틀이 EFI 에 남지 않는다 (마스터님 2026-12-28: 제품판에서 빼기)
+macro_rules! say {
+    ($cx:expr, $($a:tt)*) => {
+        if false {
+            ($cx.say)(format_args!($($a)*))
+        }
+    };
+}
+
 /// 일꾼에 한 번 맡기는 GS 롬 음원 켜기 단계 수 (한 단계 = 512 표본 렌더). SC-8850 은 한 단계가 MSX 코어 몫(3 ms)을 넘는다
 const GS_JOB: usize = 32;
 
@@ -664,7 +674,9 @@ pub struct MidiLoad {
     /// 켜는 도중에 취소된 GS 롬 음원의 단계 (2026-12-28). 켜는 단계에서는 읽은 롬이 이미 음원(또는 일꾼 판)에 넘어가 있어,
     /// 처음부터 다시 하면 롬 자리를 새로 잡고(돌려받지 못하는 메모리) XV-3080 은 일꾼에 간 판과 진행 셈이 어긋났다.
     /// 같은 기종을 다시 읽게 되면 이 단계부터 이어 켠다. GS 기종 고르기가 바뀌면 버린다
-    held: Option<St>,
+    held: Option<(u8, St)>,
+    /// 지금 읽고 켜는 GS 롬 음원의 기종 번호 (`Sc55Set`). `set_choice` 가 먼저 새 번호로 바꾼 뒤 `cancel` 이 오므로 따로 적어 둔다
+    boot_set: u8,
     /// MT-32 롬을 일꾼에서 여는 일 자리 · 맡겨 둠(작업 자리 `scratch` 가 그 판에 가 있음) · 맡긴 때 · 되찾은 결과
     mt_job: Option<&'static mut MtOpen>,
     mt_job_on: bool,
@@ -860,7 +872,16 @@ impl MidiLoad {
     /// 도는 일을 멈춘다 (읽던 것은 버리고, 잡은 메모리는 다음 일이 이어 씀)
     pub fn cancel(&mut self) {
         if let Some(st @ (St::Boot(_) | St::Boot88(_) | St::BootP88(_) | St::BootP20(_) | St::BootP50(_) | St::BootJv { .. } | St::BootXv { .. } | St::BootMv)) = self.st.take() {
-            self.held = Some(st);
+            self.held = Some((self.boot_set, st));
+        }
+    }
+
+    /// 켜다가 만 것이 지금 고른 기종의 것이면 꺼내 준다. 다른 기종의 것이면 두고 본다 (옛 기종이 켜지지 않게 — 2026-12-28)
+    fn take_held(&mut self) -> Option<St> {
+        if self.held.as_ref().is_some_and(|h| h.0 == self.sc55_set) {
+            self.held.take().map(|h| h.1)
+        } else {
+            None
         }
     }
 
@@ -901,7 +922,7 @@ impl MidiLoad {
                 }
             } else if lost {
                 // 판(음원·작업 자리)은 일꾼 몫으로 두고 손을 뗀다 — 다시 만지지 않으므로 안전, 메모리만 남음
-                (cx.say)(format_args!("MIDI: MT-32 open did not come back from the worker - MT-32 left out\n"));
+                say!(cx, "MIDI: MT-32 open did not come back from the worker - MT-32 left out\n");
                 (self.mt_job, self.mt_job_on) = (None, false);
                 if matches!(self.st, Some(St::Mt { .. })) {
                     self.st = Some(self.rom_failed());
@@ -913,7 +934,7 @@ impl MidiLoad {
         if self.scratch.is_none() && self.active() {
             self.scratch = cx.al.bytes(MIDI_SCRATCH);
             if self.scratch.is_none() {
-                (cx.say)(format_args!("MIDI: not enough memory to read ROMs\n"));
+                say!(cx, "MIDI: not enough memory to read ROMs\n");
                 self.st = None;
             }
         }
@@ -1084,6 +1105,9 @@ impl MidiLoad {
         while self.ci < self.ncodes {
             let c = self.codes[self.ci];
             self.ci += 1;
+            if c == 4 {
+                self.boot_set = self.sc55_set; // 지금 읽고 켜는 것의 기종 (취소할 때 `held` 에 붙임)
+            }
             match c {
                 3 if self.mt32.is_none() => {
                     return St::Mt {
@@ -1095,8 +1119,8 @@ impl MidiLoad {
                     };
                 }
                 // 켜다가 취소된 같은 기종이 있으면 롬을 다시 읽지 않고 거기서 이어 켠다
-                4 if self.held.is_some() => {
-                    if let Some(st) = self.held.take() {
+                4 if self.held.as_ref().is_some_and(|h| h.0 == self.sc55_set) => {
+                    if let Some(st) = self.take_held() {
                         return st;
                     }
                 }
@@ -1217,9 +1241,9 @@ impl MidiLoad {
             sets.get(set as usize).copied()
         };
         let Some((label, ctrls, pcm)) = sel else {
-            (cx.say)(format_args!(
+            say!(cx, 
                 "MIDI: no usable MT-32/CM-32L ROM set in MidiSound\\MT32 (MT32_CONTROL.ROM + MT32_PCM.ROM, or CM32L_CONTROL.ROM + CM32L_PCM.ROM)\n"
-            ));
+            );
             return self.rom_failed();
         };
         let next_set = St::Mt {
@@ -1276,9 +1300,9 @@ impl MidiLoad {
                             nc,
                         },
                         _ => {
-                            (cx.say)(format_args!(
+                            say!(cx, 
                                 "MIDI: {label} control ROM found but {pcm} missing\n"
-                            ));
+                            );
                             next_set
                         }
                     },
@@ -1312,7 +1336,7 @@ impl MidiLoad {
                     self.mt_obj = cx.al.mt32();
                 }
                 let Some(obj) = self.mt_obj.as_deref_mut() else {
-                    (cx.say)(format_args!("MIDI: cannot allocate the MT-32 memory\n"));
+                    say!(cx, "MIDI: cannot allocate the MT-32 memory\n");
                     return self.rom_failed();
                 };
                 let opened = match self.mt_res.take() {
@@ -1322,7 +1346,7 @@ impl MidiLoad {
                 match opened {
                     Ok(()) => {
                         let name = obj.control_rom_name();
-                        (cx.say)(format_args!("MIDI: {label} ROM {name} loaded\n"));
+                        say!(cx, "MIDI: {label} ROM {name} loaded\n");
                         self.mt32_label = label;
                         // 리버브 롬까지 있으면 실기 보드로 (PCM 롬 크기가 보드와 맞아야 함)
                         if la_model(name).is_some_and(|m| m.pcm_size() == fr.size) && la_reverb(cx, name).is_some() {
@@ -1332,7 +1356,7 @@ impl MidiLoad {
                         }
                     }
                     Err(e) => {
-                        (cx.say)(format_args!("MIDI: {label} ROM does not match ({e:?})\n"));
+                        say!(cx, "MIDI: {label} ROM does not match ({e:?})\n");
                         obj.close();
                         next_set
                     }
@@ -1420,7 +1444,7 @@ impl MidiLoad {
                 }
                 if let (Some(unit), Some(obj)) = (self.la_obj.take(), self.mt_obj.as_deref_mut()) {
                     obj.attach_board(unit);
-                    (cx.say)(format_args!("MIDI: {name} runs on the emulated LA board\n"));
+                    say!(cx, "MIDI: {name} runs on the emulated LA board\n");
                 }
                 self.mt_done()
             }
@@ -1443,7 +1467,7 @@ impl MidiLoad {
             // 네 개 다 읽음: 보드와 웨이브 공간을 내놓는다
             self.cm32p = self.cm_obj.take();
             self.cm_waves = self.cm_space.take().map(|s| &*s);
-            (cx.say)(format_args!("MIDI: CM-32P ROMs loaded (CM-64 = MT-32 + CM-32P)\n"));
+            say!(cx, "MIDI: CM-32P ROMs loaded (CM-64 = MT-32 + CM-32P)\n");
             return St::Pick;
         };
         self.cm_failed = true; // 아래 어느 걸음에서든 그만두면 "안 됨" — 다 읽으면 위에서 내놓음 (이어 가는 걸음은 아래에서 다시 끔)
@@ -1457,7 +1481,7 @@ impl MidiLoad {
                 }
                 found => {
                     if i > 0 || found.is_some() {
-                        (cx.say)(format_args!("MIDI: CM-32P ROM {name} missing or wrong size - CM-32P left out\n"));
+                        say!(cx, "MIDI: CM-32P ROM {name} missing or wrong size - CM-32P left out\n");
                     }
                     St::Pick
                 }
@@ -1466,7 +1490,7 @@ impl MidiLoad {
         let mut fr = fr;
         match fr.pump(&mut *cx.src, &path, scratch, more) {
             Err(()) => {
-                (cx.say)(format_args!("MIDI: cannot read CM-32P ROM {name} - CM-32P left out\n"));
+                say!(cx, "MIDI: cannot read CM-32P ROM {name} - CM-32P left out\n");
                 St::Pick
             }
             Ok(false) => {
@@ -1481,7 +1505,7 @@ impl MidiLoad {
                     }
                     let ok = self.cm_obj.as_deref_mut().is_some_and(|b| b.setup(data));
                     if !ok {
-                        (cx.say)(format_args!("MIDI: cannot start the CM-32P board - CM-32P left out\n"));
+                        say!(cx, "MIDI: cannot start the CM-32P board - CM-32P left out\n");
                         return St::Pick;
                     }
                 } else {
@@ -1496,7 +1520,7 @@ impl MidiLoad {
                         .as_deref_mut()
                         .is_some_and(|s| descramble_bank(data, i - 1, s));
                     if !ok {
-                        (cx.say)(format_args!("MIDI: not enough memory for the CM-32P waves - CM-32P left out\n"));
+                        say!(cx, "MIDI: not enough memory for the CM-32P waves - CM-32P left out\n");
                         return St::Pick;
                     }
                 }
@@ -1551,9 +1575,9 @@ impl MidiLoad {
             {
                 return St::P50 { idx: 0, ph: 0, fr: Fr::default() };
             }
-            (cx.say)(format_args!(
+            say!(cx, 
                 "MIDI: no usable SC-55 ROM set in MidiSound\\SC55 (rom1/rom2/waverom1/waverom2/rom_sm.bin or the sc55_* set)\n"
-            ));
+            );
             return self.rom_failed();
         };
         // `Sc55Set` 1 = mkII 만: mkII 가 안 되면 원판으로 넘어가지 않음 (9.0.23 `sc55_load` 의 `sc55_set && m != sc55_set - 1`)
@@ -1573,7 +1597,7 @@ impl MidiLoad {
                     self.sc_obj = cx.al.sc55();
                 }
                 let Some(obj) = self.sc_obj.as_deref_mut() else {
-                    (cx.say)(format_args!("MIDI: cannot allocate the SC-55 memory\n"));
+                    say!(cx, "MIDI: cannot allocate the SC-55 memory\n");
                     return self.rom_failed();
                 };
                 obj.close();
@@ -1592,10 +1616,10 @@ impl MidiLoad {
                     fr: Fr::new_hashed(sz),
                 },
                 _ => {
-                    (cx.say)(format_args!(
+                    say!(cx, 
                         "MIDI: {label} ROM file {} missing or wrong size\n",
                         SC55_FILES[mi as usize][idx as usize]
-                    ));
+                    );
                     next
                 }
             },
@@ -1603,10 +1627,10 @@ impl MidiLoad {
                 let mut fr = fr;
                 match fr.pump(&mut *cx.src, &file(idx), scratch, more) {
                     Err(()) => {
-                        (cx.say)(format_args!(
+                        say!(cx, 
                             "MIDI: {label} ROM file {} missing or wrong size\n",
                             SC55_FILES[mi as usize][idx as usize]
-                        ));
+                        );
                         next
                     }
                     Ok(false) => St::Sc { mi, idx, ph, fr },
@@ -1616,23 +1640,23 @@ impl MidiLoad {
                         match rom_id(model as u8, idx as usize, &fr.sha.finish()) {
                             RomId::Known(_) => {}
                             RomId::Misplaced(what) => {
-                                (cx.say)(format_args!(
+                                say!(cx, 
                                     "MIDI: {label} ROM file {name} is the wrong ROM ({what}) - skipped\n"
-                                ));
+                                );
                                 return next;
                             }
-                            RomId::Unknown => (cx.say)(format_args!(
+                            RomId::Unknown => say!(cx, 
                                 "MIDI: {label} ROM file {name} is not in the standard ROM list (SHA-256) - using it anyway\n"
-                            )),
+                            ),
                         }
                         let Some(obj) = self.sc_obj.as_deref_mut() else {
                             return St::Idle;
                         };
                         if !obj.load(model, idx as usize, &scratch[..fr.size]) {
-                            (cx.say)(format_args!(
+                            say!(cx, 
                                 "MIDI: {label} ROM file {} missing or wrong size\n",
                                 SC55_FILES[mi as usize][idx as usize]
-                            ));
+                            );
                             return next;
                         }
                         if idx as usize + 1 >= SC55_NFILE {
@@ -1653,9 +1677,9 @@ impl MidiLoad {
                     return St::Idle;
                 };
                 if obj.start(model) {
-                    (cx.say)(format_args!(
+                    say!(cx, 
                         "MIDI: {label} ROMs loaded (booting in the background)\n"
-                    ));
+                    );
                     self.sc_label = label;
                     St::Boot(Sc55Boot::new())
                 } else {
@@ -1686,15 +1710,15 @@ impl MidiLoad {
                 self.s88_obj = cx.al.sc88();
             }
             let Some(obj) = self.s88_obj.as_deref_mut() else {
-                (cx.say)(format_args!("MIDI: cannot allocate the SC-88 memory\n"));
+                say!(cx, "MIDI: cannot allocate the SC-88 memory\n");
                 return self.rom_failed();
             };
             let ok = if self.s88_xp { obj.start_xpgs(rom, wave) } else { obj.start(rom, wave, self.s88_vl) };
             if !ok {
-                (cx.say)(format_args!("MIDI: cannot start the SC-88\n"));
+                say!(cx, "MIDI: cannot start the SC-88\n");
                 return self.rom_failed();
             }
-            (cx.say)(format_args!("MIDI: SC-88 family ROMs loaded (booting in the background)\n"));
+            say!(cx, "MIDI: SC-88 family ROMs loaded (booting in the background)\n");
             return St::Boot88(Sc55Boot::new());
         };
         let name = if i < SC88_ALIAS.len() { first_present(&mut *cx.src, "\\MidiSound\\SC88\\", SC88_ALIAS[i]) } else { "" };
@@ -1727,7 +1751,7 @@ impl MidiLoad {
                 Some(sz) if sz == want => St::S88 { idx, ph: 1, fr: Fr::new(sz) },
                 found => {
                     if i > 0 || found.is_some() || self.sc55_set == 3 {
-                        (cx.say)(format_args!("MIDI: SC-88 ROM {name} missing or wrong size - SC-88 left out\n"));
+                        say!(cx, "MIDI: SC-88 ROM {name} missing or wrong size - SC-88 left out\n");
                     }
                     self.s88_rom = None;
                     self.s88_wave = None;
@@ -1738,7 +1762,7 @@ impl MidiLoad {
         let mut fr = fr;
         match fr.pump(&mut *cx.src, &path, scratch, more) {
             Err(()) => {
-                (cx.say)(format_args!("MIDI: cannot read SC-88 ROM {name} - SC-88 left out\n"));
+                say!(cx, "MIDI: cannot read SC-88 ROM {name} - SC-88 left out\n");
                 self.rom_failed()
             }
             Ok(false) => St::S88 { idx, ph, fr },
@@ -1779,7 +1803,7 @@ impl MidiLoad {
                         }
                     }
                     None => {
-                        (cx.say)(format_args!("MIDI: not enough memory for the SC-88 ROMs - SC-88 left out\n"));
+                        say!(cx, "MIDI: not enough memory for the SC-88 ROMs - SC-88 left out\n");
                         self.s88_rom = None;
                         self.s88_wave = None;
                         return self.rom_failed();
@@ -1816,7 +1840,7 @@ impl MidiLoad {
                 self.p88_obj = cx.al.sc88pro();
             }
             let Some(obj) = self.p88_obj.as_deref_mut() else {
-                (cx.say)(format_args!("MIDI: cannot allocate the {label} memory\n"));
+                say!(cx, "MIDI: cannot allocate the {label} memory\n");
                 return self.rom_failed();
             };
             let variant = match var {
@@ -1825,10 +1849,10 @@ impl MidiLoad {
                 _ => msx_core::sc88::pro::Variant::Sc88Pro,
             };
             if !obj.start_variant(rom, wave, variant) {
-                (cx.say)(format_args!("MIDI: cannot start the {label}\n"));
+                say!(cx, "MIDI: cannot start the {label}\n");
                 return self.rom_failed();
             }
-            (cx.say)(format_args!("MIDI: {label} ROMs loaded (booting in the background)\n"));
+            say!(cx, "MIDI: {label} ROMs loaded (booting in the background)\n");
             return St::BootP88(Sc55Boot::new());
         };
         let (mut dir, mut names, want) = p88_spec(var, i);
@@ -1843,7 +1867,7 @@ impl MidiLoad {
             }
         }
         let Some(&name) = found else {
-            (cx.say)(format_args!("MIDI: {label} ROM {} missing or wrong size - {label} left out\n", names[0]));
+            say!(cx, "MIDI: {label} ROM {} missing or wrong size - {label} left out\n", names[0]);
             self.p88_rom = None;
             self.p88_wave = None;
             return self.rom_failed();
@@ -1864,7 +1888,7 @@ impl MidiLoad {
                     self.p88_wave = cx.al.bytes(P88_WAVE_TOTAL);
                 }
                 if self.p88_rom.is_none() || self.p88_wave.is_none() {
-                    (cx.say)(format_args!("MIDI: not enough memory for the {label} ROMs - {label} left out\n"));
+                    say!(cx, "MIDI: not enough memory for the {label} ROMs - {label} left out\n");
                     self.p88_rom = None;
                     self.p88_wave = None;
                     return self.rom_failed();
@@ -1884,7 +1908,7 @@ impl MidiLoad {
                 };
                 match fr.pump(&mut *cx.src, &path, buf, more) {
                     Err(()) => {
-                        (cx.say)(format_args!("MIDI: cannot read {label} ROM {name} - {label} left out\n"));
+                        say!(cx, "MIDI: cannot read {label} ROM {name} - {label} left out\n");
                         self.p88_rom = None;
                         self.p88_wave = None;
                         self.rom_failed()
@@ -1893,7 +1917,7 @@ impl MidiLoad {
                     Ok(true) if i == 0 => {
                         // 펌웨어: 글자 짝을 바로잡아 놓는다 (SK-88Pro 는 앞 1 MiB 에 SC-88Pro 펌웨어를 임시로 둠)
                         let Some(dst) = self.p88_rom.as_deref_mut().and_then(|d| d.get_mut(..want)) else {
-                            (cx.say)(format_args!("MIDI: {label} firmware does not fit - {label} left out\n"));
+                            say!(cx, "MIDI: {label} firmware does not fit - {label} left out\n");
                             self.p88_rom = None;
                             self.p88_wave = None;
                             return self.rom_failed();
@@ -1925,7 +1949,7 @@ impl MidiLoad {
                             _ => false,
                         };
                         if !ok {
-                            (cx.say)(format_args!("MIDI: cannot build the SK-88Pro image - SK-88Pro left out\n"));
+                            say!(cx, "MIDI: cannot build the SK-88Pro image - SK-88Pro left out\n");
                             self.p88_rom = None;
                             self.p88_wave = None;
                             return self.rom_failed();
@@ -1965,7 +1989,7 @@ impl MidiLoad {
                 return St::Idle;
             };
             if obj.start_variant(variant) {
-                (cx.say)(format_args!("MIDI: {label} ROMs loaded (booting in the background)\n"));
+                say!(cx, "MIDI: {label} ROMs loaded (booting in the background)\n");
                 self.sc_label = label;
                 // SC-155 는 켠 직후 공장 초기화가 있어야 음색이 바뀜 (에뮬 약 10 초, 나눠 돌림)
                 if self.v55_var == 1 {
@@ -1973,13 +1997,13 @@ impl MidiLoad {
                 }
                 return St::Boot(Sc55Boot::new());
             }
-            (cx.say)(format_args!("MIDI: cannot start the {label}\n"));
+            say!(cx, "MIDI: cannot start the {label}\n");
             return self.rom_failed();
         }
         let (cands, want) = v55_spec(self.v55_var, i);
         let found = cands.iter().find(|(d, n)| cx.src.size(&path2(d, n)) == Some(want));
         let Some(&(dir, name)) = found else {
-            (cx.say)(format_args!("MIDI: {label} ROM {} missing or wrong size - {label} left out\n", cands[0].1));
+            say!(cx, "MIDI: {label} ROM {} missing or wrong size - {label} left out\n", cands[0].1);
             return self.rom_failed();
         };
         let path = path2(dir, name);
@@ -1990,7 +2014,7 @@ impl MidiLoad {
                         self.sc_obj = cx.al.sc55();
                     }
                     let Some(obj) = self.sc_obj.as_deref_mut() else {
-                        (cx.say)(format_args!("MIDI: cannot allocate the {label} memory\n"));
+                        say!(cx, "MIDI: cannot allocate the {label} memory\n");
                         return self.rom_failed();
                     };
                     obj.close();
@@ -2001,7 +2025,7 @@ impl MidiLoad {
                 let mut fr = fr;
                 match fr.pump(&mut *cx.src, &path, &mut scratch[..want], more) {
                     Err(()) => {
-                        (cx.say)(format_args!("MIDI: cannot read {label} ROM {name} - {label} left out\n"));
+                        say!(cx, "MIDI: cannot read {label} ROM {name} - {label} left out\n");
                         self.rom_failed()
                     }
                     Ok(false) => St::V55 { idx, ph, fr },
@@ -2010,7 +2034,7 @@ impl MidiLoad {
                             return St::Idle;
                         };
                         if !obj.load_variant(variant, i, &scratch[..want]) {
-                            (cx.say)(format_args!("MIDI: {label} ROM {name} rejected - {label} left out\n"));
+                            say!(cx, "MIDI: {label} ROM {name} rejected - {label} left out\n");
                             return self.rom_failed();
                         }
                         St::V55 { idx: idx + 1, ph: 0, fr: Fr::default() }
@@ -2061,21 +2085,21 @@ impl MidiLoad {
                 self.p20_obj = cx.al.sc8820();
             }
             let Some(obj) = self.p20_obj.as_deref_mut() else {
-                (cx.say)(format_args!("MIDI: cannot allocate the SC-8820 memory\n"));
+                say!(cx, "MIDI: cannot allocate the SC-8820 memory\n");
                 return self.rom_failed();
             };
             if !obj.start(cpu, program, w0, w1) {
-                (cx.say)(format_args!("MIDI: cannot start the SC-8820\n"));
+                say!(cx, "MIDI: cannot start the SC-8820\n");
                 return self.rom_failed();
             }
-            (cx.say)(format_args!("MIDI: SC-8820 ROMs loaded (booting in the background)\n"));
+            say!(cx, "MIDI: SC-8820 ROMs loaded (booting in the background)\n");
             return St::BootP20(Sc55Boot::new());
         }
         let want = P20_SIZES[i];
         let pname = first_present(&mut *cx.src, "\\MidiSound\\SC8820\\", P20_ALIAS[i]);
         let path = path2("\\MidiSound\\SC8820\\", pname);
         if cx.src.size(&path) != Some(want) {
-            (cx.say)(format_args!("MIDI: SC-8820 ROM {} missing or wrong size - SC-8820 left out\n", pname));
+            say!(cx, "MIDI: SC-8820 ROM {} missing or wrong size - SC-8820 left out\n", pname);
             self.p20_bufs = [None, None, None, None];
             return self.rom_failed();
         }
@@ -2084,7 +2108,7 @@ impl MidiLoad {
                 if self.p20_bufs[i].is_none() {
                     self.p20_bufs[i] = cx.al.bytes(want);
                     if self.p20_bufs[i].is_none() {
-                        (cx.say)(format_args!("MIDI: not enough memory for the SC-8820 ROMs - SC-8820 left out\n"));
+                        say!(cx, "MIDI: not enough memory for the SC-8820 ROMs - SC-8820 left out\n");
                         self.p20_bufs = [None, None, None, None];
                         return self.rom_failed();
                     }
@@ -2098,7 +2122,7 @@ impl MidiLoad {
                 };
                 match fr.pump(&mut *cx.src, &path, buf, more) {
                     Err(()) => {
-                        (cx.say)(format_args!("MIDI: cannot read SC-8820 ROM {} - SC-8820 left out\n", pname));
+                        say!(cx, "MIDI: cannot read SC-8820 ROM {} - SC-8820 left out\n", pname);
                         self.p20_bufs = [None, None, None, None];
                         self.rom_failed()
                     }
@@ -2121,7 +2145,7 @@ impl MidiLoad {
             }
             BgRes::Wait => return St::BootP20(b),
             BgRes::Lost => {
-                (cx.say)(format_args!("MIDI: SC-8820 boot did not come back from the worker - SC-8820 left out\n"));
+                say!(cx, "MIDI: SC-8820 boot did not come back from the worker - SC-8820 left out\n");
                 return self.rom_failed();
             }
             BgRes::Local => {}
@@ -2163,21 +2187,21 @@ impl MidiLoad {
                 self.p50_obj = cx.al.sc8850();
             }
             let Some(obj) = self.p50_obj.as_deref_mut() else {
-                (cx.say)(format_args!("MIDI: cannot allocate the SC-8850 memory\n"));
+                say!(cx, "MIDI: cannot allocate the SC-8850 memory\n");
                 return self.rom_failed();
             };
             if !obj.start(cpu, &scratch[..P50_SIZES[3]], data, wave) {
-                (cx.say)(format_args!("MIDI: cannot start the SC-8850\n"));
+                say!(cx, "MIDI: cannot start the SC-8850\n");
                 return self.rom_failed();
             }
-            (cx.say)(format_args!("MIDI: SC-8850 ROMs loaded (booting in the background)\n"));
+            say!(cx, "MIDI: SC-8850 ROMs loaded (booting in the background)\n");
             return St::BootP50(Sc55Boot::new());
         }
         let want = P50_SIZES[i];
         let pname = first_present(&mut *cx.src, "\\MidiSound\\SC8850\\", P50_ALIAS[i]);
         let path = path2("\\MidiSound\\SC8850\\", pname);
         if cx.src.size(&path) != Some(want) {
-            (cx.say)(format_args!("MIDI: SC-8850 ROM {} missing or wrong size - SC-8850 left out\n", pname));
+            say!(cx, "MIDI: SC-8850 ROM {} missing or wrong size - SC-8850 left out\n", pname);
             self.p50_bufs = [None, None, None];
             return self.rom_failed();
         }
@@ -2186,7 +2210,7 @@ impl MidiLoad {
                 if i < 3 && self.p50_bufs[i].is_none() {
                     self.p50_bufs[i] = cx.al.bytes(want);
                     if self.p50_bufs[i].is_none() {
-                        (cx.say)(format_args!("MIDI: not enough memory for the SC-8850 ROMs - SC-8850 left out\n"));
+                        say!(cx, "MIDI: not enough memory for the SC-8850 ROMs - SC-8850 left out\n");
                         self.p50_bufs = [None, None, None];
                         return self.rom_failed();
                     }
@@ -2205,7 +2229,7 @@ impl MidiLoad {
                 };
                 match fr.pump(&mut *cx.src, &path, buf, more) {
                     Err(()) => {
-                        (cx.say)(format_args!("MIDI: cannot read SC-8850 ROM {} - SC-8850 left out\n", pname));
+                        say!(cx, "MIDI: cannot read SC-8850 ROM {} - SC-8850 left out\n", pname);
                         self.p50_bufs = [None, None, None];
                         self.rom_failed()
                     }
@@ -2228,7 +2252,7 @@ impl MidiLoad {
             }
             BgRes::Wait => return St::BootP50(b),
             BgRes::Lost => {
-                (cx.say)(format_args!("MIDI: SC-8850 boot did not come back from the worker - SC-8850 left out\n"));
+                say!(cx, "MIDI: SC-8850 boot did not come back from the worker - SC-8850 left out\n");
                 return self.rom_failed();
             }
             BgRes::Local => {}
@@ -2264,14 +2288,14 @@ impl MidiLoad {
                 self.jv_obj = cx.al.jv1080();
             }
             let Some(obj) = self.jv_obj.as_deref_mut() else {
-                (cx.say)(format_args!("MIDI: cannot allocate the JV-1080 memory\n"));
+                say!(cx, "MIDI: cannot allocate the JV-1080 memory\n");
                 return self.rom_failed();
             };
             if !obj.start(cpu, program, wave) {
-                (cx.say)(format_args!("MIDI: cannot start the JV-1080\n"));
+                say!(cx, "MIDI: cannot start the JV-1080\n");
                 return self.rom_failed();
             }
-            (cx.say)(format_args!("MIDI: JV-1080 ROMs loaded (booting in the background)\n"));
+            say!(cx, "MIDI: JV-1080 ROMs loaded (booting in the background)\n");
             return St::BootJv { n: 0, warm: 0 };
         }
         let want = JV_SIZES[i];
@@ -2280,14 +2304,14 @@ impl MidiLoad {
         match ph {
             0 => {
                 if cx.src.size(&path) != Some(want) {
-                    (cx.say)(format_args!("MIDI: JV-1080 ROM {} missing or wrong size - JV-1080 left out\n", pname));
+                    say!(cx, "MIDI: JV-1080 ROM {} missing or wrong size - JV-1080 left out\n", pname);
                     return fail(self);
                 }
                 let (slot, size) = if i < 2 { (i, want) } else { (2, JV_CHIP * 4) };
                 if self.jv_bufs[slot].is_none() {
                     self.jv_bufs[slot] = cx.al.bytes(size);
                     if self.jv_bufs[slot].is_none() {
-                        (cx.say)(format_args!("MIDI: not enough memory for the JV-1080 ROMs - JV-1080 left out\n"));
+                        say!(cx, "MIDI: not enough memory for the JV-1080 ROMs - JV-1080 left out\n");
                         return fail(self);
                     }
                 }
@@ -2308,7 +2332,7 @@ impl MidiLoad {
                 };
                 match fr.pump(&mut *cx.src, &path, buf, more) {
                     Err(()) => {
-                        (cx.say)(format_args!("MIDI: cannot read JV-1080 ROM {} - JV-1080 left out\n", pname));
+                        say!(cx, "MIDI: cannot read JV-1080 ROM {} - JV-1080 left out\n", pname);
                         fail(self)
                     }
                     Ok(false) => St::Jv { idx, ph, fr },
@@ -2349,7 +2373,7 @@ impl MidiLoad {
                 obj.reset();
                 warm = JV_WARM;
             } else if n >= JV_BOOT_MAX {
-                (cx.say)(format_args!("MIDI: JV-1080 did not finish booting - JV-1080 left out\n"));
+                say!(cx, "MIDI: JV-1080 did not finish booting - JV-1080 left out\n");
                 obj.close();
                 return self.rom_failed();
             }
@@ -2376,10 +2400,10 @@ impl MidiLoad {
                 self.xv_obj = cx.al.xv3080();
             }
             let Some(obj) = self.xv_obj.as_deref_mut() else {
-                (cx.say)(format_args!("MIDI: cannot allocate the XV-3080 memory\n"));
+                say!(cx, "MIDI: cannot allocate the XV-3080 memory\n");
                 return self.rom_failed();
             };
-            (cx.say)(format_args!("MIDI: XV-3080 ROMs loaded (booting in the background)\n"));
+            say!(cx, "MIDI: XV-3080 ROMs loaded (booting in the background)\n");
             // 켜는 동안은 짝 도우미 없이 (다 켠 뒤 되돌림). 전원 넣기(`start`)도 켜기 첫 판이 한다
             // 다시 읽을 때는 앞서 떼어 둔 도우미 길이 `xv_par` 에 있으므로 `None` 으로 덮지 않는다 (점검 24번: 한 코어로만 돌던 것)
             if let Some(p) = obj.par() {
@@ -2395,13 +2419,13 @@ impl MidiLoad {
         match ph {
             0 => {
                 if cx.src.size(&path) != Some(want) {
-                    (cx.say)(format_args!("MIDI: XV-3080 ROM {} missing or wrong size - XV-3080 left out\n", pname));
+                    say!(cx, "MIDI: XV-3080 ROM {} missing or wrong size - XV-3080 left out\n", pname);
                     return fail(self);
                 }
                 if self.xv_bufs[i].is_none() {
                     self.xv_bufs[i] = cx.al.bytes(want);
                     if self.xv_bufs[i].is_none() {
-                        (cx.say)(format_args!("MIDI: not enough memory for the XV-3080 ROMs - XV-3080 left out\n"));
+                        say!(cx, "MIDI: not enough memory for the XV-3080 ROMs - XV-3080 left out\n");
                         return fail(self);
                     }
                 }
@@ -2412,7 +2436,7 @@ impl MidiLoad {
                 let Some(buf) = self.xv_bufs[i].as_deref_mut() else { return fail(self) };
                 match fr.pump(&mut *cx.src, &path, buf, more) {
                     Err(()) => {
-                        (cx.say)(format_args!("MIDI: cannot read XV-3080 ROM {} - XV-3080 left out\n", pname));
+                        say!(cx, "MIDI: cannot read XV-3080 ROM {} - XV-3080 left out\n", pname);
                         fail(self)
                     }
                     Ok(false) => St::Xv { idx, ph, fr },
@@ -2433,7 +2457,7 @@ impl MidiLoad {
                 let hz = f.clock_hz();
                 if hz > 0 && f.clock().saturating_sub(self.xv_since) >= hz.saturating_mul(XV_JOB_WAIT_SECS) {
                     // 일꾼이 판을 쥔 채 끝내지 못함: 판(과 그 안의 음원)은 일꾼 몫으로 두고 손을 뗀다 — 다시 만지지 않으므로 안전, 메모리만 남음
-                    (cx.say)(format_args!("MIDI: XV-3080 boot did not come back from the worker - XV-3080 left out\n"));
+                    say!(cx, "MIDI: XV-3080 boot did not come back from the worker - XV-3080 left out\n");
                     self.xv_job = None;
                     self.xv_job_on = false;
                     return self.rom_failed();
@@ -2445,7 +2469,7 @@ impl MidiLoad {
             if self.xv_obj.is_none() {
                 self.xv_obj = back;
                 if failed {
-                    (cx.say)(format_args!("MIDI: cannot start the XV-3080\n"));
+                    say!(cx, "MIDI: cannot start the XV-3080\n");
                     return self.rom_failed();
                 }
             }
@@ -2456,7 +2480,7 @@ impl MidiLoad {
         };
         if warm == 0 && (self.xv_roms.is_some() || !obj.booted()) {
             if n >= XV_BOOT_MAX {
-                (cx.say)(format_args!("MIDI: XV-3080 did not finish booting - XV-3080 left out\n"));
+                say!(cx, "MIDI: XV-3080 did not finish booting - XV-3080 left out\n");
                 obj.close();
                 return self.rom_failed();
             }
@@ -2484,7 +2508,7 @@ impl MidiLoad {
         // 일꾼이 없음: 전원 넣기(약 9 ms)도 이 코어에서 한 걸음으로
         if let Some((cpu, program, wave)) = self.xv_roms.take() {
             if !obj.start(cpu, program, wave) {
-                (cx.say)(format_args!("MIDI: cannot start the XV-3080\n"));
+                say!(cx, "MIDI: cannot start the XV-3080\n");
                 return self.rom_failed();
             }
             if !more() {
@@ -2507,7 +2531,7 @@ impl MidiLoad {
             } else {
                 n += 1;
                 if n >= XV_BOOT_MAX {
-                    (cx.say)(format_args!("MIDI: XV-3080 did not finish booting - XV-3080 left out\n"));
+                    say!(cx, "MIDI: XV-3080 did not finish booting - XV-3080 left out\n");
                     obj.close();
                     return self.rom_failed();
                 }
@@ -2539,14 +2563,14 @@ impl MidiLoad {
                 self.mv_obj = cx.al.mv30();
             }
             let Some(obj) = self.mv_obj.as_deref_mut() else {
-                (cx.say)(format_args!("MIDI: cannot allocate the MV-30 memory\n"));
+                say!(cx, "MIDI: cannot allocate the MV-30 memory\n");
                 return self.rom_failed();
             };
             if !obj.start(boot, disk, waves, font) {
-                (cx.say)(format_args!("MIDI: cannot start the MV-30\n"));
+                say!(cx, "MIDI: cannot start the MV-30\n");
                 return self.rom_failed();
             }
-            (cx.say)(format_args!("MIDI: MV-30 ROMs and system disk loaded (booting in the background)\n"));
+            say!(cx, "MIDI: MV-30 ROMs and system disk loaded (booting in the background)\n");
             return St::BootMv;
         }
         // 웨이브 A~C: MV30 폴더에 없으면 MT32 폴더
@@ -2558,13 +2582,13 @@ impl MidiLoad {
             0 => {
                 let size = cx.src.size(&path);
                 if i == 2 && size.is_none_or(|z| z == 0 || z > want) {
-                    (cx.say)(format_args!("MIDI: MV-30 LCD font {} missing - LCD letters left blank\n", pname));
+                    say!(cx, "MIDI: MV-30 LCD font {} missing - LCD letters left blank\n", pname);
                     self.mv_font_len = 0;
                     return St::Mv { idx: idx + 1, ph: 0, fr: Fr::default() };
                 }
                 let size = if i == 2 { size.unwrap_or(0) } else { want };
                 if i != 2 && cx.src.size(&path) != Some(want) {
-                    (cx.say)(format_args!("MIDI: MV-30 file {} missing or wrong size - MV-30 left out\n", pname));
+                    say!(cx, "MIDI: MV-30 file {} missing or wrong size - MV-30 left out\n", pname);
                     return fail(self);
                 }
                 let (slot, alloc) = if i < 3 { (i, want) } else { (3, MV_SPACE) };
@@ -2572,7 +2596,7 @@ impl MidiLoad {
                     self.mv_bufs[slot] = cx.al.bytes(alloc);
                     match self.mv_bufs[slot].as_deref_mut() {
                         None => {
-                            (cx.say)(format_args!("MIDI: not enough memory for the MV-30 - MV-30 left out\n"));
+                            say!(cx, "MIDI: not enough memory for the MV-30 - MV-30 left out\n");
                             return fail(self);
                         }
                         // 웨이브 공간: 없는 칸은 0xFF (보드가 기대하는 빈 롬 값)
@@ -2601,7 +2625,7 @@ impl MidiLoad {
                 };
                 match fr.pump(&mut *cx.src, &path, buf, more) {
                     Err(()) => {
-                        (cx.say)(format_args!("MIDI: cannot read MV-30 file {} - MV-30 left out\n", pname));
+                        say!(cx, "MIDI: cannot read MV-30 file {} - MV-30 left out\n", pname);
                         fail(self)
                     }
                     Ok(false) => St::Mv { idx, ph, fr },
@@ -2609,7 +2633,7 @@ impl MidiLoad {
                         if i >= 3 {
                             let ok = self.mv_bufs[3].as_deref_mut().is_some_and(|w| mv_descramble(i - 3, &scratch[..n], w));
                             if !ok {
-                                (cx.say)(format_args!("MIDI: MV-30 wave {} does not fit - MV-30 left out\n", pname));
+                                say!(cx, "MIDI: MV-30 wave {} does not fit - MV-30 left out\n", pname);
                                 return fail(self);
                             }
                         }
@@ -2631,7 +2655,7 @@ impl MidiLoad {
                 return St::Pick;
             }
             if obj.boot_progress().failed {
-                (cx.say)(format_args!("MIDI: MV-30 did not finish booting from the system disk - MV-30 left out\n"));
+                say!(cx, "MIDI: MV-30 did not finish booting from the system disk - MV-30 left out\n");
                 obj.close();
                 return self.rom_failed();
             }
@@ -2709,28 +2733,28 @@ impl MidiLoad {
             }
             if name.is_empty() {
                 // 9.0.23 `sf_load_slot`: 이름도 없고 폴더에 고를 .sf2 도 없으면 읽지 않음 (음원은 FM 으로)
-                (cx.say)(format_args!("MIDI: no .sf2 file in MidiSound\\SoundFont\n"));
+                say!(cx, "MIDI: no .sf2 file in MidiSound\\SoundFont\n");
                 return self.sf_end(slot);
             }
             let Some(size) = cx.src.size(&path) else {
-                (cx.say)(format_args!(
+                say!(cx, 
                     "MIDI: SoundFont {name} not found in MidiSound\\SoundFont\n"
-                ));
+                );
                 return self.sf_end(slot);
             };
             if size > SF_MAX {
-                (cx.say)(format_args!(
+                say!(cx, 
                     "MIDI: SoundFont {name} is {} MiB (over {} MiB: skipped for now)\n",
                     size >> 20,
                     SF_MAX >> 20
-                ));
+                );
                 return self.sf_end(slot);
             }
             if size >= 32 << 20 {
-                (cx.say)(format_args!(
+                say!(cx, 
                     "MIDI: reading SoundFont {name} ({} MiB) in the background\n",
                     size >> 20
-                ));
+                );
             }
             let sb = if slot == 0 {
                 &mut self.sf_buf
@@ -2741,10 +2765,10 @@ impl MidiLoad {
                 *sb = cx.al.bytes(size);
             }
             if sb.is_none() {
-                (cx.say)(format_args!(
+                say!(cx, 
                     "MIDI: not enough memory for SoundFont {name} ({} MiB)\n",
                     size >> 20
-                ));
+                );
                 return self.sf_end(slot);
             }
             return St::Sf {

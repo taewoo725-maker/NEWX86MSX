@@ -2874,10 +2874,12 @@ impl Nic {
         let (vid, pid) = self.vendor_product();
         if let Some(e) = &self.ecm {
             // CDC-ECM: 켜기는 열거 때 끝났다(설정·대체 설정·패킷 필터)
-            let m = e.mac;
-            let mut l = Line { b: [0; 96], n: 0 };
-            let _ = core::fmt::Write::write_fmt(&mut l, format_args!("NET.usb ecm res=found vid={vid:X} pid={pid:X} mac={:02X}{:02X}{:02X}{:02X}{:02X}{:02X}", m[0], m[1], m[2], m[3], m[4], m[5]));
-            sink(core::str::from_utf8(&l.b[..l.n]).unwrap_or("?"));
+            if false {
+                let m = e.mac;
+                let mut l = Line { b: [0; 96], n: 0 };
+                let _ = core::fmt::Write::write_fmt(&mut l, format_args!("NET.usb ecm res=found vid={vid:X} pid={pid:X} mac={:02X}{:02X}{:02X}{:02X}{:02X}{:02X}", m[0], m[1], m[2], m[3], m[4], m[5]));
+                sink(core::str::from_utf8(&l.b[..l.n]).unwrap_or("?"));
+            }
             return true;
         }
         let info = r8152::Attach {

@@ -15,7 +15,7 @@ use bootvol::BootVol;
 use core::ffi::c_void;
 use core::fmt::Write;
 use hal::BspToken;
-use hal::uefi::{Console, SystemTable, file::BootVolume, gop::Gop};
+use hal::uefi::{SystemTable, file::BootVolume, gop::Gop};
 use msx_core::cart::Mapper;
 use msx_core::msx::Ch;
 use msx_core::msx::{self, Spec};
@@ -1907,7 +1907,7 @@ macro_rules! midi_bus_of {
 /// MIDI 기계 틀을 기계에 끼우는 몸통을 필드 경로로 푼 매크로 (`App::midi_attach`, 그리고 상태를 불러오는 닫힘 안에서 `link.fwv` 를 빌린 채 쓰려고 — 메서드면 `app` 전체를 빌려 막힘)
 macro_rules! midi_attach_of {
     ($a:expr) => {{
-        if ($a.m.dev.io.midi.on || $a.m.dev.sfg_midi().is_some() || $a.m.dev.mm_midi().is_some())
+        if ($a.m.dev.io.midi.on || $a.m.dev.sfg_midi().is_some() || $a.m.dev.mm_midi().is_some() || $a.midi.front_port)
             && $a.m.dev.ext.synth.midibus.is_none()
             && let Some((bus, mrec)) = $a.midi.placed.take()
         {
@@ -2177,6 +2177,8 @@ impl<'a> App<'a> {
                 pick_dim: None,
                 rom_memo: None,
                 front_orig: None,
+                front_port: false,
+                gs_cache: [const { None }; 17],
                 cm_spare: None,
                 sf_buf,
                 sf_len,
@@ -2593,17 +2595,33 @@ impl App<'_> {
         &mut self,
         t: &BspToken,
         tsc_hz: u64,
-        usb: Option<&mut io_boot::Storage>,
+        env: &mut FrameEnv<'_>,
+        usbio: &mut Option<io_boot::Storage>,
         aw: u32,
         ah: u32,
+    ) -> bool {
+        // 읽는 동안 MSX 를 돌리려면 `self` 를 통째로 써야 해서 그림 자리를 잠깐 꺼내 둔다
+        let Some(mut pb) = self.pics.take() else {
+            return false;
+        };
+        let ready = self.room_step_in(&mut pb, t, tsc_hz, env, usbio, (aw, ah));
+        self.pics = Some(pb);
+        ready
+    }
+
+    fn room_step_in(
+        &mut self,
+        pb: &mut PicBufs,
+        t: &BspToken,
+        tsc_hz: u64,
+        env: &mut FrameEnv<'_>,
+        usbio: &mut Option<io_boot::Storage>,
+        (aw, ah): (u32, u32),
     ) -> bool {
         use shell::room3d::{HEAD0, Info, Room};
         const PATH: &str = "Icons/Room3D/room.pan";
         const TAG: u32 = 0x5233_0000; // 'R3'
         let bgr = self.disp.scr.bgr;
-        let Some(pb) = self.pics.as_mut() else {
-            return false;
-        };
         if pb.room.as_ref().is_some_and(Room::ready) {
             return true;
         }
@@ -2611,10 +2629,9 @@ impl App<'_> {
             return false;
         }
         // 넘겨받은 USB 에서만 읽는다. 펌웨어 길(나눠 줄 코어 없음)에서 35 MB 를 읽으면 MSX·소리가 끊겨 옛 그림을 씀
-        let Some(st) = usb else {
+        if usbio.is_none() {
             return false;
-        };
-        let vol: &mut dyn usbmenu::Vol = st;
+        }
         // 읽기가 실패한 뒤에는 0.5 초 쉬었다가 다시 (폴더형 가상 하드가 읽는 동안은 "바쁨" 이 올 수 있다)
         if hal::time::tsc() < pb.room_wait {
             return false;
@@ -2623,8 +2640,11 @@ impl App<'_> {
         let stall = tsc_hz / 5;
         if pb.room.is_none() {
             let ta = hal::time::tsc();
-            let info = vol
-                .read(tsc_hz, TAG, PATH, 0, HEAD0, pb.scratch)
+            // 답을 기다리는 동안에도 MSX·소리가 돌게 `usb_job` 으로 읽는다 (2026-12-28: 저장이 뒤에서 돌 때 최대 2분 설 수 있었음)
+            let scratch = &mut *pb.scratch;
+            let info = self
+                .usb_job(env, usbio, |vol| vol.read(tsc_hz, TAG, PATH, 0, HEAD0, scratch))
+                .flatten()
                 .filter(|&n| n == HEAD0)
                 .and_then(|_| Info::parse(&pb.scratch[..HEAD0]));
             let Some(info) = info else {
@@ -2638,11 +2658,11 @@ impl App<'_> {
             let made = (|| {
                 Room::new(
                     info,
-                    hal::uefi::alloc_pages(t, info.pano_off as usize, false)?,
-                    zeroed_slice::<u32>(t, info.pano_px())?,
-                    zeroed_slice::<u32>(t, info.bak_px())?,
-                    zeroed_slice::<u32>(t, (aw * ah) as usize)?,
-                    zeroed_slice::<i32>(t, aw as usize * 3)?,
+                    hal::uefi::alloc_pages_fit(t, &ROOM_KEEP[0], info.pano_off as usize)?,
+                    kept_slice::<u32>(t, &ROOM_KEEP[1], info.pano_px())?,
+                    kept_slice::<u32>(t, &ROOM_KEEP[2], info.bak_px())?,
+                    kept_slice::<u32>(t, &ROOM_KEEP[3], (aw * ah) as usize)?,
+                    kept_slice::<i32>(t, &ROOM_KEEP[4], aw as usize * 3)?,
                     bgr,
                 )
             })();
@@ -2654,15 +2674,18 @@ impl App<'_> {
         };
         let (t0, lim) = (hal::time::tsc(), tsc_hz / 500);
         let mut n = 0u32;
-        room.load_step(
-            &mut |off, dst| {
-                n = n.wrapping_add(1);
-                let len = dst.len().min(io_boot::CH);
-                vol.read(tsc_hz, TAG | (n & 0xffff), PATH, off, len, dst)
-            },
-            pb.scratch,
-            &mut || hal::time::tsc().wrapping_sub(t0) < lim,
-        );
+        let scratch = &mut *pb.scratch;
+        self.usb_job(env, usbio, |vol| {
+            room.load_step(
+                &mut |off, dst| {
+                    n = n.wrapping_add(1);
+                    let len = dst.len().min(io_boot::CH);
+                    vol.read(tsc_hz, TAG | (n & 0xffff), PATH, off, len, dst)
+                },
+                scratch,
+                &mut || hal::time::tsc().wrapping_sub(t0) < lim,
+            );
+        });
         pb.room_worst = pb.room_worst.max(hal::time::tsc().wrapping_sub(t0));
         // 읽은 만큼을 25 % 마다 남김 (다 읽기 전에 창을 닫아도 어디까지 갔는지 보이게)
         if room.misses() > 0 {
@@ -2676,23 +2699,23 @@ impl App<'_> {
     /// 그림 풀이 자리를 처음 쓸 때 한 번 잡는다 (파일·압축 자료·풀린 줄 자료·원본 RGBA·키보드 도안·시스템 보기 줄인 그림)
     fn alloc_pics(t: &BspToken) -> Option<PicBufs> {
         Some(PicBufs {
-            file: hal::uefi::alloc_pages(t, 300_000, false)?,
-            idat: hal::uefi::alloc_pages(t, 300_000, false)?,
-            raw: hal::uefi::alloc_pages(t, 4_200_000, false)?,
-            tmp: hal::uefi::alloc_pages(t, 4_200_000, false)?,
-            scratch: hal::uefi::alloc_pages(t, io_boot::CH, false)?,
-            kb: hal::uefi::alloc_pages(
+            file: hal::uefi::alloc_pages_fit(t, &PIC_KEEP[0], 300_000)?,
+            idat: hal::uefi::alloc_pages_fit(t, &PIC_KEEP[1], 300_000)?,
+            raw: hal::uefi::alloc_pages_fit(t, &PIC_KEEP[2], 4_200_000)?,
+            tmp: hal::uefi::alloc_pages_fit(t, &PIC_KEEP[3], 4_200_000)?,
+            scratch: hal::uefi::alloc_pages_fit(t, &PIC_KEEP[4], io_boot::CH)?,
+            kb: hal::uefi::alloc_pages_fit(
                 t,
+                &PIC_KEEP[5],
                 (shell::kbdlay::GW * shell::kbdlay::GH * 4) as usize,
-                false,
             )?,
             kb_wh: (0, 0),
             kb_lay: usize::MAX,
-            sv_store: hal::uefi::alloc_pages(t, 6_000_000, false)?,
+            sv_store: hal::uefi::alloc_pages_fit(t, &PIC_KEEP[6], 6_000_000)?,
             sv_art: shell::sysdesk::Art::new(),
             sv_key: (0, 0),
-            mm: hal::uefi::alloc_pages(t, 65_536, false)?,
-            thumb: hal::uefi::alloc_pages(t, (SV_TW * SV_TH * 4) as usize, false)?,
+            mm: hal::uefi::alloc_pages_fit(t, &PIC_KEEP[7], 65_536)?,
+            thumb: hal::uefi::alloc_pages_fit(t, &PIC_KEEP[8], (SV_TW * SV_TH * 4) as usize)?,
             thumb_ok: false,
             thumb_gen: 0,
             room: None,
@@ -3133,7 +3156,8 @@ impl App<'_> {
         t: &BspToken,
         tsc_hz: u64,
         mk: &mut MenuKeys,
-        mut usb: Option<&mut io_boot::Storage>,
+        env: &mut FrameEnv<'_>,
+        usbio: &mut Option<io_boot::Storage>,
         sc: u32,
         run: &mut SysRun<'_>,
         name: &str,
@@ -3212,7 +3236,7 @@ impl App<'_> {
         let mut room_on = false;
         if run.view.tab == 1 {
             let was = self.pics.as_ref().is_some_and(|pb| pb.room.as_ref().is_some_and(shell::room3d::Room::ready));
-            room_on = self.room_step(t, tsc_hz, usb.as_deref_mut(), room_area.2, room_area.3);
+            room_on = self.room_step(t, tsc_hz, env, usbio, room_area.2, room_area.3);
             if room_on != was {
                 run.redraw = true;
             }
@@ -3250,7 +3274,7 @@ impl App<'_> {
                 let area =
                     shell::sysview::scene_area(self.disp.mn.w, self.disp.mn.h, &font::SMALL, sc);
                 let k = shell::sysdesk::scene_k(area.2, area.3);
-                self.load_sv_art(t, tsc_hz, usb.as_deref_mut(), name, k);
+                self.load_sv_art(t, tsc_hz, usbio.as_mut(), name, k);
             }
             let mut cpu = [0u8; 48];
             let cn = hal::cpuinfo::brand_string(&mut cpu);
@@ -3495,7 +3519,7 @@ impl App<'_> {
         if self.win_rclick() {
             mk.esc = true; // 오른쪽 단추 = 닫기 (Esc)
         }
-        let (keys, nk) = mk.poll(t, usb.as_deref_mut());
+        let (keys, nk) = mk.poll(t, usbio.as_mut());
         for k in keys.iter().take(nk).flatten() {
             run.redraw = true;
             // 방 그림이 떠 있으면 화살표 = 고개 돌리기 (한 번에 4 도쯤), Space = 처음 자리
@@ -3602,6 +3626,48 @@ impl App<'_> {
     /// MIDI 전면창 늘린 그림 자리 (배율 `sc` 의 전면판 크기). 처음 열 때 한 번 잡고, 배율이 커졌을 때만 다시 잡는다. 못 잡으면 빈 자리 (그때는 점째 늘려 그림)
     /// 돌려줌의 둘째 = 그 자리에 다 늘려 둔 그림의 열쇠 (있으면 다시 늘리지 않음)
     /// 전면창이 빌린 그림 자리를 돌려준다 (시스템 보기 등이 다시 쓰도록)
+    /// 전면창으로 돌아가지 않게 됐을 때 (다른 단축키로 나감·리셋): 간직한 전면창·연주를 놓고 MSX 를 다시 돌린다
+    fn front_abandon(&mut self, t: &BspToken) {
+        self.midi.reopen = false;
+        self.file_play_stop();
+        self.midi.hold = false;
+        if let Some((fw, _)) = self.midi.front_keep.take() {
+            self.front_give_back(fw);
+        }
+        self.front_pick_restore(t); // 전면창에서 잠깐 바꿔 쓴 음원도 MSX 쪽 설정으로 (2026-12-28: 빠져 있어 그대로 굳었음)
+        self.front_port_end();
+    }
+
+    /// 전면창을 열 때: 기종에 MIDI 단자가 없으면 기계 틀을 창이 떠 있는 동안만 쓴다. 안 붙이면 고른 음원이 탭에 안 나오고 고르기 상자가 남았다 (2026-12-28).
+    /// 틀은 한번 붙이면 기계에 남고(단자가 없어 MSX 는 못 보냄), 닫을 때 롬 음원만 내려놓는다
+    fn front_port_begin(&mut self, t: &BspToken) {
+        let port = self.m.dev.io.midi.on || self.m.dev.sfg_midi().is_some() || self.m.dev.mm_midi().is_some();
+        if !port && (self.m.dev.ext.synth.midibus.is_some() || self.midi.placed.is_some()) {
+            self.midi.front_port = true;
+            self.midi_refresh(t);
+        }
+    }
+
+    /// 전면창을 정말 닫을 때: 잠깐 쓰던 롬 음원을 내려놓는다 (닫은 뒤에도 계산이 돌지 않게)
+    fn front_port_end(&mut self) {
+        if !self.midi.front_port {
+            return;
+        }
+        self.midi.front_port = false;
+        self.midi_test_stop();
+        self.file_play_stop();
+        self.midi.assets.cancel();
+        self.gs_stash(self.cur.sc55_set.unwrap_or(0)); // 음원이 일꾼에 가 있으면 여기서 되찾음
+        if let Some(e) = self.m.dev.ext.synth.mt32.take() {
+            e.close();
+        }
+        self.m.dev.ext.synth.midi_wait = false;
+        // 음원을 내려놓았으니 기계마다의 음원을 다시 정한다
+        if let Some(bus) = self.m.dev.ext.synth.midibus.take() {
+            msx::enable_midibus(&mut self.m, Some(bus));
+        }
+    }
+
     fn front_give_back(&mut self, fw: shell::midifront::FrontWin<'static>) {
         let (back, cache, done) = fw.into_bufs();
         if let Some(pb) = self.pics.as_mut() {
@@ -10895,10 +10961,6 @@ extern "efiapi" fn efi_main(image: *mut c_void, st: *mut SystemTable) -> hal::ue
         "title: {}",
         if titleboot::quiet() { "on - the boot text goes to this file only" } else { "off (no memory or no picture) - boot text on the screen as before" }
     ));
-    if !titleboot::quiet() {
-        let mut con = Console::new(&t);
-        let _ = writeln!(con, "{} (Rust) starting...", shell::aboutwin::PRODUCT);
-    }
     // TSC 보정 (S1d: PM 타이머 → CPUID 15h → Stall. 9.0.23 은 Stall 100 ms 만 — 비교용으로 그 값도 잼)
     let (tsc_hz, tsc_method) = hal::uefi::tsc_calibrate(&t);
     TSC_HZ.store(tsc_hz, core::sync::atomic::Ordering::Relaxed);
@@ -10911,8 +10973,6 @@ extern "efiapi" fn efi_main(image: *mut c_void, st: *mut SystemTable) -> hal::ue
     let _ = tsc_method;
     let Some(stack) = hal::uefi::alloc_pages(&t, STACK, false) else {
         titleboot::stop(&t); // 타이머를 남긴 채 펌웨어로 돌아가지 않게
-        let mut con = Console::new(&t);
-        let _ = writeln!(con, "cannot allocate stack");
         return 1;
     };
     let mut boot = Boot {
@@ -10997,6 +11057,15 @@ fn static_str(t: &BspToken, s: &str) -> Option<&'static str> {
 }
 
 /// 0 으로 채운 새 메모리를 정수(또는 그 배열) `T` 의 조각 `n` 개로 (끝까지 'static) — `hal::place::zeroed_slice`
+/// 그림 자리: 기종을 바꿔 앱을 새로 만들어도 앞서 잡은 것을 다시 쓴다 (펌웨어에 돌려주지 않는 메모리라 새로 잡으면 쌓임)
+static PIC_KEEP: [hal::uefi::Keep; 9] = [const { hal::uefi::Keep::new() }; 9];
+static ROOM_KEEP: [hal::uefi::Keep; 5] = [const { hal::uefi::Keep::new() }; 5];
+
+fn kept_slice<T: hal::place::Zeroable>(t: &BspToken, k: &hal::uefi::Keep, n: usize) -> Option<&'static mut [T]> {
+    let b = hal::uefi::alloc_pages_fit(t, k, (n * core::mem::size_of::<T>()).max(1))?;
+    hal::place::zeroed_slice(b, n)
+}
+
 fn zeroed_slice<T: hal::place::Zeroable>(t: &BspToken, n: usize) -> Option<&'static mut [T]> {
     let b = hal::uefi::alloc_pages(t, (n * core::mem::size_of::<T>()).max(1), false)?;
     hal::place::zeroed_slice(b, n)
@@ -12897,6 +12966,9 @@ struct BootMachine {
 }
 
 /// 설정(`Machine=`)의 기종을 부팅 볼륨에서 읽는다. 못 읽으면 C-BIOS, 그것도 안 되면 내장본, 그것마저 안 되면 `None`
+/// 고른 기종을 못 읽어 기본 기종으로 켰나 (MSX 화면이 나올 때 한 번 알림)
+static MACHINE_FELL_BACK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 fn boot_machine(
     t: &BspToken,
     vol: &Option<BootVol>,
@@ -12933,6 +13005,7 @@ fn boot_machine(
             );
             // 요청한 기종이 기본 기종(C-BIOS)이 아닌데 못 읽었으면 큰 경고 (조용히 MSX1 로 넘어가 모르고 쓰는 것을 막음 — A묶음 P5)
             if !ieq(name, FALLBACK_MACHINE) {
+                MACHINE_FELL_BACK.store(true, core::sync::atomic::Ordering::Relaxed);
                 // 타이틀 아래의 문제 줄 (준비 글은 화면에 안 나오지만 이것은 알려야 한다)
                 let mut line = PathBuf::new();
                 line.push("Machine \"").push(name).push("\" could not be loaded - starting ").push(FALLBACK_MACHINE).push(" (MSX1) instead");
@@ -13682,6 +13755,10 @@ struct MidiUi {
     /// 전면창에서 음원을 바꾸기 전의 기계 틀 (기계들, 개수, GS 기종, 바꾼 때의 TSC) — 전면창에서 고른 음원은 잠깐 쓰는 것이라
     /// 창을 닫거나 MSX 가 MIDI 를 내면 이것으로 되돌린다 (마스터님 2026-12-28: MSX 의 MIDI 는 MSX 쪽 음원으로 나야 함)
     front_orig: Option<FrontOrig>,
+    /// MIDI 단자가 없는 기종에서 전면창이 떠 있는 동안만 기계 틀을 붙여 둠 (음원 고르기·파일 연주 — 2026-12-28)
+    front_port: bool,
+    /// 다른 기종으로 바꾸느라 빼 둔 GS 음원 (칸 번호 = `Sc55Set`)
+    gs_cache: [Option<&'static mut dyn msx_core::gs::GsSynth>; 17],
     /// 떼어 둔 CM-32P (CM-64 로 고른 기계가 없을 때 — 다시 CM-64 를 고르면 롬을 다시 읽지 않고 붙임, 2026-12-28)
     cm_spare: Option<CarryCm>,
     /// 지금 고른 SoundFont 파일 이름 — MIDI 탭의 롬 · 음원 풀다운이 실행 중에 바꾼다 (읽는 곳은 `sf_name_of!`)
@@ -14120,7 +14197,8 @@ impl App<'_> {
                         t,
                         tsc_hz,
                         &mut ur.mk,
-                        ui.live.usbio.as_mut(),
+                        &mut ui.live.env,
+                        ui.live.usbio,
                         ur.sc,
                         &mut sv,
                         sname,
@@ -14131,13 +14209,7 @@ impl App<'_> {
                 }
                 // 전면창에서 왔는데 다른 단축키로 나감(전면창으로 돌아가지 않음): 간직한 전면창·연주를 놓고 MSX 를 다시 돌린다
                 if self.midi.reopen && ur.mk.hot_act.is_some_and(|h| h != Act::MidiFront) {
-                    self.midi.reopen = false;
-                    self.file_play_stop();
-                    self.midi.hold = false;
-                    if let Some((fw, _)) = self.midi.front_keep.take() {
-                        self.front_give_back(fw);
-                    }
-                    self.front_pick_restore(t); // 전면창에서 잠깐 바꿔 쓴 음원도 MSX 쪽 설정으로 (2026-12-28: 빠져 있어 그대로 굳었음)
+                    self.front_abandon(t);
                 }
             }
             Some(Win::About) => {
@@ -14198,6 +14270,7 @@ impl App<'_> {
                         // MSX 가 MIDI 를 내지 않고 있으면(2 초 넘게 안 보냄) 전면창이 떠 있는 동안 MSX 를 멈춘다 (마스터님 2026-12-12)
                         let at = self.audio.midi_sent_at;
                         self.midi.hold = at == 0 || hal::time::tsc().saturating_sub(at) > 2 * tsc_hz;
+                        self.front_port_begin(t);
                         let sound = self.dev_sounds();
                         let (buf, pic) = self.front_pics(t, tsc_hz, ui.live.usbio.as_mut(), sound);
                         let mut fw = shell::midifront::FrontWin::with_pics(sound, self.midi.front_sel, buf, pic);
@@ -14497,6 +14570,7 @@ impl App<'_> {
                     self.midi.hold = false;
                     if !again {
                         self.front_pick_restore(t); // 닫으면 MSX 쪽 음원으로
+                        self.front_port_end();
                     }
                 }
                 if self.midi.reopen {
@@ -14703,6 +14777,30 @@ impl App<'_> {
             b.devs().iter().enumerate().any(|(j, d)| Some(j) != except && d.kind == msx_core::mididev::MDK_GS && d.opt == 0)
         })
     }
+    /// `except` 자리 말고 MT-32 계열이 이미 꽂혀 있나 — 음원 자리가 하나라 둘째는 FM 으로 난다 (2026-12-28)
+    fn mt_other(&mut self, except: Option<usize>) -> bool {
+        midi_bus_of!(self).is_some_and(|b| {
+            b.devs().iter().enumerate().any(|(j, d)| Some(j) != except && d.kind == msx_core::mididev::MDK_MT32)
+        })
+    }
+    fn mt_refuse(&mut self, status: &mut &'static str) {
+        self.disp.toast.f(S::MidiOneMt, format_args!(""));
+        *status = tr(S::MidiOneMt);
+    }
+    /// 꽂혀 있던 GS 음원(`set` 기종)을 버리지 않고 둔다 — 펌웨어 메모리는 돌려받지 못하므로 버리면 다시 고를 때마다 새로 잡혔다 (2026-12-28)
+    fn gs_stash(&mut self, set: u8) {
+        self.m.dev.midi_home(); // 음원이 일꾼에 가 있으면 먼저 되찾음
+        if let Some(e) = self.m.dev.ext.synth.sc55.take() {
+            for ch in 0..16u8 {
+                for b in [0xB0 | ch, 120, 0] {
+                    e.midi(b); // 울리던 소리는 다시 꽂을 때 먼저 끔
+                }
+            }
+            if let Some(slot) = self.midi.gs_cache.get_mut(usize::from(set)) {
+                *slot = Some(e);
+            }
+        }
+    }
     /// 둘째 GS 롬 기계를 막았다고 알린다
     fn gs_rom_refuse(&mut self, status: &mut &'static str) {
         self.disp.toast.f(S::MidiOneGs, format_args!(""));
@@ -14834,10 +14932,8 @@ impl App<'_> {
         // 설정 줄·기종별 기록·음원 방식도 바꾸기 전 것으로 (잠깐 쓴 음원이 기록에 남지 않게) — 아래 `midi_follow` 가 살린 값을 다시 적는다
         (self.cur.midi, self.cur.sc55_set, self.cur.midi_synth, self.midi.synth) = (o.cfg, o.set, o.cur_synth, o.synth);
         self.m.dev.midi_home(); // 음원이 일꾼에 가 있으면 먼저 되찾음
-        if was.unwrap_or(0) != o.set.unwrap_or(0)
-            && let Some(e) = self.m.dev.ext.synth.sc55.take()
-        {
-            e.close();
+        if was.unwrap_or(0) != o.set.unwrap_or(0) {
+            self.gs_stash(was.unwrap_or(0));
         }
         self.midi_follow();
         self.midi_refresh(t);
@@ -14872,6 +14968,10 @@ impl App<'_> {
             }
             if matches!(what, PickSyn::Gs(_)) && self.gs_rom_other(slot) {
                 self.gs_rom_refuse(&mut status);
+                return false;
+            }
+            if kind == MDK_MT32 && self.mt_other(slot) {
+                self.mt_refuse(&mut status);
                 return false;
             }
         }
@@ -14928,11 +15028,8 @@ impl App<'_> {
         }
         if let PickSyn::Gs(set) = what {
             self.cur.sc55_set = Some(set);
-            self.m.dev.midi_home(); // 음원이 일꾼에 가 있으면 먼저 되찾음
-            if cur_set != set
-                && let Some(e) = self.m.dev.ext.synth.sc55.take()
-            {
-                e.close();
+            if cur_set != set {
+                self.gs_stash(cur_set);
             }
         }
         self.midi_follow();
@@ -15176,7 +15273,8 @@ impl App<'_> {
         }
         self.cur.midi_synth = Some(self.midi.synth);
         // 롬을 자동으로 찾는 MT-32 계열: 기계 설정(MT-32 ↔ CM-32L·CM-64)이 바뀌었으면 열려 있던 음원을 닫아 그 묶음으로 다시 읽는다 (2026-12-28)
-        if self.midi.assets.set_mt_model(self.cur.midi.mt_model()) && self.cur.mt_rom() == ("", "") {
+        let has_mt = midi_bus_of!(self).is_some_and(|b| b.devs().iter().any(|d| d.kind == msx_core::mididev::MDK_MT32));
+        if has_mt && self.midi.assets.set_mt_model(self.cur.midi.mt_model()) && self.cur.mt_rom() == ("", "") {
             self.midi.assets.cancel();
             if let Some(e) = self.m.dev.ext.synth.mt32.take() {
                 e.close();
@@ -15185,7 +15283,8 @@ impl App<'_> {
         self.midi_cm_fit();
         let port = self.m.dev.io.midi.on
             || self.m.dev.sfg_midi().is_some()
-            || self.m.dev.mm_midi().is_some();
+            || self.m.dev.mm_midi().is_some()
+            || self.midi.front_port;
         let want_soft = port
             && self
                 .m
@@ -15221,6 +15320,13 @@ impl App<'_> {
                 self.cur.sc55_set.unwrap_or(0),
                 POOL.workers_started(),
             );
+            // 이 기종을 전에 읽어 두었으면 그것을 꽂음 (다시 읽지 않음)
+            if want.contains(&4)
+                && self.m.dev.ext.synth.sc55.is_none()
+                && let Some(e) = self.midi.gs_cache.get_mut(usize::from(self.cur.sc55_set.unwrap_or(0))).and_then(Option::take)
+            {
+                msx::enable_sc55_booted(&mut self.m, Some(e));
+            }
             let todo = want.map(|c| {
                 let need = match c {
                     2 => {
@@ -16065,6 +16171,10 @@ impl App<'_> {
                     if self.midi_blocked(None, kind, set, msx_core::mididev::class(kind).name, status) {
                         continue;
                     }
+                    if kind == msx_core::mididev::MDK_MT32 && self.mt_other(None) {
+                        self.mt_refuse(status);
+                        continue;
+                    }
                     // GS 롬 기계가 이미 있으면 둘째 GS 는 GS SoundFont 로 꽂는다 (롬 음원 자리는 하나)
                     let opt = u8::from(kind == msx_core::mididev::MDK_GS && self.gs_rom_other(None));
                     let plugged = midi_bus_of!(self).and_then(|b| {
@@ -16108,11 +16218,10 @@ impl App<'_> {
                         Some(i)
                     });
                     if plugged.is_some() {
-                        let reload = self.cur.sc55_set.unwrap_or(0) != set;
+                        let old = self.cur.sc55_set.unwrap_or(0);
                         self.cur.sc55_set = Some(set);
-                        self.m.dev.midi_home(); // 음원이 일꾼에 가 있으면 먼저 되찾음
-                        if reload && let Some(e) = self.m.dev.ext.synth.sc55.take() {
-                            e.close();
+                        if old != set {
+                            self.gs_stash(old);
                         }
                         self.midi_follow();
                         self.disp.toast.f(
@@ -16280,7 +16389,7 @@ impl App<'_> {
                         continue;
                     }
                     let mut reload_mt = false;
-                    let mut reload_sc = false;
+                    let mut reload_sc = None; // 바꾸기 전 GS 기종
                     // 롬으로 기종이 바뀌면(예: SC-55 → SC-88, MT-32 → CM-32L) 새 기종의 기록을 되살린다 (2026-12-12)
                     let before = midi_bus_of!(self).filter(|b| i < b.n).map(|b| shell::midicfg::MidiCfg::model_key(&b.dev[i], self.cur.sc55_set.unwrap_or(0)));
                     let opt_before = midi_bus_of!(self).filter(|b| i < b.n).map(|b| b.dev[i].opt);
@@ -16329,7 +16438,8 @@ impl App<'_> {
                             true
                         }
                         PickAct::Sc55Set(n) => {
-                            reload_sc = self.cur.sc55_set.unwrap_or(0) != n;
+                            let old = self.cur.sc55_set.unwrap_or(0);
+                            reload_sc = (old != n).then_some(old);
                             self.cur.sc55_set = Some(n);
                             if let Some(b) = midi_bus_of!(self) {
                                 b.dev[i].opt = 0;
@@ -16373,8 +16483,8 @@ impl App<'_> {
                         if reload_mt && let Some(e) = self.m.dev.ext.synth.mt32.take() {
                             e.close();
                         }
-                        if reload_sc && let Some(e) = self.m.dev.ext.synth.sc55.take() {
-                            e.close();
+                        if let Some(old) = reload_sc {
+                            self.gs_stash(old);
                         }
                         self.midi_test_stop();
                         let set = self.cur.sc55_set.unwrap_or(0);
@@ -19656,19 +19766,6 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
     }
     bootlog::diag_stage_risky("frame.first");
     usbmenu::bootlog_save(usbio.as_mut(), tsc_hz); // 소리·PCI 랜 줄까지 (시험판 전용)
-    // 준비 끝: 방이 환해지고(켠 뒤 적어도 1.5초) 모니터 속으로 들어간다 — 돌아오면 검은 화면
-    bootlog::diag_stage("title.finish"); // 멈춤 감시가 이 구간을 멈춤으로 보지 않는다 (`bootlog::tick`)
-    if let Some((ready, end)) = titleboot::finish(t) {
-        bootlog::diag_note(format_args!(
-            "title: the boot was ready {ready} ms after the title came up, the MSX starts at {end} ms"
-        ));
-        let mut g = [(0u32, 0u32); 8];
-        let n = titleboot::gaps(&mut g);
-        bootlog::diag_note(format_args!(
-            "title: the timer was held up {n} times for over 150 ms (start ms, length ms; first 8): {g:?}"
-        ));
-    }
-    bootlog::hold_warnings(t, 6); // 경고가 있었으면 큰 글씨로 몇 초 (MSX 화면이 덮어 쓰기 전에)
     // ---- 프레임 고리 (9.0.23 main.c 3393~: TSC 마감, 4프레임 넘게 밀리면 다시 맞춤)
     let t_start = hal::time::tsc();
     let ms = |tsc: u64| ((tsc - t_start) * 1000 / tsc_hz) as u32;
@@ -19732,7 +19829,9 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
     // 켤 때는 일꾼 수를 어림(코어 − 2)으로 봐서 무거운 롬 음원을 뺐는데 실제로는 일꾼이 떠 있다 (2코어 PC 의 펌웨어 USB 길):
     // 지금 읽기를 건다 (2026-12-28: 전에는 설정을 한 번 건드릴 때까지 FM 으로 났음)
     if midi_cut[0] != 0 && POOL.workers_started() > 0 {
+        let keep = app.cur.midi; // 코어 때문에 뺀 음원도 설정에는 남김 (2026-12-28)
         app.midi_refresh(t);
+        app.cur.midi = keep;
     }
     // 입력 장치 창의 그림은 MSX 가 돌기 전인 지금 풀어 둔다 (창을 열 때 풀면 그 프레임에 소리가 끊김)
     app.in_key = (app.disp.mn.w, app.disp.mn.h);
@@ -19754,6 +19853,23 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
         app.in_art.mouse.is_some(),
         hal::time::tsc().wrapping_sub(art_t0) / (tsc_hz / 1000).max(1)
     ));
+    // 준비 끝: 방이 환해지고(켠 뒤 적어도 1.5초) 모니터 속으로 들어간다 — 돌아오면 검은 화면
+    bootlog::diag_stage("title.finish"); // 멈춤 감시가 이 구간을 멈춤으로 보지 않는다 (`bootlog::tick`)
+    if let Some((ready, end)) = titleboot::finish(t) {
+        bootlog::diag_note(format_args!(
+            "title: the boot was ready {ready} ms after the title came up, the MSX starts at {end} ms"
+        ));
+        let mut g = [(0u32, 0u32); 8];
+        let n = titleboot::gaps(&mut g);
+        bootlog::diag_note(format_args!(
+            "title: the timer was held up {n} times for over 150 ms (start ms, length ms; first 8): {g:?}"
+        ));
+    }
+    bootlog::hold_warnings(t, 6); // 경고가 있었으면 큰 글씨로 몇 초 (MSX 화면이 덮어 쓰기 전에)
+    app.pace.target = hal::time::tsc(); // 타이틀이 보인 시간은 밀린 것이 아님
+    if MACHINE_FELL_BACK.swap(false, core::sync::atomic::Ordering::Relaxed) {
+        app.disp.toast.f(S::MachineFallback, format_args!("{FALLBACK_MACHINE}"));
+    }
     // 알림은 프로그램이 도는 동안 한 번만 (기종을 바꿔 `main_loop` 가 다시 들어와도 되풀이하지 않음)
     static NET_DUP_SHOWN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     if net_plan.dropped && !NET_DUP_SHOWN.swap(true, core::sync::atomic::Ordering::Relaxed) {
@@ -20580,6 +20696,9 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
             auto_ctrl.power_on();
             off_noticed = 0;
             app.menu.close_all();
+            if app.midi.reopen {
+                app.front_abandon(t); // 전면창의 파일 고르기에서 리셋 (2026-12-28: MSX 가 멈춘 채 남았음)
+            }
             app.disp.behind_off();
         }
         shell::sndsw::carts_changed(
@@ -20965,6 +21084,9 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                 Act::SoftReset => {
                     msx::soft_reset(&mut app.m); // 9.0.23 `msx_soft_reset`: RAM 은 그대로
                     app.menu.close_all(); // 하드 리셋은 켜기 횟수를 보고 닫음 (소프트 리셋은 횟수에 안 들어감)
+                    if app.midi.reopen {
+                        app.front_abandon(t);
+                    }
                     app.disp.behind_off();
                     app.misc.mode = app.misc.mode.with_paused(false);
                     app.hid.kb.release_all(&app.hid.remap, &mut app.hid.kbd16);
@@ -22441,7 +22563,14 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                 if Some(h) != pick_own {
                     app.menu.hot = Some(h);
                     let back = app.menu.snap.take();
+                    // 전면창의 파일 고르기에서 다른 창으로: 전면창은 놓고 잠깐 고른 음원을 되돌림 (2026-12-28: 설정 파일에 나갈 수 있었음)
+                    let left_front = app.midi.reopen && h != Act::MidiFront;
+                    if left_front {
+                        app.front_abandon(t);
+                        app.menu.front_back = false;
+                    }
                     (app.menu.ret, app.menu.ret_snap) = if h == Act::Menu
+                        || left_front
                         || app.menu.slot_back.is_some()
                         || app.menu.disk_back.is_some()
                         || app.menu.hard_back.is_some()

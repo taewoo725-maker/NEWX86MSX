@@ -1015,6 +1015,10 @@ pub enum S {
     SpkOff,
     SpkLow,
     SpkHigh,
+    MidiPickBusy,
+    MidiOneGs,
+    MidiOneMt,
+    MachineFallback,
     HtStart,  // 9.0.23 S_HT_START
     HtMenu,
     HtMedia,
@@ -1025,11 +1029,9 @@ pub enum S {
     HtState,
     HtShortcuts,  // 9.0.23 S_HT_SHORTCUTS
     HtTrouble,  // 9.0.23 S_HT_TROUBLE
-    MidiPickBusy,
-    MidiOneGs,
 }
 
-pub const N: usize = 1016;
+pub const N: usize = 1018;
 
 pub static TAB: [[&str; LANGS]; N] = [
     ["계속", "Resume", "続ける", "", "", "", "", "", "", ""],
@@ -1124,8 +1126,8 @@ pub static TAB: [[&str; LANGS]; N] = [
     ["마우스가 움직이는 빠르기", "How fast the mouse moves", "マウスの動く速さ", "", "", "", "", "", "", ""],
     ["MSX 에 마우스를 연결", "Connect a mouse to the MSX", "MSX にマウスをつなぐ", "", "", "", "", "", "", ""],
     ["마우스를 꽂을 포트", "Port the mouse is plugged into", "マウスをつなぐポート", "", "", "", "", "", "", ""],
-    ["좌우를 뒤집음", "Flip left and right", "左右を逆にする", "", "", "", "", "", "", ""],
-    ["위아래를 뒤집음", "Flip up and down", "上下を逆にする", "", "", "", "", "", "", ""],
+    ["좌우를 뒤집음", "Flip left and right", "左右をはんてん", "", "", "", "", "", "", ""],
+    ["위아래를 뒤집음", "Flip up and down", "上下をはんてん", "", "", "", "", "", "", ""],
     ["시험 - 마우스나 터치패드를 움직여 보세요", "Test - move the mouse or touchpad", "テスト - マウスかタッチパッドを動かしてください", "", "", "", "", "", "", ""],
     ["시험 - 조이스틱의 방향과 단추를 눌러 보세요", "Test - press the joystick directions and buttons", "テスト - ジョイスティックのレバーとボタンを押してください", "", "", "", "", "", "", ""],
     ["지금 움직이는 것: {}", "Moving now: {}", "動いている機器: {}", "", "", "", "", "", "", ""],
@@ -1533,7 +1535,7 @@ pub static TAB: [[&str; LANGS]; N] = [
     ["상태 아이콘 보이기/계속 보이기/숨기기", "Status Icons: Show/Always/Hide", "状態アイコン 表示/常時表示/非表示", "", "", "", "", "", "", ""],
     ["아이콘 보이기 (3초 뒤 숨김)", "Icons shown (hide after 3 s)", "アイコン表示 (3秒後に非表示)", "", "", "", "", "", "", ""],
     ["아이콘 계속 보이기 (3초 제한 없음)", "Icons always shown", "アイコン常時表示", "", "", "", "", "", "", ""],
-    ["아이콘 숨김 (F6으로 다시 보이기)", "Icons hidden (F6 to show)", "アイコン非表示 (F6で再表示)", "", "", "", "", "", "", ""],
+    ["아이콘 숨김 (LCtrl+F11으로 다시 보이기)", "Icons hidden (LCtrl+F11 to show)", "アイコン非表示 (LCtrl+F11で再表示)", "", "", "", "", "", "", ""],
     ["LED모니터", "LED monitor", "LEDモニター", "", "", "", "", "", "", ""],
     ["모니터 (RGB)", "Monitor (RGB)", "モニタ (RGB)", "", "", "", "", "", "", ""],
     ["Yc (S-비디오)", "Yc (S-Video)", "Yc (S映像)", "", "", "", "", "", "", ""],
@@ -2020,7 +2022,7 @@ pub static TAB: [[&str; LANGS]; N] = [
     ["다른 이름으로...", "Save as...", "名前を付けて保存...", "", "", "", "", "", "", ""],
     ["실행", "Run", "実行", "", "", "", "", "", "", ""],
     ["닫기", "Close", "閉じる", "", "", "", "", "", "", ""],
-    ["↑/↓ 항목   ←/→ 값   Enter 열기·고치기   PgUp/PgDn 탭   F3 머신 설정   Ins/Del 줄 추가·지우기", "Up/Down Item   Left/Right Value   Enter Open / edit   PgUp/PgDn Tab   F3 Machine   Ins/Del Add / delete row", "Up/Down 項目   Left/Right 値   Enter 開く・編集   PgUp/PgDn タブ   F3 マシン   Ins/Del 行の追加・削除", "", "", "", "", "", "", ""],
+    ["↑/↓ 항목   ←/→ 값   Enter 열기·고치기   Tab 탭   F3 머신 설정   Ins/Del 줄 추가·지우기", "Up/Down Item   Left/Right Value   Enter Open / edit   Tab Tab   F3 Machine   Ins/Del Add / delete row", "Up/Down 項目   Left/Right 値   Enter 開く・編集   Tab タブ   F3 マシン   Ins/Del 行の追加・削除", "", "", "", "", "", "", ""],
     ["↑/↓ 항목   Enter 고르기   Esc 닫기", "Up/Down Item   Enter Select   Esc Close", "Up/Down 項目   Enter 選ぶ   Esc 閉じる", "", "", "", "", "", "", ""],
     ["바뀐 내용을 저장하지 않았습니다. Enter = 버리고 다른 머신 열기, Esc = 계속 편집", "Changes are not saved. Enter = discard and open the other machine, Esc = keep editing", "変更は保存されていません。Enter = 破棄して別のマシンを開く、Esc = 編集を続ける", "", "", "", "", "", "", ""],
     ["버리기 (Enter)", "Discard (Enter)", "破棄 (Enter)", "", "", "", "", "", "", ""],
@@ -2036,6 +2038,10 @@ pub static TAB: [[&str; LANGS]; N] = [
     ["스피커 보정: 끔", "Speaker fix: off", "スピーカーEQ: OFF", "", "", "", "", "", "", ""],
     ["스피커 보정: 약", "Speaker fix: low", "スピーカーEQ: 1", "", "", "", "", "", "", ""],
     ["스피커 보정: 강", "Speaker fix: high", "スピーカーEQ: 2", "", "", "", "", "", "", ""],
+    ["MSX 가 MIDI 를 연주하는 중에는 음원을 바꿀 수 없습니다", "The sound module cannot be changed while the MSX is playing MIDI", "MSXがMIDIを演奏中は音源を変更できません", "", "", "", "", "", "", ""],
+    ["GS 롬 음원은 한 대만 꽂을 수 있습니다 (둘째는 GS SoundFont 로)", "Only one GS ROM module can be plugged (use GS SoundFont for a second one)", "GS ROM音源は1つだけです (2つ目はGS SoundFontで)", "", "", "", "", "", "", ""],
+    ["MT-32 계열 음원은 한 대만 꽂을 수 있습니다", "Only one MT-32 family module can be plugged", "MT-32の音源は1つだけです", "", "", "", "", "", "", ""],
+    ["고른 기종을 못 읽어 {} (MSX1) 로 켰습니다", "Could not load that machine - started {} (MSX1)", "機種を読めず {} (MSX1) で起動しました", "", "", "", "", "", "", ""],
     ["시작하기", "Getting started", "はじめに", "", "", "", "", "", "", ""],
     ["메뉴 쓰는 법", "Using the menu", "メニューの使い方", "", "", "", "", "", "", ""],
     ["카트리지와 디스크", "Cartridges and disks", "カートリッジとディスク", "", "", "", "", "", "", ""],
@@ -2046,19 +2052,17 @@ pub static TAB: [[&str; LANGS]; N] = [
     ["상태 저장", "Saving states", "状態の保存", "", "", "", "", "", "", ""],
     ["단축키", "Shortcuts", "ショートカット", "", "", "", "", "", "", ""],
     ["문제가 생기면", "Troubleshooting", "困ったときは", "", "", "", "", "", "", ""],
-    ["MSX 가 MIDI 를 연주하는 중에는 음원을 바꿀 수 없습니다", "The sound module cannot be changed while the MSX is playing MIDI", "MSXがMIDIを演奏中は音源を変更できません", "", "", "", "", "", "", ""],
-    ["GS 롬 음원은 한 대만 꽂을 수 있습니다 (둘째는 GS SoundFont 로)", "Only one GS ROM module can be plugged (use GS SoundFont for a second one)", "GS ROM音源は1台だけです (2台目はGS SoundFontで)", "", "", "", "", "", "", ""],
 ];
 
 /// 도움말 주제 수·이름·본문 [한국어, 영어] (tools/lang/help.txt — 9.0.23 help.h 꼴: "# " 소제목, "- " 글머리, [키])
 pub const HELP_N: usize = 10;
 pub static HELP_TOPIC: [S; HELP_N] = [S::HtStart, S::HtMenu, S::HtMedia, S::HtMachine, S::HtSound, S::HtVideo, S::HtInput, S::HtState, S::HtShortcuts, S::HtTrouble];
 pub static HELP_TEXT: [[&str; 2]; HELP_N] = [
-    ["X86MSX R은 PC를 이 USB 메모리로 켜면 바로 MSX가 되는 에뮬레이터입니다. 윈도우 같은 운영체제는 필요 없습니다.\n\n# 켜는 법\n- PC를 이 USB로 부팅합니다. (UEFI 방식이고, Secure Boot는 꺼 두세요.)\n- 켜지면 지난번에 쓰던 기종으로 MSX 화면이 바로 나옵니다.\n- 처음에는 기본 기종으로 켜지고, 기종은 언제든 바꿀 수 있습니다.\n\n# 끄는 법\n- [F10] 으로 메뉴를 열고 파일 > 끝내기를 고릅니다. 바뀐 내용을 USB에 마저 저장하고 멈추니, 그 뒤에 PC 전원을 끄세요.\n- USB를 뽑기 전에는 파일 > USB 안전 제거를 쓰세요.", "X86MSX R is an MSX emulator. Boot the PC from this USB stick and it becomes an MSX right away. No operating system such as Windows is needed.\n\n# Starting\n- Boot the PC from this USB stick. (UEFI only, and turn Secure Boot off.)\n- It starts with the machine you used last time and shows the MSX screen.\n- The first time it starts with the default machine. You can change the machine at any time.\n\n# Stopping\n- Press [F10] to open the menu and choose File > Quit. It finishes saving your changes to the USB and stops. Then turn the PC off.\n- Before pulling out the USB stick, use File > Safely remove USB."],
+    ["X86MSX R은 PC를 이 USB 메모리로 켜면 바로 MSX가 되는 에뮬레이터입니다. 윈도우 같은 운영체제는 필요 없습니다.\n\n# 켜는 법\n- PC를 이 USB로 부팅합니다. (UEFI 방식이고, Secure Boot는 꺼 두세요.)\n- 켜지면 지난번에 쓰던 기종으로 MSX 화면이 바로 나옵니다.\n- 처음에는 기본 기종으로 켜지고, 기종은 언제든 바꿀 수 있습니다.\n\n# 끄는 법\n- [F10] 으로 메뉴를 열고 파일 > 끝내기를 고릅니다. 바뀐 내용을 USB에 마저 저장한 뒤 PC 전원이 꺼집니다.\n- USB를 뽑기 전에는 파일 > USB 안전 제거를 쓰세요.", "X86MSX R is an MSX emulator. Boot the PC from this USB stick and it becomes an MSX right away. No operating system such as Windows is needed.\n\n# Starting\n- Boot the PC from this USB stick. (UEFI only, and turn Secure Boot off.)\n- It starts with the machine you used last time and shows the MSX screen.\n- The first time it starts with the default machine. You can change the machine at any time.\n\n# Stopping\n- Press [F10] to open the menu and choose File > Quit. It finishes saving your changes to the USB and then turns the PC off.\n- Before pulling out the USB stick, use File > Safely remove USB."],
     ["# 열고 닫기\n- [F10] 을 누르면 화면 왼쪽에 메뉴가 열립니다. 파일 · 실행 · 옵션 · 도구 · 도움말 다섯 개입니다.\n- [↑] [↓] 로 고르고, [Enter] 로 열거나 실행합니다. 하위 메뉴는 [→] 로 열고 [←] 로 닫습니다.\n- [Esc] 는 한 단계씩 뒤로 갑니다. 끝까지 누르면 MSX 화면으로 돌아옵니다.\n- 메뉴가 열려 있는 동안 MSX와 소리는 잠시 멈춥니다.\n\n# 창 안에서\n- 스위치는 [Enter] 로 켜고 끕니다.\n- 값을 고르는 칸이나 슬라이더는 [←] [→] 로 바꿉니다.\n- 마우스로도 똑같이 쓸 수 있습니다. 오른쪽 단추는 [Esc] 와 같습니다.\n\n# 화면 왼쪽 아래\n- 카트리지 · 디스크 · 하드 디스크가 들어 있는지와 소리 크기가 항상 보입니다.", "# Opening and closing\n- Press [F10] and the menu opens on the left of the screen. It has five parts: File, Run, Options, Tools and Help.\n- Pick with [Up] [Down], and open or run with [Enter]. Open a submenu with [Right] and close it with [Left].\n- [Esc] goes back one step at a time. Keep pressing it to return to the MSX screen.\n- While the menu is open, the MSX and its sound are paused for a moment.\n\n# Inside a window\n- Switches are turned on and off with [Enter].\n- Choice boxes and sliders are changed with [Left] [Right].\n- The mouse works the same way. The right button is the same as [Esc].\n\n# Bottom left of the screen\n- You can always see whether a cartridge, disk or hard disk is inserted, and the sound volume."],
     ["메뉴: 파일 > 미디어\n\n# 카트리지\n- 카트리지 슬롯 창이 열립니다. 슬롯을 고르고 [Enter] 로 USB의 롬 파일을 고르세요.\n- [F1] 최근에 쓴 파일, [F3] 특수 카트리지(SCC, FM-PAC 등), [F4] 꺼내기입니다.\n- [F5] 는 카트리지를 넣고 바로 리셋해서 실행합니다.\n\n# 디스크와 하드 디스크\n- 디스크 A, B 에 .dsk 같은 디스크 이미지를 넣습니다. 하드 디스크는 하드 창에서 A: 부터 차례로 넣습니다.\n- 디스크 안의 내용을 바꾸면 USB의 이미지 파일도 같이 바뀝니다. 원본이 필요하면 미리 복사해 두세요.\n\n# 카세트\n- 테이프 이미지를 넣고, 다시 감거나 위치를 고를 수 있습니다.", "Menu: File > Media\n\n# Cartridges\n- The cartridge slot window opens. Pick a slot and press [Enter] to choose a ROM file on the USB.\n- [F1] recent files, [F3] special cartridges (SCC, FM-PAC and so on), [F4] eject.\n- [F5] inserts the cartridge, resets and runs it right away.\n\n# Disks and hard disks\n- Put disk images such as .dsk files into drive A or B. Hard disks are put in the hard disk window, starting from A:.\n- When something on a disk changes, the image file on the USB changes too. Make a copy first if you need the original.\n\n# Cassette\n- Insert a tape image, then rewind it or pick a position."],
     ["- 실행 > 기종… 에서 MSX / MSX2 / MSX2+ / turbo R 탭을 [←] [→] 로 옮기며 고릅니다. 지금 쓰는 기종에는 \"지금 기종\" 표시가 있습니다.\n- 다른 기종을 고르면 새 기종으로 다시 켜집니다. 지금 기종을 또 고르면 그냥 창만 닫힙니다.\n- 목록에 흐리게 나오는 기종은 USB에 그 기종의 롬 파일이 없다는 뜻입니다.\n\n# 기종을 직접 고치려면\n- 도구 > 머신 구성 편집기를 쓰세요. [Tab] 으로 탭을 옮기고, 슬롯 배치와 메모리를 고치면 아래 슬롯 그림에 바로 보입니다.", "- In Run > Machine… move between the MSX / MSX2 / MSX2+ / turbo R tabs with [Left] [Right] and pick one. The machine in use is marked \"Current\".\n- Picking another machine restarts with it. Picking the current machine again just closes the window.\n- A dimmed machine in the list means its ROM files are not on the USB.\n\n# To edit a machine yourself\n- Use Tools > Machine editor. Move between tabs with [Tab]. When you edit the slot layout or memory, the slot picture below changes at once."],
-    ["- 옵션 > 사운드: 음원(FM, PSG, SCC 등)마다 ON / AUTO / OFF 를 고릅니다. AUTO 는 기종과 카트리지에 맞춰 알아서 켭니다.\n- 소리 크기는 [LAlt]+[↑] 로 올리고 [LAlt]+[↓] 로 내립니다.\n- 옵션 > MIDI: MIDI 음원을 고르고 소리 크기와 좌우를 정합니다.\n- MIDI 믹서: [Tab] 으로 음원을 옮기고, [←] [→] 로 좌우를 바꾸고, [Enter] 로 끄고 켭니다. [A] 는 모두 끄기와 모두 켜기, [D] 는 기본값입니다. 창을 닫을 때 바뀐 값이 저장됩니다.\n- 옵션 > 출력장치: 소리가 나가는 곳을 정합니다.", "- Options > Sound: for each sound source (FM, PSG, SCC and so on) choose ON / AUTO / OFF. AUTO turns it on by itself to match the machine and cartridge.\n- Raise the volume with [LAlt]+[Up] and lower it with [LAlt]+[Down].\n- Options > MIDI: choose the MIDI sound sources and set their volume and left/right balance.\n- MIDI mixer: [Tab] moves between sources, [Left] [Right] change the balance, [Enter] switches one off or on. [A] switches all off or all on, [D] restores defaults. Changes are saved when you close the window.\n- Options > Output device: choose where the sound goes."],
+    ["- 옵션 > 사운드: 음원(FM, PSG, SCC 등)마다 ON / AUTO / OFF 를 고릅니다. AUTO 는 기종과 카트리지에 맞춰 알아서 켭니다.\n- 소리 크기는 [LAlt]+[↑] 로 올리고 [LAlt]+[↓] 로 내립니다.\n- 옵션 > MIDI: MIDI 음원을 고르고 소리 크기와 좌우를 정합니다.\n- MIDI 믹서: [←] [→] 또는 [Tab] 으로 음원을 옮기고, [↑] [↓] 로 줄을 옮기고, 대괄호 키로 값(음량·좌우)을 바꾸고, [Enter] 로 끄고 켭니다. [A] 는 모두 끄기와 모두 켜기, [D] 는 기본값입니다. 창을 닫을 때 바뀐 값이 저장됩니다.\n- 옵션 > 출력장치: 소리가 나가는 곳을 정합니다.", "- Options > Sound: for each sound source (FM, PSG, SCC and so on) choose ON / AUTO / OFF. AUTO turns it on by itself to match the machine and cartridge.\n- Raise the volume with [LAlt]+[Up] and lower it with [LAlt]+[Down].\n- Options > MIDI: choose the MIDI sound sources and set their volume and left/right balance.\n- MIDI mixer: [Left] [Right] or [Tab] moves between sources, [Up] [Down] picks a row, the square bracket keys change the value (volume, balance), [Enter] switches one off or on. [A] switches all off or all on, [D] restores defaults. Changes are saved when you close the window.\n- Options > Output device: choose where the sound goes."],
     ["- 옵션 > 화면: 가로세로 비율과 화면 모양을 고릅니다.\n- 옵션 > 화면 > 효과: 스캔라인, 흐림 같은 옛 모니터 느낌을 더합니다. 밝기와 대비도 여기서 고칩니다.\n- 화면 저장은 [PrtSc], 영상 녹화는 [LShift]+[PrtSc] 입니다.", "- Options > Screen: choose the aspect ratio and the screen shape.\n- Options > Screen > Effects: add an old-monitor look such as scanlines and blur. Brightness and contrast are set here too.\n- Save a screenshot with [PrtSc] and record video with [LShift]+[PrtSc]."],
     ["- PC 키보드가 그대로 MSX 키보드가 됩니다.\n- 키 하나를 다른 PC 키로 바꾸려면 도구 > 키 편집기에서 MSX 키를 고르고 [Enter], 이어서 쓸 PC 키를 누릅니다. 되돌리기는 [Del] 입니다.\n- 도구 > 입력장치에서 조이스틱 포트 1, 2 에 무엇을 연결할지 정합니다.", "- The PC keyboard simply becomes the MSX keyboard.\n- To change one key to another PC key, choose the MSX key in Tools > Key editor, press [Enter], then press the PC key to use. [Del] restores the default.\n- In Tools > Input devices, choose what is connected to joystick ports 1 and 2."],
     ["- [LCtrl]+[F9] 로 지금 상태를 바로 저장하고, [LAlt]+[F9] 로 불러옵니다. 파일 메뉴에도 있습니다.\n- 저장 파일에는 기계 상태만 들어갑니다. 롬과 디스크 파일은 들어 있지 않으니, 불러올 때는 저장할 때와 같은 기종, 카트리지, 디스크가 필요합니다.", "- [LCtrl]+[F9] saves the current state at once and [LAlt]+[F9] loads it. They are in the File menu too.\n- A saved state holds only the machine state, not the ROM and disk files. To load it you need the same machine, cartridges and disks as when you saved."],

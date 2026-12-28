@@ -1599,11 +1599,12 @@ impl<'a> FrontWin<'a> {
         // 키 안내 (단추가 있는 음원이면 단추 키와 고른 단추 이름도)
         let bs = self.cur_btns();
         let hint = if self.items() == 0 {
-            crate::browse_ui::pick(
-                "1~2 번호 · Esc 닫기",
-                "1-2 pick · Esc close",
-                "1〜2 選択 · Esc 閉じる",
-            )
+            let (ko, en, ja) = match self.n {
+                4.. => ("1~4 번호 · Esc 닫기", "1-4 pick · Esc close", "1〜4 選択 · Esc 閉じる"),
+                3 => ("1~3 번호 · Esc 닫기", "1-3 pick · Esc close", "1〜3 選択 · Esc 閉じる"),
+                _ => ("1~2 번호 · Esc 닫기", "1-2 pick · Esc close", "1〜2 選択 · Esc 閉じる"),
+            };
+            crate::browse_ui::pick(ko, en, ja)
         } else {
             crate::browse_ui::pick(
                 "Space 누르기 · \\ 잠금 · Esc 닫기",

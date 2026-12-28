@@ -10,6 +10,26 @@
 //!
 //! 받기: C 는 빈 끝점 읽기의 시간 제한 처리가 느려 25 ms 마다 한 번만 읽는다 — 그 간격도 그대로 옮겼다(속도는 느릴 수 있음).
 
+/// 기록 글 한 줄 (`Env::log`). 시험판(`diag`)과 시험에서만 낸다 — 제품판 EFI 에 기록 글자가 남지 않게
+macro_rules! ll {
+    ($e:expr, $s:expr $(,)?) => {
+        if false {
+            $e.log($s);
+        }
+    };
+}
+
+/// 기록 줄 (`Env::log_hex`). 시험판(`diag`)과 시험에서만 낸다 — 제품판 EFI 에 기록 글자가 남지 않게 (마스터님 2026-12-28).
+/// 값은 늘 계산한다 (값을 읽는 일이 칩 동작의 일부일 수 있어 순서를 바꾸지 않는다)
+macro_rules! lh {
+    ($e:expr, $k:expr, $v:expr $(,)?) => {{
+        let v = $v;
+        if false {
+            $e.log_hex($k, v);
+        }
+    }};
+}
+
 use crate::r8152::{Attach, BulkErr};
 
 /// 받기 버퍼 크기 (C `RX_BUF`) — AX88179 는 묶음 하나가 최대 24 KiB
@@ -173,9 +193,9 @@ impl Asix {
             Ok(()) => true,
             Err(s) => {
                 if self.nerr < 6 {
-                    env.log_hex("NET.usb asix ctl_err cmd", u32::from(cmd));
-                    env.log_hex("NET.usb asix ctl_err val", u32::from(value));
-                    env.log_hex("NET.usb asix ctl_err st", s & 0xFFFF);
+                    lh!(env, "NET.usb asix ctl_err cmd", u32::from(cmd));
+                    lh!(env, "NET.usb asix ctl_err val", u32::from(value));
+                    lh!(env, "NET.usb asix ctl_err st", s & 0xFFFF);
                 }
                 self.nerr += 1;
                 false
@@ -194,8 +214,8 @@ impl Asix {
 
     fn log_mac(&self, env: &mut dyn Env) {
         let a = self.macaddr;
-        env.log_hex("NET.usb asix mac_hi", u32::from(a[0]) << 16 | u32::from(a[1]) << 8 | u32::from(a[2]));
-        env.log_hex("NET.usb asix mac_lo", u32::from(a[3]) << 16 | u32::from(a[4]) << 8 | u32::from(a[5]));
+        lh!(env, "NET.usb asix mac_hi", u32::from(a[0]) << 16 | u32::from(a[1]) << 8 | u32::from(a[2]));
+        lh!(env, "NET.usb asix mac_lo", u32::from(a[3]) << 16 | u32::from(a[4]) << 8 | u32::from(a[5]));
     }
 
     // ---------------------------------------------------------------- AX88772
@@ -225,7 +245,7 @@ impl Asix {
                 Self::mdelay(env, 5);
                 self.vreq(env, false, A7_READ_PHY_ID, 0, 0, &mut b);
                 self.embd_phy = b[1] & 0x1f == 0x10;
-                env.log_hex("NET.usb asix phyid", u32::from(b[1]));
+                lh!(env, "NET.usb asix phyid", u32::from(b[1]));
                 self.cmd(env, A7_SW_PHY_SELECT, u16::from(self.embd_phy), 0);
                 self.phase = 1;
                 0
@@ -407,8 +427,8 @@ impl Asix {
             mode |= 0x0002; // 전이중
         }
         self.w16(env, 0x22, mode);
-        env.log_hex("NET.usb asix physr", u32::from(physr));
-        env.log_hex("NET.usb asix usbsts", u32::from(s));
+        lh!(env, "NET.usb asix physr", u32::from(physr));
+        lh!(env, "NET.usb asix usbsts", u32::from(s));
     }
 
     // ---------------------------------------------------------------- Nic
@@ -416,14 +436,14 @@ impl Asix {
     /// 장치를 찾았다고 알리고 시작 준비를 한다(끝점은 부르는 쪽이 서술자에서 찾아 넘긴다 — C `do_match`). 성공하면 `true` → [`Asix::step`] 을 0 이 아닐 때까지.
     pub fn probe(&mut self, env: &mut dyn Env, a: Attach) -> bool {
         let Attach { vid, pid, bcd_usb, ep_in, ep_out, mps_out } = a;
-        env.log_hex("NET.usb asix vid", u32::from(vid));
-        env.log_hex("NET.usb asix pid", u32::from(pid));
-        env.log_hex("NET.usb asix ep_in", u32::from(ep_in));
-        env.log_hex("NET.usb asix ep_out", u32::from(ep_out));
-        env.log_hex("NET.usb asix bcdUSB", u32::from(bcd_usb));
+        lh!(env, "NET.usb asix vid", u32::from(vid));
+        lh!(env, "NET.usb asix pid", u32::from(pid));
+        lh!(env, "NET.usb asix ep_in", u32::from(ep_in));
+        lh!(env, "NET.usb asix ep_out", u32::from(ep_out));
+        lh!(env, "NET.usb asix bcdUSB", u32::from(bcd_usb));
         if ep_in == 0 || ep_out == 0 {
-            env.log("NET.usb asix skip why=no_bulk_endpoints");
-            env.log("NET.usb asix res=none");
+            ll!(env, "NET.usb asix skip why=no_bulk_endpoints");
+            ll!(env, "NET.usb asix res=none");
             return false;
         }
         self.ep_in = ep_in;
@@ -448,12 +468,12 @@ impl Asix {
         if self.was_started
             && let Some(r) = env.port_reset()
         {
-            env.log_hex("NET.usb asix port_reset res", r & 0xFFFF);
+            lh!(env, "NET.usb asix port_reset res", r & 0xFFFF);
             Self::mdelay(env, 300);
         }
         self.was_started = true;
-        env.log(if self.is179 { "NET.usb asix chip=AX88179" } else { "NET.usb asix chip=AX88772" });
-        env.log("NET.usb asix res=found");
+        ll!(env, if self.is179 { "NET.usb asix chip=AX88179" } else { "NET.usb asix chip=AX88772" });
+        ll!(env, "NET.usb asix res=found");
         true
     }
 
@@ -461,8 +481,8 @@ impl Asix {
     pub fn step(&mut self, env: &mut dyn Env) -> i32 {
         let r = if self.is179 { self.g_step(env) } else { self.a7_step(env) };
         if r > 0 {
-            env.log("NET.usb asix step=enabled");
-            env.log_hex("NET.usb asix ctl_errors", self.nerr);
+            ll!(env, "NET.usb asix step=enabled");
+            lh!(env, "NET.usb asix ctl_errors", self.nerr);
         }
         if self.nerr > 20 {
             return -1;
@@ -486,7 +506,7 @@ impl Asix {
             let l = bm & 0x0004 != 0;
             if l != self.link_up {
                 self.link_up = l;
-                env.log_hex("NET.usb asix bmsr", u32::from(bm));
+                lh!(env, "NET.usb asix bmsr", u32::from(bm));
                 if l && self.is179 {
                     self.g_link_config(env);
                 }
@@ -529,8 +549,8 @@ impl Asix {
                     BulkErr::Timeout => (18, 0),
                     BulkErr::Other(s, st) => (s, st),
                 };
-                env.log_hex("NET.usb asix tx_err", s & 0xFFFF);
-                env.log_hex("NET.usb asix tx_err st", st);
+                lh!(env, "NET.usb asix tx_err", s & 0xFFFF);
+                lh!(env, "NET.usb asix tx_err st", st);
             }
             self.tx_bad += 1;
             return -1;
@@ -552,8 +572,8 @@ impl Asix {
             Ok(_) | Err(BulkErr::Timeout) => return false,
             Err(BulkErr::Other(s, st)) => {
                 if self.rx_bad < 4 {
-                    env.log_hex("NET.usb asix rx_err", s & 0xFFFF);
-                    env.log_hex("NET.usb asix rx_err st", st);
+                    lh!(env, "NET.usb asix rx_err", s & 0xFFFF);
+                    lh!(env, "NET.usb asix rx_err st", st);
                     self.rx_bad += 1;
                 }
                 return false;
@@ -643,20 +663,20 @@ impl Asix {
 
     /// 상태를 기록으로 남긴다.
     pub fn diag(&mut self, env: &mut dyn Env) {
-        env.log_hex("NET.usb asix tx_ok", self.tx_n);
-        env.log_hex("NET.usb asix tx_bad", self.tx_bad);
-        env.log_hex("NET.usb asix rx_ok", self.rx_n);
-        env.log_hex("NET.usb asix rx_bad", self.rx_bad);
-        env.log_hex("NET.usb asix ctl_errors", self.nerr);
+        lh!(env, "NET.usb asix tx_ok", self.tx_n);
+        lh!(env, "NET.usb asix tx_bad", self.tx_bad);
+        lh!(env, "NET.usb asix rx_ok", self.rx_n);
+        lh!(env, "NET.usb asix rx_bad", self.rx_bad);
+        lh!(env, "NET.usb asix ctl_errors", self.nerr);
         if self.is179 {
             let v = self.g_pr(env, 1);
-            env.log_hex("NET.usb asix bmsr", u32::from(v));
+            lh!(env, "NET.usb asix bmsr", u32::from(v));
             let v = self.g_pr(env, 0x11);
-            env.log_hex("NET.usb asix physr", u32::from(v));
+            lh!(env, "NET.usb asix physr", u32::from(v));
         } else {
             let p = self.phy_id;
             let v = self.a7_mii_r(env, p, 1);
-            env.log_hex("NET.usb asix bmsr", u32::from(v));
+            lh!(env, "NET.usb asix bmsr", u32::from(v));
         }
     }
 

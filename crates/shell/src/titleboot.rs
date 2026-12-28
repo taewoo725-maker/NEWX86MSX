@@ -22,7 +22,7 @@ use shell::title::{self, Title};
 /// 타이머 간격 (ms)
 const TICK_MS: u64 = 33;
 /// 이보다 큰 화면에서는 타이틀을 올리지 않는다 (자리가 너무 큼)
-const MAX_PIXELS: usize = 2560 * 1600;
+const MAX_PIXELS: usize = 4096 * 2400;
 /// 문제 줄이 있을 때 다 환해진 뒤 더 머무는 시간 (읽을 틈)
 const PROBLEM_MS: u32 = 2500;
 

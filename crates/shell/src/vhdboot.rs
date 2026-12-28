@@ -14,6 +14,15 @@ use msx_core::vhd::VHD_N;
 use msx_core::vhdvol::VhdVols;
 use shell::settings::Settings;
 
+/// 가상 하드 알림 글. 시험판(`diag`)과 시험에서만 낸다 — 제품판은 받는 쪽이 빈 함수라, 부르지 않아야 글자가 EFI 에 남지 않는다
+macro_rules! vsay {
+    ($say:expr, $($a:tt)*) => {
+        if false {
+            $say(format_args!($($a)*));
+        }
+    };
+}
+
 /// 롬 버퍼 크기: 커널 뱅크 최대 30 + 드라이버 뱅크 1 (16 KiB 씩) = 512 KiB 까지
 pub const ROM_MAX: usize = 32 * 16384;
 /// 덮개(MSX 가 쓴 자료 섹터) 크기 (9.0.23 `vhd_mem` 에서 볼륨 여섯 몫을 뺀 4 MiB 의 두 배)
@@ -173,10 +182,10 @@ pub fn mount_all_with(
     for i in 0..VHD_N {
         let Some(dir) = ini.vhd_dir(i) else { continue };
         if ide && slot >= 2 {
-            say(format_args!(
+            vsay!(say, 
                 "VHD {}: {dir} left out (Sunrise IDE takes two folders)\n",
                 i + 1
-            ));
+            );
             continue;
         }
         let ide_slot = slot;
@@ -185,7 +194,7 @@ pub fn mount_all_with(
         }
         let mut buf = [0u8; 192];
         let Some(root) = root_of(dir, &mut buf) else {
-            say(format_args!("VHD {}: folder name too long: {dir}\n", i + 1));
+            vsay!(say, "VHD {}: folder name too long: {dir}\n", i + 1);
             fail(i, "long");
             continue;
         };
@@ -201,7 +210,7 @@ pub fn mount_all_with(
                 if ide {
                     map[ide_slot] = Some(i as u8);
                 }
-                say(format_args!(
+                vsay!(say, 
                     "VHD {}: {dir} mounted ({mb} MB, format {kind}{})\n",
                     i + 1,
                     if !ide {
@@ -211,25 +220,25 @@ pub fn mount_all_with(
                     } else {
                         ", Sunrise IDE slave"
                     }
-                ));
+                );
             }
             Err("full") => {
-                say(format_args!(
+                vsay!(say, 
                     "VHD {}: {dir} does not fit in {mb} MB (needs about {} MB)\n",
                     i + 1,
                     m.dev.vhd_need_mb(i)
-                ));
+                );
                 fail(i, "full");
             }
             Err("root") => {
-                say(format_args!(
+                vsay!(say, 
                     "VHD {}: {dir} has too many files in its root folder for this format\n",
                     i + 1
-                ));
+                );
                 fail(i, "root");
             }
             Err(e) => {
-                say(format_args!("VHD {}: cannot mount {dir} ({e})\n", i + 1));
+                vsay!(say, "VHD {}: cannot mount {dir} ({e})\n", i + 1);
                 fail(i, e);
             }
         }

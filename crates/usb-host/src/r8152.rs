@@ -8,6 +8,26 @@
 //! 레지스터 이름·번호·비트 값은 Realtek 칩의 사실이다(리눅스·U-Boot·FreeBSD 드라이버 모두 같은 값). PHY 보정 펌웨어 패치는 싣지 않는다.
 //! 받기는 C 의 "읽기 모드(poll)" 경로만 옮겼다(우리 xHCI 스택에서는 벌크 IN 요청을 걸어 두고 완료를 돌려받으므로 `Env::bulk_in` 이 곧 그것).
 
+/// 기록 글 한 줄 (`Env::log`). 시험판(`diag`)과 시험에서만 낸다 — 제품판 EFI 에 기록 글자가 남지 않게
+macro_rules! ll {
+    ($e:expr, $s:expr $(,)?) => {
+        if false {
+            $e.log($s);
+        }
+    };
+}
+
+/// 기록 줄 (`Env::log_hex`). 시험판(`diag`)과 시험에서만 낸다 — 제품판 EFI 에 기록 글자가 남지 않게 (마스터님 2026-12-28).
+/// 값은 늘 계산한다 (값을 읽는 일이 칩 동작의 일부일 수 있어 순서를 바꾸지 않는다)
+macro_rules! lh {
+    ($e:expr, $k:expr, $v:expr $(,)?) => {{
+        let v = $v;
+        if false {
+            $e.log_hex($k, v);
+        }
+    }};
+}
+
 /// 이 드라이버가 맡는 USB 장치 ID (9.0.23 `nicdb.c` 의 `DRV_R8152` 줄 — Realtek RTL8152/8153 과 그 칩을 쓴 TP-Link·Lenovo·Samsung 어댑터)
 pub fn is_r8152(vid: u16, pid: u16) -> bool {
     matches!(
@@ -567,9 +587,9 @@ impl R8152 {
             Ok(()) => true,
             Err(s) => {
                 if self.nerr < 6 {
-                    env.log_hex("NET.usb ctl_err idx", u32::from(index));
-                    env.log_hex("NET.usb ctl_err val", u32::from(value));
-                    env.log_hex("NET.usb ctl_err st", s & 0xFFFF);
+                    lh!(env, "NET.usb ctl_err idx", u32::from(index));
+                    lh!(env, "NET.usb ctl_err val", u32::from(value));
+                    lh!(env, "NET.usb ctl_err st", s & 0xFFFF);
                 }
                 self.nerr += 1;
                 false
@@ -837,22 +857,22 @@ impl R8152 {
 
     fn do_clear_halt(&mut self, env: &mut dyn Env, ep: u8) {
         let r = env.clear_halt(ep);
-        env.log_hex("NET.usb r8152 clear_halt ep", u32::from(ep));
-        env.log_hex("NET.usb r8152 clear_halt res", r);
+        lh!(env, "NET.usb r8152 clear_halt ep", u32::from(ep));
+        lh!(env, "NET.usb r8152 clear_halt res", r);
     }
 
     /// 장치를 찾았다고 알리고(벌크 끝점 번호는 부르는 쪽이 서술자에서 찾아 넘긴다) 시작 준비를 한다. 성공하면 `true` — 이어서 [`R8152::step`] 을 0 이 아닐 때까지 부른다.
     /// `mps_out` 은 벌크 OUT 끝점의 최대 패킷 크기(0 이면 512).
     pub fn probe(&mut self, env: &mut dyn Env, a: Attach) -> bool {
         let Attach { vid, pid, bcd_usb, ep_in, ep_out, mps_out } = a;
-        env.log_hex("NET.usb r8152 vid", u32::from(vid));
-        env.log_hex("NET.usb r8152 pid", u32::from(pid));
-        env.log_hex("NET.usb r8152 ep_in", u32::from(ep_in));
-        env.log_hex("NET.usb r8152 ep_out", u32::from(ep_out));
-        env.log_hex("NET.usb r8152 bcdUSB", u32::from(bcd_usb));
+        lh!(env, "NET.usb r8152 vid", u32::from(vid));
+        lh!(env, "NET.usb r8152 pid", u32::from(pid));
+        lh!(env, "NET.usb r8152 ep_in", u32::from(ep_in));
+        lh!(env, "NET.usb r8152 ep_out", u32::from(ep_out));
+        lh!(env, "NET.usb r8152 bcdUSB", u32::from(bcd_usb));
         if ep_in == 0 || ep_out == 0 {
-            env.log("NET.usb r8152 skip why=no_bulk_endpoints");
-            env.log("NET.usb r8152 res=none");
+            ll!(env, "NET.usb r8152 skip why=no_bulk_endpoints");
+            ll!(env, "NET.usb r8152 res=none");
             return false;
         }
         self.ep_in = ep_in;
@@ -875,13 +895,13 @@ impl R8152 {
             && let Some(r) = env.port_reset()
         {
             // 두 번째 시작부터는 USB 포트를 통째로 초기화(껐다 켜면 칩이 이전 상태로 남아 송신 bulk 가 시간 초과)
-            env.log_hex("NET.usb r8152 port_reset res", r);
+            lh!(env, "NET.usb r8152 port_reset res", r);
             env.stall_us(300_000);
         }
         self.was_started = true;
         self.do_clear_halt(env, self.ep_in);
         self.do_clear_halt(env, self.ep_out);
-        env.log("NET.usb r8152 res=found");
+        ll!(env, "NET.usb r8152 res=found");
         true
     }
 
@@ -897,28 +917,28 @@ impl R8152 {
                         self.gmii = g;
                     }
                 }
-                env.log_hex("NET.usb r8152 tcr", u32::from(tcr));
-                env.log_hex("NET.usb r8152 ver", u32::from(self.ver));
+                lh!(env, "NET.usb r8152 tcr", u32::from(tcr));
+                lh!(env, "NET.usb r8152 ver", u32::from(self.ver));
                 if self.ver == 0 {
-                    env.log("NET.usb r8152 res=fail why=unknown_version");
+                    ll!(env, "NET.usb r8152 res=fail why=unknown_version");
                     return -1;
                 }
                 let mut m = [0u8; 8];
                 if !self.hread_block(env, PLA_IDR, &mut m, MCU_PLA) {
-                    env.log("NET.usb r8152 res=fail why=mac_read");
+                    ll!(env, "NET.usb r8152 res=fail why=mac_read");
                     return -1;
                 }
                 self.macaddr.copy_from_slice(&m[..6]);
                 let a = self.macaddr;
-                env.log_hex("NET.usb r8152 mac_hi", u32::from(a[0]) << 16 | u32::from(a[1]) << 8 | u32::from(a[2]));
-                env.log_hex("NET.usb r8152 mac_lo", u32::from(a[3]) << 16 | u32::from(a[4]) << 8 | u32::from(a[5]));
+                lh!(env, "NET.usb r8152 mac_hi", u32::from(a[0]) << 16 | u32::from(a[1]) << 8 | u32::from(a[2]));
+                lh!(env, "NET.usb r8152 mac_lo", u32::from(a[3]) << 16 | u32::from(a[4]) << 8 | u32::from(a[5]));
                 self.phase = 1;
                 0
             }
             1 => {
                 self.run(env, SEQ_INIT);
-                env.log("NET.usb r8152 step=init_done");
-                env.log_hex("NET.usb r8152 ctl_errors", self.nerr);
+                ll!(env, "NET.usb r8152 step=init_done");
+                lh!(env, "NET.usb r8152 ctl_errors", self.nerr);
                 self.phase = 2;
                 0
             }
@@ -926,8 +946,8 @@ impl R8152 {
                 self.run(env, SEQ_UP);
                 self.do_clear_halt(env, self.ep_in);
                 self.do_clear_halt(env, self.ep_out);
-                env.log("NET.usb r8152 step=up_done");
-                env.log_hex("NET.usb r8152 ctl_errors", self.nerr);
+                ll!(env, "NET.usb r8152 step=up_done");
+                lh!(env, "NET.usb r8152 ctl_errors", self.nerr);
                 self.phase = 3;
                 0
             }
@@ -935,10 +955,10 @@ impl R8152 {
                 self.set_speed_auto(env);
                 self.run(env, SEQ_ENABLE);
                 let st = self.hrd(env, MCU_PLA, PLA_PHYSTATUS, 1);
-                env.log_hex("NET.usb r8152 physt", st);
-                env.log("NET.usb r8152 rx_mode=poll(no async api)");
-                env.log("NET.usb r8152 step=enabled");
-                env.log_hex("NET.usb r8152 ctl_errors", self.nerr);
+                lh!(env, "NET.usb r8152 physt", st);
+                ll!(env, "NET.usb r8152 rx_mode=poll(no async api)");
+                ll!(env, "NET.usb r8152 step=enabled");
+                lh!(env, "NET.usb r8152 ctl_errors", self.nerr);
                 self.phase = 4;
                 if self.nerr > 20 { -1 } else { 1 }
             }
@@ -958,7 +978,7 @@ impl R8152 {
                     self.link_since = now;
                 }
                 let st = self.hrd(env, MCU_PLA, PLA_PHYSTATUS, 1);
-                env.log_hex("NET.usb r8152 physt", st);
+                lh!(env, "NET.usb r8152 physt", st);
             }
         }
         self.link_up
@@ -990,8 +1010,8 @@ impl R8152 {
                     BulkErr::Timeout => (18, 0),
                     BulkErr::Other(s, st) => (s, st),
                 };
-                env.log_hex("NET.usb r8152 tx_err", s);
-                env.log_hex("NET.usb r8152 tx_err st", st);
+                lh!(env, "NET.usb r8152 tx_err", s);
+                lh!(env, "NET.usb r8152 tx_err st", st);
             }
             self.tx_bad += 1;
             return -1;
@@ -1022,8 +1042,8 @@ impl R8152 {
                 if let BulkErr::Other(s, st) = e
                     && self.rx_bad < 4
                 {
-                    env.log_hex("NET.usb r8152 rx_err", s);
-                    env.log_hex("NET.usb r8152 rx_err st", st);
+                    lh!(env, "NET.usb r8152 rx_err", s);
+                    lh!(env, "NET.usb r8152 rx_err st", st);
                     self.rx_bad += 1;
                 }
                 false
@@ -1071,35 +1091,35 @@ impl R8152 {
 
     /// 상태를 기록으로 남긴다.
     pub fn diag(&mut self, env: &mut dyn Env) {
-        env.log_hex("NET.usb r8152 tx_ok", self.tx_n);
-        env.log_hex("NET.usb r8152 tx_bad", self.tx_bad);
-        env.log_hex("NET.usb r8152 rx_ok", self.rx_n);
-        env.log_hex("NET.usb r8152 rx_bad", self.rx_bad);
-        env.log_hex("NET.usb r8152 ctl_errors", self.nerr);
-        env.log_hex("NET.usb r8152 async_on", 0);
-        env.log_hex("NET.usb r8152 async_cnt", 0);
-        env.log_hex("NET.usb r8152 async_drop", 0);
-        env.log_hex("NET.usb r8152 async_err", 0);
+        lh!(env, "NET.usb r8152 tx_ok", self.tx_n);
+        lh!(env, "NET.usb r8152 tx_bad", self.tx_bad);
+        lh!(env, "NET.usb r8152 rx_ok", self.rx_n);
+        lh!(env, "NET.usb r8152 rx_bad", self.rx_bad);
+        lh!(env, "NET.usb r8152 ctl_errors", self.nerr);
+        lh!(env, "NET.usb r8152 async_on", 0);
+        lh!(env, "NET.usb r8152 async_cnt", 0);
+        lh!(env, "NET.usb r8152 async_drop", 0);
+        lh!(env, "NET.usb r8152 async_err", 0);
         let v = self.hrd(env, MCU_PLA, PLA_PHYSTATUS, 1);
-        env.log_hex("NET.usb r8152 physt", v);
+        lh!(env, "NET.usb r8152 physt", v);
         let v = u32::from(self.mdio_r(env, MII_BMCR));
-        env.log_hex("NET.usb r8152 bmcr", v);
+        lh!(env, "NET.usb r8152 bmcr", v);
         let v = u32::from(self.mdio_r(env, 1));
-        env.log_hex("NET.usb r8152 bmsr", v);
+        lh!(env, "NET.usb r8152 bmsr", v);
         let v = u32::from(self.mdio_r(env, MII_ADVERTISE));
-        env.log_hex("NET.usb r8152 anar", v);
+        lh!(env, "NET.usb r8152 anar", v);
         let v = u32::from(self.mdio_r(env, 5));
-        env.log_hex("NET.usb r8152 lpa", v);
+        lh!(env, "NET.usb r8152 lpa", v);
         let v = u32::from(self.mdio_r(env, MII_CTRL1000));
-        env.log_hex("NET.usb r8152 gbcr", v);
+        lh!(env, "NET.usb r8152 gbcr", v);
         let v = u32::from(self.mdio_r(env, 10));
-        env.log_hex("NET.usb r8152 gbsr", v);
+        lh!(env, "NET.usb r8152 gbsr", v);
         let v = u32::from(self.ocp_r(env, OCP_PHY_STATUS));
-        env.log_hex("NET.usb r8152 phy_stat", v);
+        lh!(env, "NET.usb r8152 phy_stat", v);
         let v = self.hrd(env, MCU_PLA, PLA_RCR, 4);
-        env.log_hex("NET.usb r8152 rcr", v);
+        lh!(env, "NET.usb r8152 rcr", v);
         let v = self.hrd(env, MCU_PLA, PLA_CR, 1);
-        env.log_hex("NET.usb r8152 cr", v);
+        lh!(env, "NET.usb r8152 cr", v);
     }
 
     /// 끄기 전에 DMA 를 멈춘다.

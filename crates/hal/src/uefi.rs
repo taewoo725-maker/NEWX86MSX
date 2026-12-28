@@ -834,6 +834,36 @@ pub fn alloc_pages_keep(t: &BspToken, slot: &core::sync::atomic::AtomicUsize, by
     Some(unsafe { core::slice::from_raw_parts_mut(slot.load(Relaxed) as *mut u8, bytes) })
 }
 
+/// [`alloc_pages_fit`] 이 쓰는 자리 하나의 주소와 크기
+pub struct Keep {
+    at: core::sync::atomic::AtomicUsize,
+    cap: core::sync::atomic::AtomicUsize,
+}
+
+impl Keep {
+    #[allow(clippy::new_without_default)]
+    pub const fn new() -> Self {
+        Self { at: core::sync::atomic::AtomicUsize::new(0), cap: core::sync::atomic::AtomicUsize::new(0) }
+    }
+}
+
+/// [`alloc_pages_keep`] 의 크기가 달라질 수 있는 판: 앞서 잡은 자리가 넉넉하면 0 으로 지워 다시 주고, 모자라면 새로 잡는다
+/// (옛 자리는 버림 — 드문 일). 부르는 쪽 약속은 [`alloc_pages_keep`] 과 같다.
+pub fn alloc_pages_fit(t: &BspToken, slot: &Keep, bytes: usize) -> Option<&'static mut [u8]> {
+    use core::sync::atomic::Ordering::Relaxed;
+    if slot.at.load(Relaxed) == 0 || slot.cap.load(Relaxed) < bytes {
+        let mem = alloc_pages(t, bytes, false)?;
+        slot.at.store(mem.as_mut_ptr() as usize, Relaxed);
+        slot.cap.store(bytes, Relaxed);
+        return Some(mem);
+    }
+    // SAFETY: `at` 은 `alloc_pages` 가 준 `cap` 바이트 이상의 자리(돌려주지 않음)이고 `bytes <= cap` 이다. 메인 코어(`BspToken`)이며,
+    // 앞서 준 조각은 부르는 쪽이 더 쓰지 않는다는 약속으로 겹쳐 쓰이지 않는다.
+    let mem = unsafe { core::slice::from_raw_parts_mut(slot.at.load(Relaxed) as *mut u8, bytes) };
+    mem.fill(0);
+    Some(mem)
+}
+
 /// [`alloc_pages`]·[`alloc_u32`] 로 받은 메모리를 펌웨어에 돌려준다 (잠깐만 쓰는 큰 자리 — 부팅 타이틀).
 /// 받은 조각을 통째로(처음부터) 넘겨야 한다. 값으로 받아 없애므로 돌려준 뒤에는 쓸 길이 없다. 쪽 경계에서 시작하지 않으면 아무것도 안 하고 `false`.
 pub fn free_pages(t: &BspToken, mem: &'static mut [u8]) -> bool {

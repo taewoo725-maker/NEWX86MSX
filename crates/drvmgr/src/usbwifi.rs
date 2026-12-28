@@ -194,6 +194,15 @@ impl core::fmt::Write for HLine {
     }
 }
 
+/// 호스트 다리의 실패 기록 줄 (`Bridge::note`). 시험판(`diag`)과 시험에서만 낸다 — 제품판 EFI 에 기록 글자가 남지 않게
+macro_rules! hnote {
+    ($b:expr, $($a:tt)*) => {
+        if false {
+            $b.note(format_args!($($a)*));
+        }
+    };
+}
+
 impl Bridge {
     /// 호스트 쪽 실패 한 줄 (블록 기록과 같은 곳으로)
     fn note(&self, a: core::fmt::Arguments<'_>) {
@@ -277,10 +286,10 @@ extern "efiapi" fn h_ctl(c: Ctx, req_type: u8, req: u8, value: u16, index: u16, 
             let dt = io.ms().wrapping_sub(t0);
             // 줄 하나는 로그에서 110 바이트에서 잘린다 — 짧게: #차례 요청형/번호/값/색인/길이 · xHCI 완료 코드(255 = 시간 초과, 6 = 막힘, 4 = 전송 오류) · 걸린 시간
             let cc = if r <= USB_DEV_BASE { USB_DEV_BASE - r } else { r };
-            b.note(format_args!("usbwifi.host #{seq} ctl FAIL {req_type:02X}/{req:02X}/{value:04X}/{index:04X}/{len} cc={cc} {} {dt}ms call_n={}", err_word(r), cur.ctl));
+            hnote!(b, "usbwifi.host #{seq} ctl FAIL {req_type:02X}/{req:02X}/{value:04X}/{index:04X}/{len} cc={cc} {} {dt}ms call_n={}", err_word(r), cur.ctl);
             if !b.okr_shown.replace(true) {
                 for q in b.okr.get() {
-                    b.note(format_args!("usbwifi.host ok #{} {:02X}/{:02X}/{:04X}/{:04X}/{}={:08X}", q.n, q.rt, q.req, q.val, q.idx, q.len, q.data));
+                    hnote!(b, "usbwifi.host ok #{} {:02X}/{:02X}/{:04X}/{:04X}/{}={:08X}", q.n, q.rt, q.req, q.val, q.idx, q.len, q.data);
                 }
             }
         } else {
@@ -311,7 +320,7 @@ extern "efiapi" fn h_bulk_out(c: Ctx, ep: u32, p: *const u8, len: usize, timeout
         let r = io.bulk_out(ep, data, timeout_ms.min(BULK_TIMEOUT_MS));
         if r < 0 {
             let dt = io.ms().wrapping_sub(t0);
-            bridge(c).note(format_args!("usbwifi.host bulk_out fail ep={ep} len={len} err={r} ({}) took={dt}ms", err_word(r)));
+            hnote!(bridge(c), "usbwifi.host bulk_out fail ep={ep} len={len} err={r} ({}) took={dt}ms", err_word(r));
         }
         r
     })
@@ -335,7 +344,7 @@ extern "efiapi" fn h_bulk_in(c: Ctx, ep: u32, out: *mut u8, cap: usize) -> i64 {
         let buf = unsafe { core::slice::from_raw_parts_mut(out, cap) };
         let r = io.bulk_in(ep, buf).min(cap as i64);
         if r < 0 {
-            bridge(c).note(format_args!("usbwifi.host bulk_in fail ep={ep} err={r} ({})", err_word(i32::try_from(r).unwrap_or(USB_BUDGET))));
+            hnote!(bridge(c), "usbwifi.host bulk_in fail ep={ep} err={r} ({})", err_word(i32::try_from(r).unwrap_or(USB_BUDGET)));
         }
         r
     })
@@ -431,7 +440,7 @@ impl UsbWifiBlock {
         let r = f(self.api);
         let cur = self.bridge.cur.take();
         if let Some(c) = cur.as_ref().filter(|c| c.over) {
-            self.bridge.note(format_args!("usbwifi.host budget over: ctl={} bulk={} ms={} (limits {} / {} / {} ms) - later requests in this call got -1", c.ctl, c.bulk, io.ms().wrapping_sub(c.start_ms), MAX_CTL, MAX_BULK, MAX_WALL_MS));
+            hnote!(self.bridge, "usbwifi.host budget over: ctl={} bulk={} ms={} (limits {} / {} / {} ms) - later requests in this call got -1", c.ctl, c.bulk, io.ms().wrapping_sub(c.start_ms), MAX_CTL, MAX_BULK, MAX_WALL_MS);
         }
         self.bridge.last.set(cur.map_or(CallTally { over: true, ..CallTally::default() }, |c| CallTally { ctl: c.ctl, bulk: c.bulk, over: c.over, denied: c.denied }));
         r
