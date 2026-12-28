@@ -21,11 +21,16 @@ pub struct Printer {
     poked: bool,
     n: u16,
     q: [u8; TX_Q],
+    /// 동작음용: 찍은 글자 · 줄 넘김(LF·FF) · 머리 되돌림(CR) 수
+    pub chars: crate::iosnd::Tally,
+    pub lines: crate::iosnd::Tally,
+    pub returns: crate::iosnd::Tally,
 }
 
 impl Printer {
     pub const fn new() -> Self {
-        Self { on: false, strobe: false, data: 0, poked: false, n: 0, q: [0; TX_Q] }
+        let t = crate::iosnd::Tally(0);
+        Self { on: false, strobe: false, data: 0, poked: false, n: 0, q: [0; TX_Q], chars: t, lines: t, returns: t }
     }
 
     /// 기계 리셋: 9.0.23 `msx_reset` 은 프린터 칸을 건드리지 않는다 — 스트로브·자료·큐 모두 그대로 (프런트엔드가 비움).
@@ -49,6 +54,13 @@ impl Printer {
                 self.poked = true;
             }
             return;
+        }
+        if self.on && !self.strobe && v & 1 == 0 {
+            match self.data {
+                0x0A | 0x0C => self.lines.add(),
+                0x0D => self.returns.add(),
+                _ => self.chars.add(),
+            }
         }
         if self.on && !self.strobe && v & 1 == 0 && usize::from(self.n) < TX_Q {
             self.q[usize::from(self.n)] = self.data;

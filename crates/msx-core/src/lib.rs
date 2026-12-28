@@ -36,6 +36,7 @@ pub mod flash;
 pub mod fw;
 pub mod ide;
 pub mod io;
+pub mod iosnd;
 pub mod irq;
 pub mod machine;
 pub mod mb89352;

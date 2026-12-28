@@ -88,6 +88,8 @@ pub mod overlay;
 pub mod pace;
 pub mod perf;
 pub mod pngdec;
+pub mod prnfont;
+pub mod printpage;
 pub mod prnwin;
 /// 프레임 프로파일러 (P0 — 시험판 전용, 제품판은 빈 함수)
 pub mod prof;
@@ -98,6 +100,7 @@ pub mod romsets;
 pub mod romsha;
 pub mod screen;
 pub mod scsihd;
+pub mod scrhelp;
 pub mod scwin;
 pub mod settings;
 pub mod shortcuts;

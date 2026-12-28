@@ -12,6 +12,15 @@ MSX, MSX2, MSX2+, turbo R 의 게임과 프로그램을 키보드·마우스·�
 - **MSX 프로그램 사용설명서** (X86MV·X86MP3·X86FC2·X86MIDI·X86VIEW): [docs/X86프로그램_사용설명서.md](docs/X86프로그램_사용설명서.md)
 - **기종·MIDI 음원 롬 이름 목록:** [docs/X86MSX_기종_MIDI_롬_목록.md](docs/X86MSX_기종_MIDI_롬_목록.md)
 
+## 새 소식 — 1.0.6
+
+- **프린터 용지 창:** `LPRINT` 한 것이 엡손 FX-80 처럼 연속 용지에 실물 속도로 찍힙니다. PDF·PNG·TXT 로 저장합니다. (진짜 종이 프린터로 보내는 기능은 없습니다.)
+- **윈도우 키 + H:** 지금 떠 있는 창이 무엇을 하는 곳이고 어떻게 쓰는지 알려 줍니다.
+- 믹서의 **I-O** 줄: 카세트·디스크·하드·프린터 소리 (처음 값 무음)
+- 실제 PC 에서 확인하지 않았습니다. 가상 PC 에서만 확인했습니다.
+
+<img src="docs/manual_img/printer_window.png" width="760" alt="프린터 용지 창">
+
 ## 새 소식 — 1.0.5
 
 - **MIDI 전면창**(`F9`)은 MIDI 단자가 없는 기종에서도 혼자 음원을 골라 `.mid` 파일을 연주합니다. MSX 프로그램의 MIDI 는 전처럼 단자가 있을 때만입니다.
@@ -161,7 +170,7 @@ PCI 장치가 아닌 것은 PCI ID 칸에 USB·ACPI·SMBIOS 번호를 적었습�
 
 ## 소스에서 만들기
 
-이 저장소는 배포판(1.0.5)의 소스입니다. Rust 도구 모음은 `rust-toolchain.toml` 에 적혀 있습니다.
+이 저장소는 배포판(1.0.6)의 소스입니다. Rust 도구 모음은 `rust-toolchain.toml` 에 적혀 있습니다.
 
 ```
 cargo build --release --target x86_64-unknown-uefi -p shell --offline

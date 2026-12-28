@@ -1443,6 +1443,9 @@ impl FileMan<'_> {
 }
 
 impl ToolWin for FileMan<'_> {
+    fn help_topic(&self) -> u8 {
+        crate::scrhelp::FILES
+    }
     /// 9.0.23 `fe_sys.inc` 파일 관리자: 화면 가득한 카드 안에 두 칸(고른 칸은 강조 테두리), 칸마다 제목·경로 줄·폴더/파일 그림이 있는 목록·아래 상태 줄, 맨 아래 키 칩 줄
     fn draw(
         &mut self,

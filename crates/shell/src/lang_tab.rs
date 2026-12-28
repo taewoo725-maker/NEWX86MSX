@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-28
+// made in Kim.T.W. 수정일 : 2026-12-29
 // 만든 파일 — rust/tools/lang/mklang.py 가 tools/lang/strings.txt 와 9.0.23 kernel/lang.h·lang2.h 로 만든다. 고치지 말 것.
 // 칸 차례 = 9.0.23 언어 번호 (0 한국어 · 1 영어 · 2 일본어 · 3 독 · 4 프 · 5 스페인 · 6 스웨덴 · 7 러 · 8 포르투갈(브) · 9 에스토니아), 빈 칸 = 영어로.
 
@@ -528,13 +528,50 @@ pub enum S {
     PrnTorn,  // 9.0.23 S_PRN_TORN
     PrnRawOn,  // 9.0.23 S_PRN_RAW_ON
     PrnRawEnd,  // 9.0.23 S_PRN_RAW_END
-    PvTitle,  // 9.0.23 S_PV_TITLE
+    PvTitle,
+    PvKeys2,
+    PvSheets,
+    PvCur,
+    PvPrinting,
+    PvModel,
+    PvLine,
+    PvGroupView,
+    PvGroupSet,
+    PvGroupPaper,
+    PvAnim,
+    PvStep,
+    PvNow,
+    PvSound,
+    PvPaperKind,
+    PvWhite,
+    PvStripe,
+    PvRibbon,
+    PvColor,
+    PvBlack,
+    PvChars,
+    PvCharsKo,
+    PvCharsMsx,
+    PvHangul,
+    PvLength,
+    PvIn11,
+    PvIn12,
+    PvHoles,
+    PvPause,
+    PvFeed,
+    PvHex,
+    PvReset,
+    PvOn,
+    PvOff,
+    PvBPdf,
+    PvBPng,
+    PvBTxt,
+    PvDel,
+    PvDelAgain,
     PvPage,  // 9.0.23 S_PV_PAGE
     PvLive,  // 9.0.23 S_PV_LIVE
     BasSaved,  // 9.0.23 S_BAS_SAVED
     BasNoprog,  // 9.0.23 S_BAS_NOPROG
     BasSavefail,  // 9.0.23 S_BAS_SAVEFAIL
-    PvKeys2,
     MeTitle,  // 9.0.23 S_ME_TITLE
     MePickMachine,  // 9.0.23 S_ME_PICK_MACHINE
     MeBrowse,  // 9.0.23 S_ME_BROWSE
@@ -1031,7 +1068,7 @@ pub enum S {
     HtTrouble,  // 9.0.23 S_HT_TROUBLE
 }
 
-pub const N: usize = 1018;
+pub const N: usize = 1055;
 
 pub static TAB: [[&str; LANGS]; N] = [
     ["계속", "Resume", "続ける", "", "", "", "", "", "", ""],
@@ -1551,13 +1588,50 @@ pub static TAB: [[&str; LANGS]; N] = [
     ["용지를 찢었습니다 (파일은 그대로)", "Paper torn off (file kept)", "用紙を切り取りました（ファイルはそのまま）", "", "", "", "", "", "", ""],
     ["인쇄(.prn) 저장을 켰습니다", "Print to .prn file is on", "Print to .prn file is on", "", "", "", "", "", "", ""],
     ["인쇄(.prn)가 끝났습니다", "Print to .prn file ended", "Print to .prn file ended", "", "", "", "", "", "", ""],
-    ["인쇄 미리보기", "Print preview", "印刷プレビュー", "", "", "", "", "", "", ""],
+    ["프린터 용지", "Printer paper", "プリンター用紙", "", "", "", "", "", "", ""],
+    ["PgUp/PgDn 쪽   +/- 확대   Tab 보관함   ↑↓·Enter 설정   Esc 닫기 (인쇄는 계속됩니다)", "PgUp/PgDn Page   +/- Zoom   Tab Sheets   Up/Down·Enter Settings   Esc Close (printing goes on)", "PgUp/PgDn ページ   +/- ズーム   Tab リスト   Up/Down·Enter 設定   Esc 閉じる", "", "", "", "", "", "", ""],
+    ["뽑은 용지", "Sheets", "プリント済み", "", "", "", "", "", "", ""],
+    ["지금 용지", "Current", "今の用紙", "", "", "", "", "", "", ""],
+    ["찍는 중", "Printing", "印刷中", "", "", "", "", "", "", ""],
+    ["엡손 FX-80 호환", "Epson FX-80 compatible", "エプソン FX-80", "", "", "", "", "", "", ""],
+    ["번째 줄", " line", "行目", "", "", "", "", "", "", ""],
+    ["보는 맛", "Look", "見え方", "", "", "", "", "", "", ""],
+    ["프린터 설정", "Printer", "プリンター設定", "", "", "", "", "", "", ""],
+    ["용지 다루기", "Paper", "用紙の操作", "", "", "", "", "", "", ""],
+    ["인쇄 모습", "Printing", "印刷の見え方", "", "", "", "", "", "", ""],
+    ["실물 속도", "Real speed", "実物の速さ", "", "", "", "", "", "", ""],
+    ["바로", "At once", "すぐ", "", "", "", "", "", "", ""],
+    ["인쇄 소리", "Printer sound", "印刷の音", "", "", "", "", "", "", ""],
+    ["용지", "Paper", "用紙", "", "", "", "", "", "", ""],
+    ["줄무늬 없음", "Plain", "しまなし", "", "", "", "", "", "", ""],
+    ["줄무늬", "Striped", "しま", "", "", "", "", "", "", ""],
+    ["리본", "Ribbon", "リボン", "", "", "", "", "", "", ""],
+    ["컬러 리본", "Color ribbon", "カラーリボン", "", "", "", "", "", "", ""],
+    ["검정 리본", "Black ribbon", "黒リボン", "", "", "", "", "", "", ""],
+    ["글자", "Characters", "文字", "", "", "", "", "", "", ""],
+    ["한글 MSX", "Korean MSX", "韓国 MSX", "", "", "", "", "", "", ""],
+    ["MSX", "MSX", "MSX", "", "", "", "", "", "", ""],
+    ["한글 모아쓰기", "Hangul join", "ハングル合成", "", "", "", "", "", "", ""],
+    ["용지 길이", "Page length", "用紙の長さ", "", "", "", "", "", "", ""],
+    ["11인치", "11 in", "11 インチ", "", "", "", "", "", "", ""],
+    ["12인치", "12 in", "12 インチ", "", "", "", "", "", "", ""],
+    ["구멍 띠 · 접는 선", "Holes and folds", "ミシン目", "", "", "", "", "", "", ""],
+    ["멈춤 / 계속", "Pause / resume", "一時停止", "", "", "", "", "", "", ""],
+    ["줄 · 쪽 넘기기", "Line / page feed", "ライン · ページ送り", "", "", "", "", "", "", ""],
+    ["16진수로 보기", "Hex view", "16ビット表示", "", "", "", "", "", "", ""],
+    ["프린터 초기화", "Reset printer", "プリンターリセット", "", "", "", "", "", "", ""],
+    ["켬", "On", "オン", "", "", "", "", "", "", ""],
+    ["끔", "Off", "オフ", "", "", "", "", "", "", ""],
+    ["뜯어서 PDF 로 저장", "Tear off and save PDF", "PDF で保存", "", "", "", "", "", "", ""],
+    ["그림(PNG)으로", "As picture (PNG)", "画像(PNG)で", "", "", "", "", "", "", ""],
+    ["글자(.txt)로", "As text (.txt)", "テキスト(.txt)で", "", "", "", "", "", "", ""],
+    ["버리기", "Discard", "削除", "", "", "", "", "", "", ""],
+    ["버리려면 Del 을 한 번 더", "Press Del again to discard", "もう一度 Del で削除します", "", "", "", "", "", "", ""],
     ["쪽", " pages", "ページ", "", "", "", "", "", "", ""],
     ["인쇄 중 (아직 저장 전)", "Printing (not saved yet)", "印刷中 (未保存)", "", "", "", "", "", "", ""],
     ["저장했습니다:", "Saved:", "保存しました:", "", "", "", "", "", "", ""],
     ["BASIC 프로그램이 없습니다", "No BASIC program", "BASICプログラムがありません", "", "", "", "", "", "", ""],
     ["저장하지 못했습니다", "Could not save", "保存できませんでした", "", "", "", "", "", "", ""],
-    ["↑/↓·PgUp/PgDn 스크롤   ←/→ 앞·뒤 쪽   Home/End 처음·끝   Enter·Esc 닫기", "Up/Down/PgUp/PgDn Scroll   Left/Right Page   Home/End First/Last   Enter/Esc Close", "Up/Down/PgUp/PgDn スクロール   Left/Right ページ   Home/End 先頭/末尾   Enter/Esc 閉じる", "", "", "", "", "", "", ""],
     ["머신 구성 편집기", "Machine Configuration Editor", "マシン構成エディタ", "", "", "", "", "", "", ""],
     ["편집할 기종 고르기 (Enter 편집, Esc 닫기)", "Pick a machine to edit (Enter edit, Esc close)", "編集する機種を選択 (Enter 編集, Esc 閉じる)", "", "", "", "", "", "", ""],
     ["롬 파일 고르기 (Enter 열기·고르기, Backspace 위로, Esc 취소)", "Pick a ROM file (Enter open/pick, Backspace up, Esc cancel)", "ROMファイルを選択 (Enter 開く・選択, Backspace 上へ, Esc キャンセル)", "", "", "", "", "", "", ""],

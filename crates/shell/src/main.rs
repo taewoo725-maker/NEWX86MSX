@@ -266,7 +266,8 @@ const EJECT_ALL_SLOTS: usize = 5;
 /// Music Module 롬 최대 크기
 const MUSIC_ROM_MAX: usize = 32768;
 /// 프린터 출력 모음 (한 번에 USB 에 저장할 수 있는 크기 안)
-const PRN_MAX: usize = 60 << 10;
+/// 프린터 버퍼 (그림 인쇄는 금방 차므로 크게, 펌웨어 페이지에 잡음)
+const PRN_MAX: usize = shell::prnwin::RAW_MAX / 2;
 
 /// 우리 스택 크기 (펌웨어 스택은 작다)
 const STACK: usize = 40 << 20;
@@ -646,6 +647,8 @@ struct Disp {
     behind: Option<Behind>,
     /// 남긴 메뉴 칸들의 그림 (`Behind::rects` 차례대로, 처음 쓸 때 한 번만 잡음)
     behind_buf: Option<&'static mut [u32]>,
+    /// 화면 도움말을 띄우기 전 그림 (처음 쓸 때 잡음)
+    help_save: &'static mut [u32],
 }
 
 /// 사각형 `(x0, y0, x1, y1)`
@@ -2071,6 +2074,7 @@ impl<'a> App<'a> {
             toast: Toast::new(tsc_hz),
             behind: None,
             behind_buf: None,
+            help_save: &mut [],
         }; // 화면 묶음 (이 아래에서는 `disp.scr` 등으로 씀)
         // 메뉴 막대 기억 (9.0.23 `mem_bar`·`recall_*` — F10 으로 다시 열면 직전 메뉴, 대조 점검 40번), 다음 프레임에 그대로 다시 열 메뉴
         // (9.0.23 menu_key 의 keep 동작·창에서 Esc = `dialog_back` 의 snap — 대조 점검 38·39번), 메뉴에서 연 창의 메뉴 (Esc 로 돌아갈 곳)
@@ -2807,6 +2811,7 @@ impl App<'_> {
         sc: u32,
         run: &mut ScRun,
     ) {
+        mk.topic = shell::scrhelp::SHORTCUT;
         use shell::scwin::Ev;
         if run.redraw || core::mem::take(&mut self.disp.live_redraw) {
             run.redraw = false;
@@ -2885,6 +2890,7 @@ impl App<'_> {
         run: &mut KeyedRun,
         name: &str,
     ) {
+        mk.topic = shell::scrhelp::KEYEDIT;
         use shell::{kbdlay, keyed};
         let lay = if run.def_view {
             kbdlay::V_JP1
@@ -3164,6 +3170,7 @@ impl App<'_> {
         len: (usize, usize),
         desk: (bool, u8),
     ) {
+        mk.topic = shell::scrhelp::SYSVIEW;
         // 실제 시간 1 초마다 — MSX 프레임으로 세면 MSX 가 멈춘 동안(일시 정지·전면창) 현재 상태가 비거나 굳는다
         let sec = hal::time::tsc() / tsc_hz.max(1);
         if sec != run.fed {
@@ -3793,6 +3800,7 @@ impl App<'_> {
         mm: &mut shell::midimix::MidiMixWin,
         run: &mut MmRun,
     ) {
+        mk.topic = shell::scrhelp::MIDI_MIX;
         if let Some(msg) = Self::save_done() {
             run.status = msg;
             run.redraw = true;
@@ -4070,6 +4078,7 @@ impl App<'_> {
         sc: u32,
         run: &mut MixRun,
     ) {
+        mk.topic = shell::scrhelp::MIXER;
         if let Some(msg) = Self::save_done() {
             run.status = msg;
             run.redraw = true;
@@ -4193,6 +4202,7 @@ impl App<'_> {
         sc: u32,
         run: &mut LmRun,
     ) {
+        mk.topic = shell::scrhelp::LINE_MIX;
         use shell::linemix::Ev;
         let mut content = false;
         let tick = self.m.frame.wrapping_add(self.midi.held_frames) / 2;
@@ -4260,6 +4270,7 @@ impl App<'_> {
         sc: u32,
         run: &mut InputRun,
     ) {
+        mk.topic = shell::scrhelp::INPUT;
         // 포인터: 왼쪽 단추 = 탭 바꾸기. 오른쪽 단추 = 닫기 — 마우스 시험 중인 탭에서는 닫지 않음
         let before = self.disp.live_redraw;
         let ptr = self.win_ptr();
@@ -4378,6 +4389,7 @@ impl App<'_> {
         sc: u32,
         run: &mut CamRun,
     ) {
+        mk.topic = shell::scrhelp::CAMERA;
         use shell::camwin::{CamEvent, CamState, Live};
         let before = self.disp.live_redraw;
         let ptr = self.win_ptr();
@@ -4787,6 +4799,7 @@ impl App<'_> {
             // 속도가 100 % 가 아니거나 최대·터보·디스크 읽기·인쇄(`free_run`, 앞 프레임 기준)면 소리는 내지 않는다
             // (9.0.23 `play_audio`: 속도 0·200 % 초과는 무음; 여기는 안전하게 100 % 가 아니면 무음)
             let on = self.pace.speed_pct == 100 && !self.pace.speed_max && !self.pace.turbo_hold && !self.pace.free_run;
+            self.m.dev.sound.io_hold = !on; // 소리를 안 내는 동안 동작음의 밀린 몫을 쓰지 않음
             if self.audio.snd.gate(h, on) {
                 // 메뉴·파일 읽기 등으로 일부러 멈췄다 돌아왔으면 모자람으로 세지 않는다 (지연이 늘지 않게)
                 if self.audio.paused_seen != self.pace.paused {
@@ -5616,11 +5629,13 @@ impl App<'_> {
         // 음원은 디스크와 상관없이 제 박자로 울려야 한다 (마스터님). 읽기·쓰기는 보통 속도로 될 뿐 소리는 이어진다
         let recent = |at: u64| at != 0 && f1.saturating_sub(at) < tsc_hz * 3;
         let music = recent(self.audio.midi_sent_at) || recent(self.audio.loud_at);
+        // I-O 동작음 음량을 올려 두었으면 디스크·인쇄를 빨리 감지 않는다 (빨리 감는 동안은 소리를 안 내므로 동작음을 들을 수 없음)
+        let io_snd = self.m.dev.sound.vol_io > 0;
         if self.pace.speed_max
             || self.pace.turbo_hold
-            || (loading && !music)
-            || (hd_busy && !music)
-            || (self.prn.mode != 0 && self.prn.len != 0)
+            || (loading && !music && !io_snd)
+            || (hd_busy && !music && !io_snd)
+            || (self.prn.mode != 0 && self.prn.len != 0 && !io_snd)
         {
             self.pace.target = f1; // 최대 속도: 기다리지 않음 (9.0.23 `fe_speed_pct() == 0`)
             self.pace.free_run = true;
@@ -6118,7 +6133,7 @@ impl App<'_> {
                 || self.link.bhd.as_ref().is_some_and(|b| b.busy),
             snd_lvl: core::array::from_fn(|i| {
                 let c = Ch::ALL[i];
-                (!matches!(c, Ch::Key)
+                (!matches!(c, Ch::Key | Ch::Io)
                     && shell::sndsw::present(&self.m.dev, c)
                     && !self.audio.mixer.mute[i])
                     .then(|| self.m.dev.sound.lvl.0[i])
@@ -6585,7 +6600,7 @@ impl App<'_> {
         let mut win = shell::machwin::MachWin::new(store, current);
         self.machine_list(l, scratch, &mut win);
         win.open();
-        let mut mk = MenuKeys::default();
+        let mut mk = MenuKeys { topic: shell::scrhelp::MACHINE, ..Default::default() };
         mk.arm(self.hid.kb.shortcuts, shell::keys::HotMode::All); // 단축키를 창보다 먼저 (9.0.23 key_event)
         let sc = (self.disp.mn.h / 540).max(1);
         let mut shift = [false; 2];
@@ -6796,7 +6811,7 @@ impl App<'_> {
             let now = self.slot_sig(usize::from(n));
             win.focus(n, now != old);
         }
-        let mut mk = MenuKeys::default();
+        let mut mk = MenuKeys { topic: shell::scrhelp::SLOT, ..Default::default() };
         mk.arm(self.hid.kb.shortcuts, shell::keys::HotMode::All); // 단축키를 창보다 먼저 (9.0.23 key_event)
         let sc = (self.disp.mn.h / 540).max(1);
         let start = hal::time::tsc();
@@ -7040,7 +7055,7 @@ impl App<'_> {
             let len = if d == 0 { lens.0 } else { lens.1 };
             win.focus(d, self.disk_sig(usize::from(d), len) != old);
         }
-        let mut mk = MenuKeys::default();
+        let mut mk = MenuKeys { topic: shell::scrhelp::DISK, ..Default::default() };
         mk.arm(self.hid.kb.shortcuts, shell::keys::HotMode::All); // 단축키를 창보다 먼저 (9.0.23 key_event)
         let sc = (self.disp.mn.h / 540).max(1);
         let start = hal::time::tsc();
@@ -7195,7 +7210,7 @@ impl App<'_> {
         if let Some((n, old)) = back {
             win.focus(n, st.sig() != old);
         }
-        let mut mk = MenuKeys::default();
+        let mut mk = MenuKeys { topic: shell::scrhelp::HARD, ..Default::default() };
         mk.arm(self.hid.kb.shortcuts, shell::keys::HotMode::All);
         let sc = (self.disp.mn.h / 540).max(1);
         let start = hal::time::tsc();
@@ -7304,7 +7319,7 @@ impl App<'_> {
         if back.is_some_and(|old| self.tape_state().sig() != old) {
             win.inserted();
         }
-        let mut mk = MenuKeys::default();
+        let mut mk = MenuKeys { topic: shell::scrhelp::TAPE, ..Default::default() };
         mk.arm(self.hid.kb.shortcuts, shell::keys::HotMode::All);
         let sc = (self.disp.mn.h / 540).max(1);
         let start = hal::time::tsc();
@@ -7432,7 +7447,7 @@ impl App<'_> {
             v.vol_select(back);
         }
         win.set_current(self.cur.font.file());
-        let mut mk = MenuKeys::default();
+        let mut mk = MenuKeys { topic: shell::scrhelp::LANG, ..Default::default() };
         mk.arm(self.hid.kb.shortcuts, shell::keys::HotMode::All); // 단축키를 창보다 먼저 (9.0.23 key_event)
         let sc = (self.disp.mn.h / 540).max(1);
         let mut redraw = true;
@@ -7512,6 +7527,7 @@ impl App<'_> {
         a: Act,
         machine: &str,
         tier: usize,
+        korean: bool,
         run: &mut shell::toolwin::Txt<96>,
     ) -> bool {
         let (t, tsc_hz) = (l.env.t, l.env.tsc_hz);
@@ -7605,13 +7621,30 @@ impl App<'_> {
             }
             Act::PrnView => {
                 let live = self.prn.mode != 0 && self.prn.len > 0;
+                // 0x80 이상 글자·그래픽·한글 자모는 지금 BIOS 의 8x8 글꼴표(0004h 가 가리키는 곳)로 찍는다
+                let mem = &self.m.mem;
+                let mut cg = [0u8; 2048];
+                let at = u16::from(mem.read_table(4)) | u16::from(mem.read_table(5)) << 8;
+                let have = mem.primary & 3 == 0 && mem.read_table(0) == 0xF3 && (0x100..=0x3800).contains(&at);
+                if have {
+                    for (i, b) in cg.iter_mut().enumerate() {
+                        *b = mem.read_table(at + i as u16);
+                    }
+                }
                 pv = shell::prnwin::PrnView::new(
                     &self.prn.buf[..if live {
                         self.prn.len
                     } else {
                         self.prn.pv_last_len
                     }],
-                    live,
+                    shell::prnwin::Setup {
+                        live,
+                        korean,
+                        cg: have.then_some(&cg),
+                        flags: self.cur.prn_view.unwrap_or(0),
+                        sound: self.audio.mixer.ch_vol(msx::Ch::Io) > 0,
+                    },
+                    &mut stage[..shell::prnwin::VIEW_BYTES],
                 );
                 &mut pv
             }
@@ -7648,7 +7681,7 @@ impl App<'_> {
                 &mut gr
             }
         };
-        let mut mk = MenuKeys::default();
+        let mut mk = MenuKeys { topic: win.help_topic(), ..Default::default() };
         // 단축키를 창보다 먼저 (9.0.23 key_event). 글자를 쓰는 창은 F10 만
         mk.arm(
             self.hid.kb.shortcuts,
@@ -7667,6 +7700,9 @@ impl App<'_> {
         let mut copy: Option<copyjob::Copy> = None;
         // 게임 DB 창: 창을 오래 띄워 두어도 새 항목의 날짜·시각이 맞도록 PC 시계를 30초마다 다시 읽음
         let mut clock_at = hal::time::tsc();
+        let mut started_win = false;
+        let mut watch_at = 0;
+        let mut screen_told = false;
         while !done {
             if a == Act::GameDb
                 && hal::time::tsc().wrapping_sub(clock_at) > tsc_hz.saturating_mul(30)
@@ -7680,6 +7716,28 @@ impl App<'_> {
             if mk.hot_act.is_some() && copy.is_none() && win.pending_copy().is_none() {
                 break; // 단축키: 맡긴 복사가 끝난 뒤에 닫음
             }
+            // 창을 연 직후 한 번 (폴더 읽기)
+            if !started_win {
+                started_win = true;
+                self.tool_job(&mut l.env, l.usbio, &mut scratch[..], lens, |h| win.start(h));
+                redraw = true;
+            }
+            redraw |= win.tick((hal::time::tsc() / (tsc_hz / 1000).max(1)) as u32);
+            // 인쇄 용지 창: 새 인쇄 글과 지금 MSX 화면 (0.2 초마다)
+            if hal::time::tsc().wrapping_sub(watch_at) > tsc_hz / 5 {
+                watch_at = hal::time::tsc();
+                redraw |= win.printer(&self.prn.buf[..self.prn.len]);
+                let (vdp, lines) = (&self.m.dev.video.vdp, self.disp.scr.disp_lines);
+                let got = win.screen_buf().and_then(|b| msx_core::capture::vdp_raw(vdp, lines, b));
+                if let Some((w, h)) = got {
+                    redraw |= win.screen_ready(w, h);
+                    if !screen_told {
+                        screen_told = true;
+                        let r = &self.disp.scr;
+                        win.screen_from(r.x0, r.y0, r.out_w, r.out_h);
+                    }
+                }
+            }
             done = self.tool_step_vol(
                 t,
                 tsc_hz,
@@ -7691,6 +7749,7 @@ impl App<'_> {
                 &mut *win,
                 &mut redraw,
             );
+            done |= win.wants_close();
             // USB 늘리기: 창에서 Enter 로 확인한 뒤 한 번. 끝날 때까지 이 안에서 진행 화면을 그린다
             if !done && win.wants_grow() {
                 self.grow_run(t, tsc_hz, sc, &mut *win, machine);
@@ -7728,6 +7787,19 @@ impl App<'_> {
             }
         }
         self.menu.hot_from(&mut mk, Some(a), false);
+        let view_bits = win.result_bits();
+        if let Some((drop, more)) = win.feed_bytes() {
+            // 인쇄 용지 창에서 버리기·줄 넘기기를 누른 것을 인쇄 모음에
+            if drop {
+                (self.prn.len, self.prn.pv_last_len) = (0, 0);
+            } else if self.prn.len > 0
+                && let Some(to) = self.prn.buf.get_mut(self.prn.len..self.prn.len + more.len())
+            {
+                to.copy_from_slice(more);
+                self.prn.len += more.len();
+            }
+            self.prn.seen = self.prn.len;
+        }
         if win.wants_grow_boot() {
             // 표시를 못 남기면 다시 시작해도 같은 화면이므로 알리고 그만둔다
             let ok = hal::uefi::nv::request_grow(t, win.grow_boot_starts());
@@ -7748,6 +7820,19 @@ impl App<'_> {
             self.gamedb = db;
             if changed && !self.db_write(tsc_hz, l.usbio, scratch) {
                 self.disp.toast.f(S::MbDbFail, format_args!(""));
+            }
+        }
+        // 인쇄 용지 창에서 바꾼 설정과 동작음 켬·끔
+        if let Some(b) = view_bits {
+            let flags = b & !shell::prnwin::F_SOUND;
+            if flags != self.cur.prn_view.unwrap_or(0) {
+                self.cur.prn_view = Some(flags);
+            }
+            let want = b & shell::prnwin::F_SOUND != 0;
+            if want != (self.audio.mixer.ch_vol(msx::Ch::Io) > 0) {
+                self.audio.mixer.vol[msx::Ch::Io as usize] = if want { 60 } else { 0 };
+                self.audio.mixer.mute[msx::Ch::Io as usize] = false;
+                apply_mix(&mut self.m.dev, &self.audio.mixer);
             }
         }
         self.disp.scr.invalidate();
@@ -7948,7 +8033,7 @@ impl App<'_> {
         let mut on = self.net_sw_state(true);
         let (mut changed, mut sw_req) = (false, None);
         let mut sel = 0;
-        let mut mk = MenuKeys::default();
+        let mut mk = MenuKeys { topic: shell::scrhelp::NET, ..Default::default() };
         mk.arm(self.hid.kb.shortcuts, shell::keys::HotMode::MenuOnly); // 글자를 쓰는 창: F10 만 먼저
         let sc = (self.disp.mn.h / 540).max(1);
         self.win_open(t);
@@ -8114,7 +8199,7 @@ impl App<'_> {
         let ctl = side.as_mut().map(|p| p as &mut dyn shell::netwin::NetCtl);
         let mut win = shell::netwin::NetWin::new(ctl, ntp, cfg0, wired_sw0);
         win.wired_card(net_drv.wired); // 랜카드가 없으면 꺼짐으로 보이고 켤 수 없음
-        let mut mk = MenuKeys::default();
+        let mut mk = MenuKeys { topic: shell::scrhelp::NET, ..Default::default() };
         mk.arm(self.hid.kb.shortcuts, shell::keys::HotMode::MenuOnly); // 글자를 쓰는 창: F10 만 먼저
         let sc = (self.disp.mn.h / 540).max(1);
         self.win_open(t);
@@ -9055,7 +9140,8 @@ impl App<'_> {
 /// 프린터(포트 90h/91h) 모음 — 구조조정 P4 5-A: 지역 변수 `prn_buf`·`prn_len`·`prn_lost`·`prn_last_ms`·`prn_try_ms`·`pv_last_len`·`prn_mode`·`prn_preview` 를 묶음.
 /// 보낸 글자는 `collect` 가 프레임마다 모으고, 저장은 메인 고리가 한다(5 초 쉬거나 버퍼가 차면 자동).
 struct Prn {
-    buf: [u8; PRN_MAX],
+    /// 못 잡으면 빈 조각 (인쇄 글을 못 모음)
+    buf: &'static mut [u8],
     len: usize,
     lost: u32,
     /// 마지막으로 인쇄 바이트가 들어온 때 (ms, 9.0.23 `prn_last`)
@@ -9064,6 +9150,8 @@ struct Prn {
     try_ms: u32,
     /// 마지막으로 저장한 인쇄 길이 (9.0.23 `pv_last_len` — 저장 뒤에도 `buf` 에 남아 '인쇄한 용지 보기'로 다시 볼 수 있음)
     pv_last_len: usize,
+    /// 용지 창에서 이미 본 길이 (그만큼만 저장되면 팝업을 다시 띄우지 않음)
+    seen: usize,
     /// 프린터 출력 (`PrnMode`)
     mode: u8,
     /// 인쇄 뒤 미리보기 팝업 (`PrnPreview`)
@@ -9071,14 +9159,15 @@ struct Prn {
 }
 
 impl Prn {
-    fn new(mode: u8, preview: u8) -> Self {
+    fn new(t: &BspToken, mode: u8, preview: u8) -> Self {
         Prn {
-            buf: [0u8; PRN_MAX],
+            buf: hal::uefi::alloc_pages(t, PRN_MAX, false).unwrap_or(&mut []),
             len: 0,
             lost: 0,
             last_ms: 0,
             try_ms: 0u32.wrapping_sub(5000),
             pv_last_len: 0,
+            seen: 0,
             mode,
             preview,
         }
@@ -9135,7 +9224,7 @@ impl Prn {
                 }
                 self.last_ms = (hal::time::tsc() / (tsc_hz / 1000).max(1)) as u32;
             }
-            let k = n.min(PRN_MAX - self.len);
+            let k = n.min(self.buf.len() - self.len);
             self.buf[self.len..self.len + k].copy_from_slice(&pb[..k]);
             self.len += k;
             self.lost += (n - k) as u32;
@@ -10640,6 +10729,10 @@ struct MenuKeys {
     keep_act: Option<Act>,
     /// 마우스 오른쪽 단추 = Esc 한 번 (다음 키 읽기에 먼저 나감 — 마우스를 따로 받지 않는 창)
     esc: bool,
+    /// 윈도우 키를 누르고 있음 · 윈도우+H 를 받음 · 지금 창의 화면 번호 (`shell::scrhelp`)
+    win_down: bool,
+    help: bool,
+    topic: u8,
 }
 
 /// USB 보고 사이에서 새로 눌린 키 하나(수식 키 먼저) → 키 표 번호
@@ -10706,6 +10799,13 @@ impl MenuKeys {
 
     /// 키 사건 하나를 단축키 거르개에 — `true` = 창에 주지 않음
     fn hot_key(&mut self, k: usize, p: bool) -> bool {
+        if k == 0xDB || k == 0xDC {
+            self.win_down = p;
+        }
+        if k == 0x23 && self.win_down {
+            self.help |= p;
+            return true;
+        }
         let Some(h) = self.hot.as_mut() else {
             return false;
         };
@@ -10727,9 +10827,6 @@ impl MenuKeys {
 
     /// USB 보고 하나의 키 사건들을 거르개에 — 하나라도 단축키(또는 그 뗌)였으면 `true` (그 보고는 창에 주지 않음)
     fn hot_report(&mut self, prev: &[u8; 8], r: &[u8; 8]) -> bool {
-        if self.hot.is_none() {
-            return false;
-        }
         let mut ev = [(0usize, false); 16];
         let mut n = 0;
         shell::keys::usb_diff(prev, r, &mut |k: usize, p: bool| {
@@ -13370,6 +13467,45 @@ impl App<'_> {
             }
         }
         self.live_wait(l);
+        if core::mem::take(&mut mk.help) && mk.topic != shell::scrhelp::NONE {
+            self.screen_help(l, mk);
+        }
+    }
+
+    /// 윈도우+H: 지금 창 위에 그 화면의 설명을 띄운다 (MSX 는 계속 돈다). 닫으면 창 그림을 그대로 되돌림
+    fn screen_help(&mut self, l: &mut LiveLoc<'_, '_>, mk: &mut MenuKeys) {
+        let t = l.env.t;
+        let (w, h) = (self.disp.mn.w, self.disp.mn.h);
+        let n = (w * h) as usize;
+        if self.disp.help_save.len() < n {
+            let Some(b) = hal::uefi::alloc_u32(t, n, false) else {
+                return;
+            };
+            self.disp.help_save = b;
+        }
+        self.disp.help_save[..n].copy_from_slice(&self.disp.back[..n]);
+        let mut hv = shell::helpview::HelpView::screen(usize::from(mk.topic - 1));
+        let sc = (h / 480).max(1);
+        let mut redraw = true;
+        loop {
+            if core::mem::take(&mut redraw) | core::mem::take(&mut self.disp.live_redraw) {
+                self.disp.paint(t, None, |cv| hv.draw(cv, &font::SMALL, sc));
+            }
+            let mut done = self.win_ptr().is_some_and(|p| p.press & 2 != 0);
+            let (keys, nk) = mk.poll(t, l.usbio.as_mut());
+            for k in keys.iter().take(nk).flatten() {
+                redraw = true;
+                done |= hv.key(*k);
+            }
+            if done || core::mem::take(&mut mk.help) || mk.hot_act.is_some() {
+                break;
+            }
+            self.live_wait(l);
+        }
+        self.disp.back[..n].copy_from_slice(&self.disp.help_save[..n]);
+        self.disp.blit(t, (0, 0, w, h));
+        (self.disp.pop_last, self.disp.pop_tile) = (None, None);
+        self.disp.live_redraw = true;
     }
 
     /// LAlt+↑+↓ 같이 (9.0.23 key_event 4.0.34): 음량은 먼저 누른 음량 키 앞으로, 무음은 그 앞 값의 반대로
@@ -13482,6 +13618,7 @@ impl App<'_> {
         sc: u32,
         mr: &mut MenuRun,
     ) {
+        mk.topic = shell::scrhelp::NONE;
         let mut mb = mr.mb;
         let mut redraw = mr.redraw;
         let mut done = mr.done;
@@ -13803,6 +13940,7 @@ impl App<'_> {
         uirun: UiRun,
         reopen: Option<shell::menubar::MenuBar>,
     ) {
+        ur.mk.topic = shell::scrhelp::NONE;
         let (t, tsc_hz, name, par) = (
             ui.live.env.t,
             ui.live.env.tsc_hz,
@@ -14055,6 +14193,7 @@ impl App<'_> {
                 self.camera_close(&cam);
             }
             Some(Win::StateLoad) => {
+                ur.mk.topic = shell::scrhelp::STATE;
                 // 상태 불러오기 창 (9.0.23 `open_state_list`): `States` 의 .sta 를 새것부터. 고르는 동안 기계는 계속 돌고, 목록·파일을 읽는 순간만 멈춘다(`blocking`).
                 self.state_wait(&mut ui.live); // 앞의 상태 저장이 아직 쓰는 중이면 끝난 뒤에 (MSX 는 돌며)
                 if ui.st_buf.is_none() {
@@ -14213,6 +14352,7 @@ impl App<'_> {
                 }
             }
             Some(Win::About) => {
+                ur.mk.topic = shell::scrhelp::NONE;
                 // X86MSX R 에 대하여 (D 묶음 U-18, 9.0.23 A_ABOUT → draw_info(1)): ↑↓ 두 줄, ←→ 쪽, Esc·Enter 닫기
                 if ui.about_mem.is_none() {
                     let blank = shell::helpview::WLine {
@@ -14253,6 +14393,7 @@ impl App<'_> {
                 }
             }
             Some(Win::MidiFront) => {
+                ur.mk.topic = shell::scrhelp::FRONT;
                 // MIDI 전면창 (F1 뼈대): 꽂힌 음원마다 탭. MSX 상태는 읽지도 바꾸지도 않고 키만 받는다 (MSX 는 계속 돈다)
                 // 파일 고르기에서 돌아옴: 간직한 전면창을 그대로 (그 사이 MSX 멈춤·연주도 그대로)
                 let mut first = true;
@@ -14584,6 +14725,7 @@ impl App<'_> {
                 }
             }
             Some(Win::Help) => {
+                ur.mk.topic = shell::scrhelp::NONE;
                 // 도움말(S2e-4, 9.0.23 fe_sys.inc draw_help): ↑↓ 주제, ←→ 넘기기, Esc 닫기
                 let mut hv = shell::helpview::HelpView::new();
                 self.win_open(t);
@@ -15944,6 +16086,7 @@ impl App<'_> {
         video: &mut shell::fx::Video,
         run: &mut PropsRun,
     ) {
+        mk.topic = shell::scrhelp::PROPS;
         let PropsRun {
             win,
             pv,
@@ -18984,7 +19127,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
     let key_layout = ini.key_layout.unwrap_or(KL_KR);
     // 진단 기록 (S2e-1, 9.0.23 LogDiag — 시험판 전용): 켜면 LOG\DIAG.TXT 에 씀(옵트인)
     let hd_block = ini.hd_block == Some(true); // IDE 하드디스크를 새 저장장치 구조로 (`HdBlock=1`, R4c)
-    let prn = Prn::new(ini.prn_mode.unwrap_or(0), ini.prn_preview.unwrap_or(1)); // 프린터 모음 (출력 `PrnMode`, 인쇄 뒤 미리보기 팝업 `PrnPreview` 9.0.23 기본 1)
+    let prn = Prn::new(t, ini.prn_mode.unwrap_or(0), ini.prn_preview.unwrap_or(1)); // 프린터 모음 (출력 `PrnMode`, 인쇄 뒤 미리보기 팝업 `PrnPreview` 9.0.23 기본 1)
     // 특수 카트리지 설정 값은 표의 종류에서 9.0.23 `sp_code` 로 (`settings::*_KIND`)
     let dv = BootDevices::from_ini(&ini); // 장치 켜짐 값 (롬을 읽은 뒤 아래에서 지역 값으로 푼다)
     // 네트워크 계획·무선 파일·호스트 설정은 `boot_net` 이 정한다 (펌웨어 길로 읽을 수 있을 때, USB 를 넘겨받기 전)
@@ -21006,17 +21149,19 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
         // PrnPreview: 0 팝업 없음, 1 쪽이 2 이상일 때만 팝업, 2 늘 팝업. 저장에 실패하면 9.0.23 처럼 버린다.
         if run.is_none() && app.prn.len > 0 {
             let now_ms = (hal::time::tsc() / (tsc_hz / 1000).max(1)) as u32;
-            if (app.prn.len >= PRN_MAX || now_ms.wrapping_sub(app.prn.last_ms) >= 5000)
+            if (app.prn.len >= app.prn.buf.len() || now_ms.wrapping_sub(app.prn.last_ms) >= 5000)
                 && now_ms.wrapping_sub(app.prn.try_ms) >= 5000
             {
                 app.prn.try_ms = now_ms;
                 if let Some(t) = prn_flush!() {
                     app.disp.toast.s(t.as_str());
                     let ok = !t.as_str().starts_with(tr(S::PrnFail));
+                    let fresh = app.prn.pv_last_len > core::mem::take(&mut app.prn.seen);
                     if ok
+                        && fresh
                         && app.prn.preview != 0
                         && (app.prn.preview == 2
-                            || shell::prnwin::count_pages(&app.prn.buf[..app.prn.pv_last_len]) >= 2)
+                            || shell::printpage::pages(&app.prn.buf[..app.prn.pv_last_len]) >= 2)
                     {
                         pending_act = Some(Act::PrnView);
                     }
@@ -22071,6 +22216,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                             a,
                             name,
                             shell::gamedb::tier(&spec.prof),
+                            spec.prof.key_layout.eq_ignore_ascii_case("korean"),
                             &mut run,
                         );
                         f0 = hal::time::tsc();

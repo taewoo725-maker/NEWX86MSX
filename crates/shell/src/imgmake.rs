@@ -631,6 +631,9 @@ impl ImgMake<'_> {
 }
 
 impl ToolWin for ImgMake<'_> {
+    fn help_topic(&self) -> u8 {
+        crate::scrhelp::IMAGE
+    }
     fn draw(
         &mut self,
         c: &mut Canvas<'_>,

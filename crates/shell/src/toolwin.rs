@@ -231,6 +231,40 @@ pub trait ToolWin {
     fn mouse(&mut self, _p: &Ptr, _h: &mut dyn ToolHost) -> Flow {
         Flow::Stay
     }
+    /// 창을 연 직후 한 번 (폴더를 읽는 창)
+    fn start(&mut self, _h: &mut dyn ToolHost) -> Flow {
+        Flow::Stay
+    }
+    /// 닫힌 뒤 껍데기가 돌려받을 설정 비트
+    fn result_bits(&self) -> Option<u8> {
+        None
+    }
+    /// 창이 열린 동안 인쇄 모음 전체를 알림. 다시 그려야 하면 참 (인쇄 용지 창)
+    fn printer(&mut self, _all: &[u8]) -> bool {
+        false
+    }
+    /// MSX 화면 그림(RGB)을 받을 자리 — 있으면 껍데기가 채우고 [`ToolWin::screen_ready`]
+    fn screen_buf(&mut self) -> Option<&mut [u8]> {
+        None
+    }
+    /// 그 자리에 `w` x `h` 그림이 담겼다. 바뀌어 다시 그려야 하면 참
+    fn screen_ready(&mut self, _w: u32, _h: u32) -> bool {
+        false
+    }
+    /// 창을 열 때 MSX 화면이 있던 자리 (거기서 창 안 모니터로 줄어드는 움직임)
+    fn screen_from(&mut self, _x: u32, _y: u32, _w: u32, _h: u32) {}
+    /// 키 없이도 이제 닫아 달라는가 (닫는 움직임이 끝남)
+    /// 화면별 도움말 번호 (윈도우+H, [`crate::scrhelp`])
+    fn help_topic(&self) -> u8 {
+        crate::scrhelp::NONE
+    }
+    fn wants_close(&self) -> bool {
+        false
+    }
+    /// 닫힌 뒤: 인쇄 모음을 비우는가, 이어 붙일 바이트 (인쇄 용지 창)
+    fn feed_bytes(&self) -> Option<(bool, &[u8])> {
+        None
+    }
     /// 닫힌 뒤 이 이름의 머신(`Machines` 아래 폴더)으로 다시 시작해 달라는가 (머신 설정 편집기의 "실행")
     fn wants_run(&self) -> Option<&str> {
         None

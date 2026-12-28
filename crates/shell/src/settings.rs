@@ -374,6 +374,8 @@ pub struct Settings {
     pub prn_mode: Option<u8>,
     /// 인쇄가 끝난 뒤 미리보기 팝업 (9.0.23 `PrnPreview`: 0 끔 · 1 쪽이 차거나 끝낼 때 · 2 5초 쉬면 — 기본 1, 밖이면 1)
     pub prn_preview: Option<u8>,
+    /// 인쇄 용지 창의 설정 비트 (`PrnView`)
+    pub prn_view: Option<u8>,
     /// 소프트웨어 MIDI 음원 방식 (9.0.23 `MidiSynth`, `gmsynth` 의 GM_* 값: 0 끔 · 1 FM · 2 SoundFont · 3 MT-32/CM-32L 롬 · 4 SC-55 롬 — 틀린 값은 1)
     pub midi_synth: Option<u8>,
     /// MIDI 단자에 꽂힌 기계들 (9.0.23 `MidiDev` 줄·`MidiOutMode` — [`crate::midicfg`])
@@ -883,6 +885,7 @@ impl Mixer {
     pub const fn defaults() -> Self {
         let mut vol = [100; Ch::N];
         vol[Ch::Key as usize] = 60;
+        vol[Ch::Io as usize] = 0; // 동작음은 처음 무음 (2026-12-29 마스터님)
         Self {
             vol,
             mute: [false; Ch::N],
@@ -1096,6 +1099,7 @@ impl Settings {
             ntp_server: None,
             prn_mode: None,
             prn_preview: None,
+            prn_view: None,
             midi_synth: None,
             midi: crate::midicfg::MidiCfg::new(),
             sf: [0; NAME_MAX],
@@ -1761,6 +1765,7 @@ impl Settings {
                 put_name(&mut s.mt_pcm, &mut s.mt_pcm_len, v);
             }
             "PrnMode" => s.prn_mode = Some(crange(v, 0, 2, 0) as u8), // 9.0.23 OPT_RANGE 0~2, 밖이면 0
+            "PrnView" => s.prn_view = Some(crange(v, 0, 63, 0) as u8),
             "PrnPreview" => s.prn_preview = Some(crange(v, 0, 2, 1) as u8), // 9.0.23 OPT_RANGE 0~2 (기본 1), 밖이면 1
             "NetManual" => s.net_manual = int(v).map(|x| x != 0),
             "NetIP" => s.net_ip = parse_ip(v),
@@ -2052,6 +2057,9 @@ impl Settings {
         }
         if let Some(p) = self.prn_mode {
             w.s("PrnMode=")?.num(p)?.s("\r\n")?;
+        }
+        if let Some(p) = self.prn_view {
+            w.s("PrnView=")?.num(p)?.s("\r\n")?;
         }
         if let Some(p) = self.prn_preview {
             w.s("PrnPreview=")?.num(p)?.s("\r\n")?;

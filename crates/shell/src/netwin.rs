@@ -1670,6 +1670,9 @@ impl<'a> NetWin<'a> {
 }
 
 impl ToolWin for NetWin<'_> {
+    fn help_topic(&self) -> u8 {
+        crate::scrhelp::NET
+    }
     fn draw(
         &mut self,
         c: &mut Canvas<'_>,

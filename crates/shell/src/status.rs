@@ -791,6 +791,7 @@ pub fn ch_icon(c: Ch) -> usize {
         Ch::Joyrex => ic::JOYREX,
         Ch::Dual => ic::DUALPSG,
         Ch::Midi => ic::SOFTMIDI,
+        Ch::Io => ic::FDD,
         _ => ic::ETC,
     }
 }
@@ -827,7 +828,7 @@ pub mod bt {
 /// 음원 채널이 속한 소리 단추: PSG 계(PSG·듀얼 PSG) · MIDI 계(MIDI) · 나머지 음원은 SOUND. 키 소리는 없음
 fn snd_btn(c: Ch) -> Option<usize> {
     match c {
-        Ch::Key => None,
+        Ch::Key | Ch::Io => None,
         Ch::Psg | Ch::Dual => Some(bt::PSG),
         Ch::Midi => Some(bt::MIDI),
         _ => Some(bt::SOUND),

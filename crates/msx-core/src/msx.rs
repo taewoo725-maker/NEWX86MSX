@@ -545,6 +545,13 @@ pub struct Sound {
     /// 믹서 음량 % (9.0.23 `ch_vol` 기본값)
     pub vol_psg: u8,
     pub vol_key: u8,
+    /// I-O 동작음 음량 (처음 0 = 무음)
+    pub vol_io: u8,
+    /// I-O 동작음 만드는 곳
+    pub io: crate::iosnd::IoSnd,
+    /// 참 = 이 프레임 소리는 내보내지 않는다(최대 속도) — 동작음의 밀린 몫을 쓰지 않음
+    pub io_hold: bool,
+    pub io_resets: crate::iosnd::Tally,
     pub vol_scc: u8,
     /// MSX-MUSIC(YM2413) 음량 (믹서 기본 100)
     pub vol_mm: u8,
@@ -2842,6 +2849,8 @@ pub enum Ch {
     /// 소프트웨어 MIDI 음원(GM FM 방식, 9.0.23 `MSX_CH_MIDI`)
     Midi,
     Key,
+    /// I-O 동작음 (드라이브·하드·카세트·프린터·카트리지, 9.0.23 `MSX_CH_IO`) — 처음 음량 0
+    Io,
 }
 
 /// 섞은 소리 한 프레임을 16비트로 자르기 전 값 그대로 (`Sound::wide_l`·`wide_r`). 출력단이 직류를 먼저 뺀 뒤 자르려고 쓴다.
@@ -2873,8 +2882,8 @@ impl core::fmt::Debug for Meters {
 }
 
 impl Ch {
-    pub const N: usize = 18;
-    pub const ALL: [Ch; Ch::N] = [Ch::Psg, Ch::Scc, Ch::Mm, Ch::Pcm, Ch::Ma, Ch::Ma2, Ch::Ms, Ch::Mk, Ch::Sfg, Ch::Yamanooto, Ch::Mfr, Ch::Joyrex, Ch::Dual, Ch::Mmx, Ch::Fmt, Ch::Y8960, Ch::Midi, Ch::Key];
+    pub const N: usize = 19;
+    pub const ALL: [Ch; Ch::N] = [Ch::Psg, Ch::Scc, Ch::Mm, Ch::Pcm, Ch::Ma, Ch::Ma2, Ch::Ms, Ch::Mk, Ch::Sfg, Ch::Yamanooto, Ch::Mfr, Ch::Joyrex, Ch::Dual, Ch::Mmx, Ch::Fmt, Ch::Y8960, Ch::Midi, Ch::Key, Ch::Io];
 
     /// 믹서에서 좌우 팬을 쓸 수 있는 채널인가 (9.0.23 `msx_ch_info[].pan_ok` — 키 클릭 KBD 만 안 됨)
     pub const fn pan_ok(self) -> bool {
@@ -2902,6 +2911,8 @@ impl Ch {
             Ch::Y8960 => "Y8960",
             Ch::Midi => "MIDI",
             Ch::Key => "KBD",
+            // 옛 판의 `MixI-O` 줄이 남아 있어도 처음이 무음이게 새 이름 (2026-12-29)
+            Ch::Io => "IoSnd",
         }
     }
 
@@ -2926,6 +2937,7 @@ impl Ch {
             Ch::Y8960 => "Y8960 (SSG/OPLL/OPL2/OPM/SCC)",
             Ch::Midi => "MIDI (software GM synth)",
             Ch::Key => "KBD (Key Click)",
+            Ch::Io => "I-O",
         }
     }
 }
@@ -2980,7 +2992,7 @@ impl<'a, O: IoObserver> Msx<'a, O> {
     /// (본체 VGM 재생기는 2026-11-28 마스터님 결정으로 뺐으므로 9.0.23 의 "VGM 곡이 쓰는 묶음" 조건은 없음)
     pub fn ch_present(&self, c: Ch) -> bool {
         match c {
-            Ch::Psg | Ch::Key => true,
+            Ch::Psg | Ch::Key | Ch::Io => true,
             Ch::Scc => self.slots.carts.iter().flatten().any(|c| c.mapper.has_scc() && !matches!(c.mapper, Mapper::Yamanooto | Mapper::MfrSccP)),
             Ch::Yamanooto => self.cart_of(Mapper::Yamanooto).is_some(),
             Ch::Mfr => self.cart_of(Mapper::MfrSccP).is_some(),
@@ -3027,6 +3039,7 @@ impl<'a, O: IoObserver> Msx<'a, O> {
             Ch::Y8960 => &mut self.sound.vol_y8960,
             Ch::Midi => &mut self.sound.vol_midi,
             Ch::Key => &mut self.sound.vol_key,
+            Ch::Io => &mut self.sound.vol_io,
         } = v;
     }
 
@@ -3059,6 +3072,10 @@ impl<'a, O: IoObserver> Msx<'a, O> {
                 lvl: Meters([0; Ch::N]),
                 vol_psg: 100,
                 vol_key: 100,
+                vol_io: 0,
+                io: crate::iosnd::IoSnd::default(),
+                io_hold: false,
+                io_resets: crate::iosnd::Tally(0),
                 vol_scc: 100,
                 vol_mm: 100,
                 vol_ma: 100,
@@ -3243,6 +3260,7 @@ impl<'a, O: IoObserver> Msx<'a, O> {
     /// [`Dev::reset`] 의 바탕. `hard` = false 면 소프트 리셋(9.0.23 `msx_soft_reset` = `reset_common` 만): 하드 리셋에서만 하는
     /// MIDI·네트워크 카드·X86 Multimedia 재생기·가상 하드 부팅 표 정리는 건너뜀.
     pub fn reset_ex(&mut self, now: Cycles, hard: bool) {
+        self.sound.io_resets.add(); // 동작음: 단추 찰칵
         if hard {
             self.media.vhd.boot_reset();
         } else {
@@ -5190,6 +5208,34 @@ impl<'a, O: IoObserver> Msx<'a, O> {
             }
             for (i, &p) in self.sound.psg.buf[..n].iter().enumerate() {
                 add_mono!(i, i32::from(p) * 1196 / 1000, Ch::Psg);
+            }
+            // I-O 동작음: 상태를 보고 밀린 몫을 쌓은 뒤, 소리를 내보내는 프레임에만 흘려 낸다
+            {
+                let f = &self.media.fdc;
+                let t = crate::iosnd::IoNow {
+                    motor: f.motor && f.drv.iter().any(|d| d.data.is_some()),
+                    head: [f.drv[0].head, f.drv[1].head],
+                    disk_in: [f.drv[0].data.is_some(), f.drv[1].data.is_some()],
+                    fd_acc: self.media.vhd.fd_acc.0,
+                    hd_acc: self.media.ide.accesses().wrapping_add(self.media.vhd.hd_acc.0),
+                    tape_motor: self.io.tape.motor(),
+                    tape_pos: self.io.tape.pos(),
+                    carts: self.slots.carts.iter().flatten().count() as u8,
+                    resets: self.sound.io_resets.0,
+                    prn_chars: self.io.printer.chars.0,
+                    prn_lines: self.io.printer.lines.0,
+                    prn_returns: self.io.printer.returns.0,
+                };
+                let snd = &mut self.sound;
+                snd.io.observe(t);
+                let vol = i32::from(snd.vol_io);
+                if vol == 0 {
+                    snd.io.hush();
+                } else if !snd.io_hold && snd.io.busy() {
+                    for i in 0..n {
+                        add_mono!(i, snd.io.sample(i) * vol / 100, Ch::Io);
+                    }
+                }
             }
             if !self.sound.psg.tone_seen {
                 msx_in.lv[Ch::Psg as usize] = 0; // 키 클릭만이면 PSG 계기 꺼짐 (9.0.23 3.7.2)

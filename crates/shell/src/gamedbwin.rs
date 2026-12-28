@@ -1173,6 +1173,9 @@ impl<'a> GameDbWin<'a> {
 }
 
 impl ToolWin for GameDbWin<'_> {
+    fn help_topic(&self) -> u8 {
+        crate::scrhelp::GAMEDB
+    }
     fn draw(&mut self, c: &mut Canvas<'_>, f: &Font, sc: u32, _h: &dyn ToolHost) -> Rect {
         if uifont::ready() {
             self.draw_new(c);

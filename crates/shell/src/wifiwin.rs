@@ -1223,6 +1223,9 @@ impl<'a> WifiWin<'a> {
 }
 
 impl ToolWin for WifiWin<'_> {
+    fn help_topic(&self) -> u8 {
+        crate::scrhelp::NET
+    }
     fn draw(
         &mut self,
         c: &mut Canvas<'_>,

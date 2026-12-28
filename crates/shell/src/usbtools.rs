@@ -71,6 +71,9 @@ impl UsbEject {
 }
 
 impl ToolWin for UsbEject {
+    fn help_topic(&self) -> u8 {
+        crate::scrhelp::USB
+    }
     fn wants_rescan(&self) -> bool {
         self.want_rescan
     }
@@ -284,6 +287,9 @@ fn stage_of(what: &str) -> u8 {
 }
 
 impl ToolWin for UsbGrow {
+    fn help_topic(&self) -> u8 {
+        crate::scrhelp::USB
+    }
     fn wants_grow(&self) -> bool {
         self.mode == 1 && !self.started
     }

@@ -215,6 +215,8 @@ pub fn wrap_with(
 
 /// 도움말 창 상태
 pub struct HelpView {
+    /// 화면별 설명 (윈도우+H, `scrhelp`)
+    screen: bool,
     pub sel: usize,
     /// 본문 맨 위 줄
     pub scroll: usize,
@@ -232,11 +234,31 @@ impl Default for HelpView {
 impl HelpView {
     pub const fn new() -> Self {
         Self {
+            screen: false,
             sel: 0,
             scroll: 0,
             total: 0,
             vis: 1,
         }
+    }
+
+    /// 화면별 설명, 처음에 `i` 번째
+    pub const fn screen(i: usize) -> Self {
+        let mut v = Self::new();
+        (v.screen, v.sel) = (true, i);
+        v
+    }
+
+    fn count(&self) -> usize {
+        if self.screen { crate::scrhelp::count() } else { topics() }
+    }
+
+    fn name_of(&self) -> fn(usize) -> &'static str {
+        if self.screen { crate::scrhelp::name } else { topic_name }
+    }
+
+    fn body(&self) -> &'static str {
+        if self.screen { crate::scrhelp::text(self.sel) } else { topic_text(self.sel) }
     }
 
     /// 키 하나 (9.0.23 `help_key`: ↑↓ 주제, 넘기기는 ←→). 닫으면 `true`.
@@ -246,7 +268,7 @@ impl HelpView {
                 self.sel -= 1;
                 self.scroll = 0;
             }
-            Key::Down if self.sel + 1 < topics() => {
+            Key::Down if self.sel + 1 < self.count() => {
                 self.sel += 1;
                 self.scroll = 0;
             }
@@ -270,7 +292,8 @@ impl HelpView {
         let mut hk = [("", ""); 8];
         let mut hn = [""; 2];
         let (nk, _) = crate::ui::split_hints(&[tr(S::HelpKeys)], &mut hk, &mut hn);
-        let text = topic_text(self.sel);
+        let text = self.body();
+        let (name, count) = (self.name_of(), self.count());
         let mut lines = [WLine {
             kind: Kind::Blank,
             a: 0,
@@ -281,8 +304,8 @@ impl HelpView {
             tr(S::HelpTitle),
             crate::aboutwin::PRODUCT,
             &hk[..nk],
-            &topic_name,
-            topics(),
+            &name,
+            count,
             self.sel,
             text,
             &mut lines,
@@ -315,7 +338,7 @@ impl HelpView {
         let top = y + (lh + 4 + 8) * sc;
         let bottom = by - 6 * sc;
         let lw = w * 26 / 100;
-        for i in 0..topics() {
+        for i in 0..self.count() {
             let ry = top + i as u32 * lh * sc;
             if ry + lh * sc > bottom {
                 break;
@@ -336,7 +359,7 @@ impl HelpView {
                 f,
                 x + 12 * sc,
                 ry,
-                fit(f, topic_name(i), lw / sc - 14),
+                fit(f, self.name_of()(i), lw / sc - 14),
                 if on {
                     crate::ui::rgb(crate::ui::WHITE)
                 } else {
@@ -354,13 +377,13 @@ impl HelpView {
             f,
             tx,
             top,
-            fit(f, topic_name(self.sel), tw_px),
+            fit(f, self.name_of()(self.sel), tw_px),
             NOTE,
             None,
             sc,
         );
         let body_top = top + (lh + 6) * sc;
-        let text = topic_text(self.sel);
+        let text = self.body();
         let mut lines = [WLine {
             kind: Kind::Blank,
             a: 0,

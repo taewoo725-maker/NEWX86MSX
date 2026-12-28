@@ -312,6 +312,12 @@ impl Keyboard {
             self.full_key |= !was; // 길게 눌러도 한 번
             return;
         }
+        // 윈도우+H = 도움말 (창에서는 그 화면 설명 — 창 쪽에서 따로 받음)
+        if key == 0x23 && (self.key_down[0xDB] || self.key_down[0xDC]) {
+            self.consumed[key] = true;
+            self.action = Some(Act::Help);
+            return;
+        }
         if let Some(a) = self.find_shortcut(self.key_vk(key)) {
             self.consumed[key] = true;
             // 녹화·녹음·화면 저장은 길게 눌러도 한 번만 (자동 반복이 시작·중단을 계속 뒤집던 것)

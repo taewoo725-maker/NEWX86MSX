@@ -774,11 +774,76 @@ fn next_key(st: &mut dyn Vol, prev: &mut [u8; 8], hot: &mut PickHot) -> u8 {
             }
         }
         let k = menu::new_press(&old, &r);
+        // 윈도우+H = 이 화면의 설명
+        if k == 0x0B && r[0] & 0x88 != 0 {
+            return K_HELP;
+        }
         if k != 0 {
             return k;
         }
     }
     0
+}
+
+/// [`next_key`] 가 윈도우+H 를 알리는 값 (USB 키 번호에 없는 값)
+const K_HELP: u8 = 0xFF;
+
+/// 고르기 창 위에 그 화면의 설명 (윈도우+H·Esc 로 닫음, MSX 는 계속 돈다). 닫으면 앞 그림을 그대로 되돌림
+#[allow(clippy::too_many_arguments)]
+fn pick_help(
+    t: &BspToken,
+    ui: &mut Ui<'_>,
+    st: &mut dyn Vol,
+    prev: &mut [u8; 8],
+    hot: &mut PickHot,
+    mut tick: Option<Tick<'_>>,
+    save: &mut &'static mut [u32],
+    topic: u8,
+) {
+    let (w, h) = (ui.mn.w, ui.mn.h);
+    let n = (w * h) as usize;
+    if save.len() < n {
+        let Some(b) = hal::uefi::alloc_u32(t, n, false) else {
+            return;
+        };
+        *save = b;
+    }
+    save[..n].copy_from_slice(&ui.back[..n]);
+    let mut hv = shell::helpview::HelpView::screen(usize::from(topic - 1));
+    let mut redraw = true;
+    loop {
+        if core::mem::take(&mut redraw) {
+            let sc = ui.scale();
+            ui.paint(t, |c| {
+                hv.draw(c, &font::SMALL, sc);
+                (0, 0, w, h)
+            });
+        }
+        match next_key(st, prev, hot) {
+            K_HELP => break,
+            0 if hot.act.is_some() => break,
+            0 => {
+                if let Some(f) = tick.as_deref_mut()
+                    && f(st, &mut *ui.back).is_some()
+                {
+                    redraw = true;
+                }
+            }
+            k => {
+                if let Some(key) = shell::overlay::Key::from_hid(k) {
+                    redraw = true;
+                    if hv.key(key) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let back = &save[..n];
+    ui.paint(t, |c| {
+        c.buf[..n].copy_from_slice(back);
+        (0, 0, w, h)
+    });
 }
 
 /// 탐색기가 떠 있는 동안 단축키를 창보다 먼저 받는 거르개와 받은 단축키 (9.0.23 `key_event`)
@@ -3308,6 +3373,28 @@ pub fn pick(
         if pressed == 0 && ex.hot.act.is_some() {
             break 'win None; // 단축키: 창을 닫고 부르는 쪽이 그 일을 (9.0.23 `key_event`)
         }
+        if pressed == K_HELP {
+            use shell::scrhelp as h;
+            let topic = match kind {
+                Kind::Rom(_) | Kind::Any => h::ROM,
+                Kind::Disk(_) => h::DISK_PICK,
+                Kind::Tape => h::TAPE,
+                Kind::Hard(_) | Kind::Vhd(_) => h::HARD_PICK,
+                Kind::Mid => h::MIDI_PICK,
+            };
+            pick_help(
+                t,
+                ui,
+                st,
+                &mut prev,
+                &mut ex.hot,
+                tick.as_deref_mut().map(|f| f as Tick<'_>),
+                &mut pers.help_save,
+                topic,
+            );
+            redraw = true;
+            continue;
+        }
         if pressed == 0 {
             match tick.as_deref_mut() {
                 Some(f) => {
@@ -4311,6 +4398,8 @@ fn kind_label(kind: Kind, name: &str, size: u64) -> &'static str {
 /// 기종별 설정 기록(9.0.23 `envs_all` — 설정 파일의 `Env<n>`·`EnvV<n>`·`Cmos<n>`·`Rs2…`), 묶음 파일 작업 자리.
 /// 부팅 때 한 번 만들어 `main_loop` 이 갖고 저장·고르기 함수에 `&mut` 로 넘긴다.
 pub struct Persist {
+    /// 고르기 창의 화면 도움말 앞 그림 (처음 쓸 때 잡음)
+    help_save: &'static mut [u32],
     /// 기종별 설정 기록. 부팅 때 설정 파일에서 읽고, 저장 앞에 지금 기종의 환경을 적는다([`shell::envrec::EnvStore::save_current`])
     pub envs: &'static mut shell::envrec::EnvStore,
     /// 파일 고르기 창의 마지막 폴더·고른 항목 (설정 파일 `RomDir`·`DiskDir`·`TapeDir`·`VhdDirPos` …)
@@ -4405,6 +4494,7 @@ impl Persist {
         let old =
             hal::place::zeroed_slice::<u8>(hal::uefi::alloc_pages(t, old_cap, false)?, old_cap)?;
         Some(Self {
+            help_save: &mut [],
             envs,
             places: shell::browse::Memory::with_homes(),
             ini,

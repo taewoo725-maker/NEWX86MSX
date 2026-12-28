@@ -2793,6 +2793,9 @@ impl MachEdit<'_> {
 }
 
 impl ToolWin for MachEdit<'_> {
+    fn help_topic(&self) -> u8 {
+        crate::scrhelp::MEDIT
+    }
     fn draw(
         &mut self,
         c: &mut Canvas<'_>,

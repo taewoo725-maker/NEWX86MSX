@@ -247,6 +247,9 @@ pub struct Vhd {
     fsig: [u32; 2],
     /// 마지막 하이퍼콜 시각 대신: 지금까지 처리한 하이퍼콜 수 (진단)
     pub calls: u32,
+    /// 동작음용: 읽고 쓴 섹터 수 (하드 · A:/B: 플로피)
+    pub hd_acc: crate::iosnd::Tally,
+    pub fd_acc: crate::iosnd::Tally,
     /// 하드 디스크 이미지 길 (`vhd_img`)
     pub img: ImgPort,
     /// 이미지 읽고 쓰기가 아직이라 멈춘 DEV_RW: ((HL, LBA, B, 쓰기), 이미 끝낸 섹터 수) — 같은 호출이 다시 오면 거기서부터 (끝낸 섹터를 다시 요청하지 않음)
@@ -476,6 +479,7 @@ impl Vhd {
     #[allow(clippy::too_many_arguments)]
     fn sector(&mut self, dev: u8, lun: u8, lba: u32, b: &mut [u8; 512], wr: bool, ctx: &mut VhdCtx, host: &mut dyn VhdHost) -> HdRes {
         if dev == 1 {
+            self.fd_acc.add();
             let d = Self::floppy_index(lun, ctx);
             if !Self::disk_present(ctx, d) {
                 return HdRes::Err(E_NRDY);
@@ -507,6 +511,7 @@ impl Vhd {
             drv.mark_changed(lba * 512, 512);
             return HdRes::Ok;
         }
+        self.hd_acc.add();
         if self.img.on && dev == 2 {
             return self.img.sector(lba, b, wr);
         }
