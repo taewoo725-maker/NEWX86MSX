@@ -1,4 +1,4 @@
-﻿// made in Kim.T.W. 수정일 : 2026-12-13
+﻿// made in Kim.T.W. 수정일 : 2026-12-28
 //! MIDI 믹서 창 (U-15) — 9.0.23 `kernel/fe_midimix.inc`(창 19, 5.2.53·5.2.66 디자인 A안 콘솔 스트립)를 옮김.
 //!
 //! 꽂힌 기계마다 세로 띠: 번호·이름·설명, LCD, 받는 채널 4×4 불(받음 = 파란 칸, Note On 이 오면 노란 불), 좌우, 페이더 + LED 계기, 값·켜기.
@@ -109,7 +109,12 @@ impl Default for MidiMixWin {
 
 /// 9.0.23 `mm_default`: MT-32 실기 기본 채널 2~10, 그 밖 모두
 fn mm_default(d: &mut MidiDev) {
-    d.rx_mask = if d.kind == MDK_MT32 { 0x03FE } else { 0xFFFF };
+    // CM-64(opt 2)는 PCM 쪽이 채널 11~16 을 맡으므로 2~16 (2026-12-28)
+    d.rx_mask = match (d.kind, d.opt) {
+        (MDK_MT32, 2) => 0xFFFE,
+        (MDK_MT32, _) => 0x03FE,
+        _ => 0xFFFF,
+    };
 }
 
 /// 1~9 0 = 채널 1~10, Q~Y = 11~16 (세트 1)
@@ -270,10 +275,10 @@ impl MidiMixWin {
     fn dev_full(d: &MidiDev, snd: DevSound, env: &MmEnv<'_>, out: &mut Txt) {
         match d.kind {
             MDK_MT32 => {
-                out.put(if d.opt != 0 {
-                    "Roland CM-32L (munt)"
-                } else if snd == DevSound::Cm64 {
+                out.put(if snd == DevSound::Cm64 {
                     "Roland CM-64 (munt + CM-32P)"
+                } else if d.opt != 0 {
+                    "Roland CM-32L (munt)"
                 } else {
                     "Roland MT-32 (munt)"
                 });
@@ -339,10 +344,10 @@ impl MidiMixWin {
         }
         match d.kind {
             MDK_MT32 => {
-                out.put(if d.opt != 0 {
-                    "CM-32L "
-                } else if snd == DevSound::Cm64 {
+                out.put(if snd == DevSound::Cm64 {
                     "CM-64 "
+                } else if d.opt != 0 {
+                    "CM-32L "
                 } else {
                     "MT-32 "
                 });

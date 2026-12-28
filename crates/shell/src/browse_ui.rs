@@ -1750,6 +1750,11 @@ pub(crate) struct Frame {
 /// 켜 두면 키 줄에서 "Enter" 도 그린다 (USB 늘리기 창만: 시작·다시 시작을 알려야 해서 시안에 있음)
 static KEEP_ENTER: AtomicBool = AtomicBool::new(false);
 
+/// 다음에 그리는 창 틀의 키 안내에 Enter 칩을 남길지 (Enter 가 뻔한 뜻이 아닌 창에서 틀을 그리기 앞뒤로 켜고 끔)
+pub(crate) fn keep_enter(on: bool) {
+    KEEP_ENTER.store(on, Relaxed);
+}
+
 /// 키 칩을 한 줄씩 깔아 본다. `put(색인, x 어긋남, 줄, 키 칸 너비, 칩 전체 너비)` 를 칩마다 부르고 줄 수를 돌려줌.
 /// `wrap` 이 거짓이면 한 줄에 안 들어가는 칩부터는 버림.
 fn chip_flow(

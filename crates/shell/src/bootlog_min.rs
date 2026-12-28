@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-23
+// made in Kim.T.W. 수정일 : 2026-12-27
 //! 제품판 부팅 도우미 — 시험판 [`bootlog`](bootlog.rs)(feature `diag`)과 같은 이름의 함수를 가진, 진단이 빠진 판.
 //!
 //! 기억속에규칙 4장: 부팅 단계 기록·진행 화면·패닉 큰 글씨 화면·멈춤 감시 화면·지난 부팅 기록(UEFI 변수)·안전 모드·시험용 후크는
@@ -47,13 +47,17 @@ pub fn configure(_file_on: bool) {}
 #[inline(always)]
 pub fn screen_changed(_g: Gop, _mn: ModeNow) {}
 
-/// 제품판: 단계 기록이 없다
+/// 제품판: 단계 기록이 없다 — 부팅 타이틀에만 "한 단계 나아갔다"고 알린다 (방이 조금 밝아진다)
 #[inline(always)]
-pub fn diag_stage(_name: &str) {}
+pub fn diag_stage(_name: &str) {
+    crate::titleboot::stage();
+}
 
-/// 제품판: 단계 기록이 없다
+/// 제품판: 단계 기록이 없다 — 부팅 타이틀에만 알린다
 #[inline(always)]
-pub fn diag_stage_risky(_name: &str) {}
+pub fn diag_stage_risky(_name: &str) {
+    crate::titleboot::stage();
+}
 
 /// 제품판: 설명 줄이 없다 (`format_args!` 는 만들어지기만 하고 쓰이지 않아 지워진다)
 #[inline(always)]

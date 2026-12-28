@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-13
+// made in Kim.T.W. 수정일 : 2026-12-28
 //! MIDI 기계 틀 (9.0.23 `src/mididev.c`·`mididev.h`, 5.2.50~5.3.49) — "MSX 의 MIDI OUT 단자에 실제 MIDI 기계를 꽂는다".
 //!
 //! 단자에 꽂힌 기계 목록(최대 [`MIDI_DEV_MAX`])이 있고, MSX 가 보낸 MIDI 바이트는 채널별로(기계마다 받는 채널 비트) 꽂힌 기계 모두에게 간다
@@ -59,7 +59,7 @@ pub struct DevClass {
 /// 9.0.23 `midi_dev_class`
 pub const DEV_CLASS: [DevClass; MDK_N as usize] = [
     DevClass { key: "NONE", name: "-", short_name: "-", soft: false, nopt: 0 },
-    DevClass { key: "MT32", name: "Roland MT-32 / CM-32L", short_name: "MT-32", soft: true, nopt: 2 },
+    DevClass { key: "MT32", name: "Roland MT-32 / CM-32L", short_name: "MT-32", soft: true, nopt: 3 },
     DevClass { key: "GM", name: "GM Sound Module", short_name: "GM", soft: true, nopt: 2 },
     DevClass { key: "USB", name: "USB MIDI Device", short_name: "USB", soft: false, nopt: 0 },
     DevClass { key: "FILE", name: "MIDI File Recorder (.mid)", short_name: "REC", soft: false, nopt: 0 },
@@ -76,7 +76,7 @@ pub fn class(kind: u8) -> &'static DevClass {
 pub struct MidiDev {
     /// `MDK_*` (`MDK_NONE` = 빈 자리)
     pub kind: u8,
-    /// 종류별 설정 (MT-32: 0 MT-32 1 CM-32L, GM: 0 SoundFont(없으면 FM) 1 FM, GS: 0 SC-55 실기 롬(없으면 FM) 1 GS SoundFont)
+    /// 종류별 설정 (MT-32: 0 MT-32 1 CM-32L 2 CM-64(CM-32L + CM-32P, 2026-12-28), GM: 0 SoundFont(없으면 FM) 1 FM, GS: 0 SC-55 실기 롬(없으면 FM) 1 GS SoundFont)
     pub opt: u8,
     /// 음량 0~100 (= 전면창 GAIN, 100 = 0 dB). 기기마다 크기 맞춤([`crate::level`] 표)을 한 뒤에 곱하므로, INI 에 저장된 값은 "맞춘 크기에서 몇 dB" 로 뜻이 그대로다 (2026-12-13)
     pub vol: u8,
@@ -389,6 +389,9 @@ pub struct MidiBus {
     /// 꺼 둔 MIDI OUT 단자 (비트 = `MDP_*`, 0 = 모두 켬): 꺼진 단자에서 온 바이트는 꽂힌 기계에 안 감.
     /// 단자 상태 읽기·곡 설정 기억(`sh`)은 그대로 이어서 — 다시 켜면 기계가 상태를 먼저 받음
     pub jack_off: u8,
+    /// 자리가 바뀐 칸 (비트 = 칸, 빼기·맞바꾸기) — `Msx::midi_apply` 가 그 칸의 음원을 비우고 곡 설정을 다시 보낸 뒤 0 으로
+    /// (2026-12-28: 전에는 옮겨 온 기계가 옛 주인의 울리던 음·음색을 물려받았음)
+    pub moved: u8,
     sh: Shadow,
 }
 
@@ -407,6 +410,7 @@ impl MidiBus {
             sysex: false,
             dat1: 0,
             jack_off: 0,
+            moved: 0,
             sh: Shadow::new(),
         }
     }
@@ -457,6 +461,9 @@ impl MidiBus {
         if i >= self.n {
             return;
         }
+        for k in i..self.n {
+            self.moved |= 1 << k;
+        }
         self.dev[i..self.n].rotate_left(1);
         self.n -= 1;
         self.dev[self.n] = MidiDev::new();
@@ -465,8 +472,9 @@ impl MidiBus {
 
     /// 두 자리를 바꾼다 (MIDI 탭의 순서 바꾸기 — 9.0.23 `fe_miditab.inc` 의 맞바꾸기)
     pub fn swap(&mut self, a: usize, b: usize) {
-        if a < self.n && b < self.n {
+        if a < self.n && b < self.n && a != b {
             self.dev.swap(a, b);
+            self.moved |= 1 << a | 1 << b;
         }
     }
 

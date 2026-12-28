@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-12
+// made in Kim.T.W. 수정일 : 2026-12-28
 //! 화면 위에 창을 겹쳐 그리는 바탕(S2a): 사각형·글자·창·목록 메뉴. 뒤 버퍼(`&mut [u32]`) 위에 직접 그린다 — 호스트에서 시험한다.
 //! 색은 `0x00RRGGBB` 로 쓰고 [`Canvas::px`] 가 화면의 화소 순서(RGB/BGR)로 바꾼다.
 
@@ -363,6 +363,8 @@ pub enum Key {
     Insert,
     /// Del (MIDI 전면창: 파일 연주 멈춤 — 그 밖의 창은 무시)
     Delete,
+    /// Home (MIDI 전면창: 음원 고르기 — 그 밖의 창은 무시)
+    Home,
 }
 
 impl Key {
@@ -385,6 +387,7 @@ impl Key {
             0x4B => Some(Key::PageUp),
             0x4E => Some(Key::PageDown),
             0x49 => Some(Key::Insert),
+            0x4A => Some(Key::Home),
             0x4C => Some(Key::Delete),
             _ => None,
         }
@@ -414,6 +417,7 @@ impl Ps2Keys {
             (_, 0x4B) => Some(Key::Left), // E0 4B = ←, 키패드 4 도
             (_, 0x4D) => Some(Key::Right),
             (true, 0x52) => Some(Key::Insert), // E0 52 = Ins
+            (true, 0x47) => Some(Key::Home),   // E0 47 = Home
             (true, 0x53) => Some(Key::Delete), // E0 53 = Del
             (_, 0x49) => Some(Key::PageUp),
             (_, 0x51) => Some(Key::PageDown),

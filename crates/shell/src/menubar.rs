@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-25
+// made in Kim.T.W. 수정일 : 2026-12-28
 //! 메뉴 막대(파일·실행·옵션·도구·도움말) — 9.0.23 `kernel/fe.c` 의 `m_file`·`m_run`·`m_options`·`m_tools`·`m_help`·`m_media`·`m_cart1~8`·`m_diska/b`·
 //! `m_tape`·`m_hd`·`m_prn`·`m_system`·특수 카트리지 메뉴(`sp_menu`, `msx_core::spcat` 표)의 구조와 키·마우스 조작.
 //!
@@ -1246,6 +1246,7 @@ impl MenuBar {
             | Key::PageDown
             | Key::Auto
             | Key::Insert
+            | Key::Home
             | Key::Delete => {}
         }
         Ev::None

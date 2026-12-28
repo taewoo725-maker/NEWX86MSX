@@ -4158,8 +4158,12 @@ impl<'a, O: IoObserver> Msx<'a, O> {
         let sc_ok = self.ext.synth.sc55.as_deref().is_some_and(|s| s.ready());
         // 마스터님 2026-12-11·12: turbo R GT 에는 내장 MIDI 음원이 없다 — MSX-MIDI 표준 인터페이스는 카트리지처럼 MIDI 창에서 기계를 꽂아야 소리가 난다 (9.0.23 의 GT 기본 음원 코드는 지움)
         let wait = self.ext.synth.midi_wait;
+        // 읽는 동안 기다리는 것은 아직 음원이 없는 기계만 — 이미 켜진 롬 음원·읽어 둔 SoundFont 는 다른 음원을 읽는 동안에도 그대로 소리 낸다
+        // (2026-12-28: 전에는 무엇을 읽든 롬·SoundFont 기계가 모두 무음이 되고 끝나면 초기화됐음)
+        let sf_ok = self.ext.synth.gm.as_deref().is_some_and(|g| g.sf2_presets(0) > 0 || g.sf2_presets(1) > 0);
         let Some(bus) = self.ext.synth.midibus.as_deref_mut() else { return };
         bus.jack_off = self.ext.synth.jack_off;
+        let moved = core::mem::take(&mut bus.moved); // 자리가 바뀐 칸: 음원을 비우고 곡 설정을 다시 보낸다
         let before = self.ext.synth.midi_dev_eng;
         let mut gm_before = [GmMode::Off; MIDI_DEV_MAX];
         let mut new = [MidiEngine::None; MIDI_DEV_MAX];
@@ -4170,7 +4174,9 @@ impl<'a, O: IoObserver> Msx<'a, O> {
             let (eng, gm_want) = match want {
                 GmMode::Off => (MidiEngine::None, GmMode::Off),
                 // 롬·SoundFont 를 읽는 동안은 소리 없이 대기 (읽기가 끝나면 껍데기가 `midi_wait` 를 끄고 다시 부름)
-                GmMode::Mt32 | GmMode::Sc55 | GmMode::Sf2 if wait => (MidiEngine::None, GmMode::Off),
+                GmMode::Mt32 if wait && !mt_ok => (MidiEngine::None, GmMode::Off),
+                GmMode::Sc55 if wait && !sc_ok => (MidiEngine::None, GmMode::Off),
+                GmMode::Sf2 if wait && !sf_ok => (MidiEngine::None, GmMode::Off),
                 GmMode::Mt32 if mt_ok && !mt_used => {
                     mt_used = true;
                     (MidiEngine::Mt32, GmMode::Off)
@@ -4185,6 +4191,9 @@ impl<'a, O: IoObserver> Msx<'a, O> {
             new[i] = eng;
             if let Some(g) = self.ext.synth.gm.as_deref_mut() {
                 gm_before[i] = g.mode(i);
+                if moved >> i & 1 != 0 {
+                    g.reset(i); // 옛 주인의 울리던 음·음색을 지움
+                }
                 let gs = d.is_some_and(|d| d.kind == MDK_GS);
                 // GS 기계 = 자기 SoundFont 칸(1, 없으면 칸 0), 리듬 파트 SysEx 받음
                 let slot = if gs && g.sf2_presets(1) > 0 { 1 } else { 0 };
@@ -4202,7 +4211,7 @@ impl<'a, O: IoObserver> Msx<'a, O> {
         self.ext.synth.midi_dev_eng = new;
         for (i, &e) in new.iter().enumerate() {
             let gm_now = self.ext.synth.gm.as_deref().map_or(GmMode::Off, |g| g.mode(i));
-            if e == MidiEngine::None || (e == before[i] && gm_now == gm_before[i]) {
+            if e == MidiEngine::None || (e == before[i] && gm_now == gm_before[i] && moved >> i & 1 == 0) {
                 continue;
             }
             if e == MidiEngine::Mt32
@@ -4213,6 +4222,7 @@ impl<'a, O: IoObserver> Msx<'a, O> {
             }
             let Some(bus) = self.ext.synth.midibus.as_deref_mut() else { return };
             let (mut gm, mut mt, mut sc) = (self.ext.synth.gm.as_deref_mut(), self.ext.synth.mt32.as_deref_mut(), self.ext.synth.sc55.as_deref_mut());
+            let mut cm = self.ext.synth.cm.as_deref_mut(); // CM-64: PCM 쪽(채널 11~16)도 같은 다시 보내기를 받는다 (2026-12-28)
             let (mut b, mut k) = ([0u8; 256], 0usize); // MT-32 흐름 해석기에는 모아서
             let lm = &mut self.ext.synth.lines;
             bus.replay(i, &mut |_, x| {
@@ -4232,6 +4242,9 @@ impl<'a, O: IoObserver> Msx<'a, O> {
                     }
                     b[k] = x;
                     k += 1;
+                    if let Some(c) = cm.as_deref_mut() {
+                        let _ = c.midi_in(x);
+                    }
                 }
                 MidiEngine::Sc55 => {
                     if let Some(s) = sc.as_deref_mut() {

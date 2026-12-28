@@ -524,9 +524,10 @@ impl InputDevs {
     }
 
     /// 입력 장치 창에 알려 줄 것
-    pub fn env(&self) -> shell::inputwin::Env {
+    pub fn env(&self) -> shell::inputwin::Env<'static> {
         shell::inputwin::Env {
             pad: [self.pad_label(0), self.pad_label(1)],
+            ..Default::default()
         }
     }
 

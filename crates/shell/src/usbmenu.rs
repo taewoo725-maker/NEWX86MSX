@@ -4323,6 +4323,8 @@ pub struct Persist {
     /// 루트에 저장한 뒤 [`settings::OLD_R_MARK`] 를 앞에 붙여 다시 쓸 예전 R 파일 글 (`old[..old_len]`, 0 = 할 일 없음)
     old: &'static mut [u8],
     old_len: usize,
+    /// 설정 파일 쓰기를 한 번이라도 걸었다 (창의 "저장" 포함) — 자동 저장이 "파일과 같음" 판단을 새로 하게 (2026-12-28)
+    pub wrote: bool,
     /// 있는 설정 파일을 못 읽었음 — 덮어쓰면 그 설정을 잃으므로 이번에는 저장하지 않음
     pub no_save: bool,
     /// 단축키 글 파일 글 (`shortcuts::FILE_TEXT_MAX`)
@@ -4411,6 +4413,7 @@ impl Persist {
             keep_len: 0,
             old,
             old_len: 0,
+            wrote: false,
             no_save: false,
             arc: crate::arcio::ArcSlot::new(),
             types: shell::typecache::Store::new(hal::place::zeroed_slice::<u8>(
@@ -4535,6 +4538,7 @@ impl Persist {
     ) -> Option<Result<(), SaveRes>> {
         const _: () = assert!(settings::FILE_SIZE <= CH);
         let n = self.make_text(s)?;
+        self.wrote = true;
         if !settings::pad_file(self.ini, n) {
             return None;
         }
@@ -4569,6 +4573,7 @@ impl Persist {
             return Some(SaveRes::Fail);
         }
         let n = self.make_text(s)?;
+        self.wrote = true;
         if !settings::pad_file(self.ini, n) {
             return None;
         }

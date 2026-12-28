@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-03
+// made in Kim.T.W. 수정일 : 2026-12-27
 //! 아이콘·배지용 PNG 해독 — 9.0.23 `kernel/png.c`(`png_load`·`png_rgba`·`png_has_alpha`)와 `fe.c` 의 `load_png_rgba` 를 그대로.
 //!
 //! 지원 범위도 C 와 같다:
@@ -211,6 +211,15 @@ impl Png<'_> {
     /// 투명도가 있는 그림인가 (9.0.23 `png_has_alpha`)
     pub fn has_alpha(&self) -> bool {
         self.has_alpha
+    }
+
+    /// 8비트 RGBA 그림의 `y` 번째 줄 (한 점에 4바이트). 다른 꼴의 그림이거나 줄이 없으면 `None` — 큰 그림을 빨리 옮길 때 쓴다.
+    pub fn row8(&self, y: u32) -> Option<&[u8]> {
+        if self.depth != 8 || self.ch != 4 || self.ctype == 3 || y >= self.h {
+            return None;
+        }
+        let a = y as usize * (self.stride as usize + 1) + 1;
+        self.raw.get(a..a + self.w as usize * 4)
     }
 
     /// (x, y) 점의 RGBA 0~255 (9.0.23 `png_rgba`)

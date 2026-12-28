@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-16
+// made in Kim.T.W. 수정일 : 2026-12-28
 //! 소프트웨어 MIDI 음원(MT-32/CM-32L·SC-55 롬, SoundFont)을 읽어 켜는 일을 **여러 프레임에 나눠** 하는 진행자.
 //!
 //! 예전에는 실행 중에 롬을 새로 읽으면(MIDI 탭에서 기계를 꽂을 때 등) USB 에서 읽고 SC-55 롬 부팅·GS 리셋을 돌리는 몇 초 동안 에뮬레이션과 소리가 멈췄다.
@@ -118,6 +118,165 @@ impl Default for XvBoot {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// 일꾼에 한 번 맡기는 GS 롬 음원 켜기 단계 수 (한 단계 = 512 표본 렌더). SC-8850 은 한 단계가 MSX 코어 몫(3 ms)을 넘는다
+const GS_JOB: usize = 32;
+
+/// 일꾼 코어에서 SC-8850·SC-8820 켜기 단계를 [`GS_JOB`] 만큼 밟는 일 (2026-12-28: 전에는 약 7 초 동안 프레임마다 MSX 코어에서 한 단계씩 돌렸음).
+/// XV-3080 의 [`XvBoot`] 와 같은 길: 음원 객체를 쥐고 가 있다가 끝나면 읽기 진행자가 되찾는다
+pub struct GsBoot<T: 'static> {
+    s: Option<&'static mut T>,
+    b: Sc55Boot,
+    done: bool,
+}
+
+impl<T> GsBoot<T> {
+    pub fn new() -> Self {
+        Self { s: None, b: Sc55Boot::new(), done: false }
+    }
+}
+
+impl<T> Default for GsBoot<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: GsSynth + 'static> msx_core::msx::Job for GsBoot<T> {
+    fn run(&mut self) {
+        if let Some(s) = self.s.as_deref_mut() {
+            self.done = self.b.step(s, GS_JOB);
+        }
+    }
+}
+
+/// 일꾼 코어에서 MT-32/CM-32L 롬을 여는 일 (2026-12-28). 여는 일은 PCM 롬 전체의 지문 계산과 표본 풀기라 MSX 코어 몫(3 ms)을 넘는다.
+/// 음원 객체와 롬이 든 작업 자리를 쥐고 가 있다가 끝나면 읽기 진행자가 되찾는다
+pub struct MtOpen {
+    s: Option<&'static mut Synth>,
+    rom: Option<&'static mut [u8]>,
+    nc: usize,
+    np: usize,
+    res: Option<Result<(), msx_core::mt32::OpenError>>,
+}
+
+impl MtOpen {
+    pub const fn new() -> Self {
+        Self { s: None, rom: None, nc: 0, np: 0, res: None }
+    }
+}
+
+impl Default for MtOpen {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl msx_core::msx::Job for MtOpen {
+    fn run(&mut self) {
+        if let (Some(s), Some(r)) = (self.s.as_deref_mut(), self.rom.as_deref())
+            && r.len() >= CTRL_MAX
+        {
+            let (c, p) = r.split_at(CTRL_MAX);
+            if let (Some(c), Some(p)) = (c.get(..self.nc), p.get(..self.np)) {
+                self.res = Some(s.open(c, p));
+            }
+        }
+    }
+}
+
+/// 짝 도우미 길을 떼고 붙일 수 있는 음원 (일꾼에서 켜는 동안은 떼어 둔다)
+pub trait ParSet: GsSynth {
+    fn put_par(&mut self, par: Option<&'static (dyn msx_core::sc8850::par::ParRun + Sync)>);
+}
+impl ParSet for Sc8850Synth {
+    fn put_par(&mut self, par: Option<&'static (dyn msx_core::sc8850::par::ParRun + Sync)>) {
+        self.set_par(par);
+    }
+}
+impl ParSet for Sc8820Synth {
+    fn put_par(&mut self, par: Option<&'static (dyn msx_core::sc8850::par::ParRun + Sync)>) {
+        self.set_par(par);
+    }
+}
+
+/// 일꾼에 맡긴 켜기의 상태 (음원 종류마다 하나)
+#[derive(Default)]
+struct GsBg {
+    /// 맡겨 둔 판이 있다
+    on: bool,
+    /// 맡긴 때 (`Fork::clock`)
+    since: u64,
+    /// 켜는 동안 떼어 둔 짝 도우미 길 (다 켠 뒤 되돌림 — 일꾼 안에서 또 일꾼을 부르지 않게)
+    par: Option<&'static (dyn msx_core::sc8850::par::ParRun + Sync)>,
+}
+
+enum BgRes {
+    /// 다 켰다
+    Done,
+    /// 일꾼의 답을 기다린다
+    Wait,
+    /// 못 맡김 — 이 코어에서 이어 켠다
+    Local,
+    /// 일꾼이 판을 쥔 채 돌아오지 않음
+    Lost,
+}
+
+/// 맡겨 둔 판이 끝났으면 되찾고, 아직 덜 켰으면 다시 맡긴다. `b` 는 이 코어가 아는 진행 (되찾을 때 일꾼의 것으로 바뀜)
+fn gs_boot_bg<T: ParSet + 'static>(
+    obj: &mut Option<&'static mut T>,
+    job: &mut Option<&'static mut GsBoot<T>>,
+    bgs: &mut GsBg,
+    b: &mut Sc55Boot,
+    bg: Option<&dyn msx_core::msx::Fork>,
+) -> BgRes {
+    if bgs.on {
+        let Some(f) = bg else { return BgRes::Wait };
+        if !f.poll(BOOT_SLOT) {
+            let hz = f.clock_hz();
+            if hz > 0 && f.clock().saturating_sub(bgs.since) >= hz.saturating_mul(XV_JOB_WAIT_SECS) {
+                // 판(과 그 안의 음원)은 일꾼 몫으로 두고 손을 뗀다 — 다시 만지지 않으므로 안전, 메모리만 남음
+                *job = None;
+                bgs.on = false;
+                return BgRes::Lost;
+            }
+            return BgRes::Wait;
+        }
+        bgs.on = false;
+        // 그 사이 새로 읽은 음원이 있으면 옛것은 버린다
+        if obj.is_none()
+            && let Some(j) = job.as_deref_mut()
+        {
+            *obj = j.s.take();
+            *b = j.b;
+            if j.done {
+                if let Some(o) = obj.as_deref_mut() {
+                    o.put_par(bgs.par.take());
+                }
+                return BgRes::Done;
+            }
+        }
+    }
+    let (Some(f), Some(j)) = (bg.filter(|f| f.lanes() >= 2 && f.has_slot(BOOT_SLOT)), job.as_deref_mut()) else {
+        return BgRes::Local;
+    };
+    let Some(o) = obj.take() else { return BgRes::Local };
+    if let Some(p) = o.par() {
+        bgs.par = Some(p);
+    }
+    o.put_par(None);
+    (j.s, j.b, j.done) = (Some(o), *b, false);
+    if f.spawn(BOOT_SLOT, &mut *j) {
+        (bgs.on, bgs.since) = (true, f.clock());
+        return BgRes::Wait;
+    }
+    // 못 맡김 (칸이 막 찼음 등): 되찾아 이 코어에서
+    *obj = j.s.take();
+    if let Some(o) = obj.as_deref_mut() {
+        o.put_par(bgs.par.take());
+    }
+    BgRes::Local
 }
 
 impl msx_core::msx::Job for XvBoot {
@@ -278,6 +437,18 @@ pub trait Alloc {
     }
     /// XV-3080 을 일꾼에서 켜는 일 자리 (맡긴 동안 자리가 움직이지 않게 따로 잡음). 못 주는 길은 `None` — 그러면 이 코어에서 시간을 나눠 켠다
     fn xv_boot(&mut self) -> Option<&'static mut XvBoot> {
+        None
+    }
+    /// MT-32 롬을 일꾼에서 여는 일 자리. 못 주는 길은 `None` — 그러면 이 코어에서 연다
+    fn mt_open(&mut self) -> Option<&'static mut MtOpen> {
+        None
+    }
+    /// SC-8850 을 일꾼에서 켜는 일 자리. 못 주는 길은 `None` — 그러면 이 코어에서 시간을 나눠 켠다
+    fn p50_boot(&mut self) -> Option<&'static mut GsBoot<Sc8850Synth>> {
+        None
+    }
+    /// SC-8820 을 일꾼에서 켜는 일 자리
+    fn p20_boot(&mut self) -> Option<&'static mut GsBoot<Sc8820Synth>> {
         None
     }
     /// 새 SC-88 엔진 (꺼진 상태, 약 2 MiB). 못 주는 길은 `None` (시험용 기본)
@@ -490,6 +661,22 @@ pub struct MidiLoad {
     /// 일꾼에서 켜는 일 자리와 지금 맡겨 둔 판이 있나
     xv_job: Option<&'static mut XvBoot>,
     xv_job_on: bool,
+    /// 켜는 도중에 취소된 GS 롬 음원의 단계 (2026-12-28). 켜는 단계에서는 읽은 롬이 이미 음원(또는 일꾼 판)에 넘어가 있어,
+    /// 처음부터 다시 하면 롬 자리를 새로 잡고(돌려받지 못하는 메모리) XV-3080 은 일꾼에 간 판과 진행 셈이 어긋났다.
+    /// 같은 기종을 다시 읽게 되면 이 단계부터 이어 켠다. GS 기종 고르기가 바뀌면 버린다
+    held: Option<St>,
+    /// MT-32 롬을 일꾼에서 여는 일 자리 · 맡겨 둠(작업 자리 `scratch` 가 그 판에 가 있음) · 맡긴 때 · 되찾은 결과
+    mt_job: Option<&'static mut MtOpen>,
+    mt_job_on: bool,
+    mt_since: u64,
+    mt_res: Option<Result<(), msx_core::mt32::OpenError>>,
+    /// 일꾼이 결과 없이 돌려줬다 — 이번 한 번은 이 코어에서 연다 (끝없이 다시 맡기지 않게)
+    mt_skip: bool,
+    /// SC-8850·SC-8820 을 일꾼에서 켜는 일 자리와 그 상태
+    p50_job: Option<&'static mut GsBoot<Sc8850Synth>>,
+    p50_bg: GsBg,
+    p20_job: Option<&'static mut GsBoot<Sc8820Synth>>,
+    p20_bg: GsBg,
     /// 켜기 판을 일꾼에 맡긴 때 ([`msx_core::msx::Fork::clock`]) — 너무 오래 안 돌아오면 손을 뗌 (일꾼이 모두 묶인 PC 에서 40% 에 영영 서지 않게)
     xv_since: u64,
     /// 켜는 동안 빼 둔 짝 도우미 길 (켜는 일은 짝 없이 — 다른 음원이 쓰는 짝과 겹치지 않게. 다 켠 뒤 되돌림)
@@ -539,6 +726,10 @@ pub struct MidiLoad {
     /// 고른 MT-32/CM-32L 롬 파일 (`MidiSound\MT32` 안, 둘 다 비면 자동으로 찾음 — 9.0.23 `MtCtlRom`·`MtPcmRom`)
     mt_ctl: Name,
     mt_pcm: Name,
+    /// 롬을 자동으로 찾을 때 먼저 볼 묶음: 0 MT-32 · 1 CM-32L (기계 설정이 CM-32L·CM-64 일 때, 2026-12-28). 없으면 다른 쪽
+    mt_model: u8,
+    /// CM-32P 읽기를 끝까지 해 봤는데 안 됐나 (롬 없음·크기 틀림 — 구성을 바꿀 때마다 다시 찾지 않게)
+    cm_failed: bool,
     /// SC-55 롬 묶음 (9.0.23 `Sc55Set`: 0 자동(mkII 먼저) · 1 mkII 만 · 2 원판만 · 3 SC-88 만)
     sc55_set: u8,
     codes: [u8; 5],
@@ -619,10 +810,31 @@ impl MidiLoad {
         let changed = self.mt_ctl.as_str() != mt_ctl
             || self.mt_pcm.as_str() != mt_pcm
             || self.sc55_set != sc55_set;
+        if self.sc55_set != sc55_set {
+            self.held = None;
+        }
         self.mt_ctl.set(mt_ctl);
         self.mt_pcm.set(mt_pcm);
         self.sc55_set = sc55_set;
         changed
+    }
+
+    /// 자동으로 찾을 때 먼저 볼 MT-32 계열 묶음을 알린다 (0 MT-32 · 그 밖 CM-32L). 바뀌었으면 `true`
+    pub fn set_mt_model(&mut self, model: u8) -> bool {
+        let m = u8::from(model != 0);
+        let changed = self.mt_model != m;
+        self.mt_model = m;
+        changed
+    }
+
+    /// 자동으로 찾을 때 먼저 보는 묶음 (0 MT-32 · 1 CM-32L)
+    pub fn mt_model(&self) -> u8 {
+        self.mt_model
+    }
+
+    /// CM-32P 를 읽어 봤는데 안 됐나 (다시 읽지 않음)
+    pub fn cm_failed(&self) -> bool {
+        self.cm_failed
     }
 
     /// SoundFont 를 다시 읽게 한다 (다른 파일을 골랐을 때) — 읽어 둔 결과·"읽어 봤음" 을 잊는다. 이미 기계에 꽂힌 SoundFont 메모리는 그대로 남는다(되돌려 받을 길이 없음).
@@ -647,7 +859,9 @@ impl MidiLoad {
 
     /// 도는 일을 멈춘다 (읽던 것은 버리고, 잡은 메모리는 다음 일이 이어 씀)
     pub fn cancel(&mut self) {
-        self.st = None;
+        if let Some(st @ (St::Boot(_) | St::Boot88(_) | St::BootP88(_) | St::BootP20(_) | St::BootP50(_) | St::BootJv { .. } | St::BootXv { .. } | St::BootMv)) = self.st.take() {
+            self.held = Some(st);
+        }
     }
 
     /// 끝까지 한꺼번에 돌린다 (시작 때 — 아직 기계가 안 돌고 있음)
@@ -665,6 +879,37 @@ impl MidiLoad {
     /// [`MidiLoad::step`] 에 일꾼 길(`bg`)을 더한 것: 오래 걸리는 켜기(XV-3080 약 16 초 어치)를 일꾼 코어 칸 [`BOOT_SLOT`] 에 맡기고 기다리지 않는다.
     /// `bg` 가 없거나 일꾼·칸이 없으면 예전처럼 이 코어에서 `more` 만큼씩
     pub fn step_with(&mut self, cx: &mut Cx<'_>, more: &mut dyn FnMut() -> bool, bg: Option<&dyn msx_core::msx::Fork>) -> bool {
+        // 일꾼에 맡긴 MT-32 열기가 있으면 먼저 거둔다 (작업 자리가 그 판에 가 있음). 아직이면 이번 걸음은 쉰다
+        if self.mt_job_on {
+            let done = bg.is_some_and(|f| f.poll(BOOT_SLOT));
+            let lost = !done && bg.is_some_and(|f| f.clock_hz() > 0 && f.clock().saturating_sub(self.mt_since) >= f.clock_hz().saturating_mul(XV_JOB_WAIT_SECS));
+            if done {
+                self.mt_job_on = false;
+                if let Some(j) = self.mt_job.as_deref_mut() {
+                    self.scratch = j.rom.take();
+                    let (obj, res) = (j.s.take(), j.res.take());
+                    // 그 사이 취소되지 않았으면(아직 그 단계) 결과를 쓰고, 아니면 연 것을 닫아 둔다
+                    if matches!(self.st, Some(St::Mt { ph: 4, .. })) && self.mt_obj.is_none() {
+                        self.mt_skip = res.is_none();
+                        (self.mt_obj, self.mt_res) = (obj, res);
+                    } else if let Some(o) = obj {
+                        o.close();
+                        if self.mt_obj.is_none() {
+                            self.mt_obj = Some(o);
+                        }
+                    }
+                }
+            } else if lost {
+                // 판(음원·작업 자리)은 일꾼 몫으로 두고 손을 뗀다 — 다시 만지지 않으므로 안전, 메모리만 남음
+                (cx.say)(format_args!("MIDI: MT-32 open did not come back from the worker - MT-32 left out\n"));
+                (self.mt_job, self.mt_job_on) = (None, false);
+                if matches!(self.st, Some(St::Mt { .. })) {
+                    self.st = Some(self.rom_failed());
+                }
+            } else {
+                return !self.active();
+            }
+        }
         if self.scratch.is_none() && self.active() {
             self.scratch = cx.al.bytes(MIDI_SCRATCH);
             if self.scratch.is_none() {
@@ -677,6 +922,8 @@ impl MidiLoad {
             self.st = Some(match st {
                 St::Idle => break,
                 St::Pick => self.pick(),
+                // 롬을 다 읽었다: 여는 일은 일꾼에 맡긴다 (못 맡기면 아래 `mt` 가 이 코어에서)
+                St::Mt { ph: 4, fr, nc, .. } if self.mt_res.is_none() && self.mt_spawn(cx, &mut sc, nc, fr.size, bg) => break,
                 St::Mt {
                     set,
                     ph,
@@ -711,9 +958,9 @@ impl MidiLoad {
                     Some(s) => self.p50(cx, s, idx, ph, fr, more),
                     None => St::Idle,
                 },
-                St::BootP50(b) => self.boot_p50(b, more),
+                St::BootP50(b) => self.boot_p50(cx, b, more, bg),
                 St::P20 { idx, ph, fr } => self.p20(cx, idx, ph, fr, more),
-                St::BootP20(b) => self.boot_p20(b, more),
+                St::BootP20(b) => self.boot_p20(cx, b, more, bg),
                 St::V55Reset { pos } => self.v55_reset(pos, more),
                 St::V55 { idx, ph, fr } => match sc.as_deref_mut() {
                     Some(s) => self.v55(cx, s, idx, ph, fr, more),
@@ -736,7 +983,9 @@ impl MidiLoad {
                 self.st = None;
             }
             // 일꾼의 답을 기다리는 중이면 남은 시간 몫을 헛돌지 않고 다음 프레임에 다시 본다 (CLAUDE.md 1번)
-            let waiting = self.xv_job_on && matches!(self.st, Some(St::BootXv { .. }));
+            let waiting = (self.xv_job_on && matches!(self.st, Some(St::BootXv { .. })))
+                || (self.p50_bg.on && matches!(self.st, Some(St::BootP50(_))))
+                || (self.p20_bg.on && matches!(self.st, Some(St::BootP20(_))));
             if waiting || !more() {
                 break;
             }
@@ -838,12 +1087,18 @@ impl MidiLoad {
             match c {
                 3 if self.mt32.is_none() => {
                     return St::Mt {
-                        set: if self.mt_ctl.n > 0 { MT_PICKED } else { 0 },
+                        set: if self.mt_ctl.n > 0 { MT_PICKED } else { self.mt_model },
                         ph: 0,
                         ctrl: 0,
                         fr: Fr::default(),
                         nc: 0,
                     };
+                }
+                // 켜다가 취소된 같은 기종이 있으면 롬을 다시 읽지 않고 거기서 이어 켠다
+                4 if self.held.is_some() => {
+                    if let Some(st) = self.held.take() {
+                        return st;
+                    }
                 }
                 // 9.0.23 `sc55_load`: `Sc55Set` 2 = 원판만, 그 밖은 mkII 부터
                 // `Sc55Set` 3 = SC-88 만 (SC-55 롬은 보지 않음)
@@ -953,6 +1208,8 @@ impl MidiLoad {
             ("MT-32", &MT32_CTRL[..], "MT32_PCM.ROM"),
             ("CM-32L", &CM32L_CTRL[..], "CM32L_PCM.ROM"),
         ];
+        // 자동: 기계 설정의 묶음 먼저(`mt_model`), 없으면 다른 쪽, 그것도 없으면 끝(2)
+        let first = self.mt_model.min(1);
         // 고른 롬 파일(MIDI 탭 롬 풀다운)이 먼저, 안 되면 이름으로 자동으로 찾음 (9.0.23 `mt_ctl_name`·`mt_pcm_name`)
         let sel = if set == MT_PICKED {
             Some(("MT-32/CM-32L", &picked[..], pick_pcm.as_str()))
@@ -966,7 +1223,13 @@ impl MidiLoad {
             return self.rom_failed();
         };
         let next_set = St::Mt {
-            set: if set == MT_PICKED { 0 } else { set + 1 },
+            set: if set == MT_PICKED {
+                first
+            } else if set == first {
+                1 - first
+            } else {
+                2
+            },
             ph: 0,
             ctrl: 0,
             fr: Fr::default(),
@@ -1052,7 +1315,11 @@ impl MidiLoad {
                     (cx.say)(format_args!("MIDI: cannot allocate the MT-32 memory\n"));
                     return self.rom_failed();
                 };
-                match obj.open(&c[..nc], &p[..fr.size]) {
+                let opened = match self.mt_res.take() {
+                    Some(r) => r, // 일꾼이 열어 둠
+                    None => obj.open(&c[..nc], &p[..fr.size]),
+                };
+                match opened {
                     Ok(()) => {
                         let name = obj.control_rom_name();
                         (cx.say)(format_args!("MIDI: {label} ROM {name} loaded\n"));
@@ -1074,15 +1341,36 @@ impl MidiLoad {
         }
     }
 
-    /// MT-32 를 내놓고 다음 일로. CM-64: 이어서 CM-32P 롬도 읽는다 (롬이 없으면 조용히 건너뜀 — MT-32 만 남음)
+    /// MT-32 롬 열기를 일꾼에 맡긴다 (음원 객체와 작업 자리를 판에 넘김). 맡겼으면 `true` — 다음 걸음 머리에서 거둔다
+    fn mt_spawn(&mut self, cx: &mut Cx<'_>, sc: &mut Option<&'static mut [u8]>, nc: usize, np: usize, bg: Option<&dyn msx_core::msx::Fork>) -> bool {
+        if core::mem::take(&mut self.mt_skip) {
+            return false;
+        }
+        let Some(f) = bg.filter(|f| f.lanes() >= 2 && f.has_slot(BOOT_SLOT)) else { return false };
+        if self.mt_job.is_none() {
+            self.mt_job = cx.al.mt_open();
+        }
+        if self.mt_obj.is_none() {
+            self.mt_obj = cx.al.mt32();
+        }
+        let Some(j) = self.mt_job.as_deref_mut() else { return false };
+        if self.mt_obj.is_none() || sc.is_none() {
+            return false;
+        }
+        (j.s, j.rom, j.nc, j.np, j.res) = (self.mt_obj.take(), sc.take(), nc, np, None);
+        if f.spawn(BOOT_SLOT, &mut *j) {
+            (self.mt_job_on, self.mt_since) = (true, f.clock());
+            return true;
+        }
+        (self.mt_obj, *sc) = (j.s.take(), j.rom.take());
+        false
+    }
+
+    /// MT-32 를 내놓고 다음 일로. CM-32P 는 CM-64 로 고른 기계가 있을 때만 따로(코드 6) 읽는다 (2026-12-28 — 전에는 여기서 늘 이어 읽었음)
     fn mt_done(&mut self) -> St {
         self.la_obj = None;
         self.mt32 = self.mt_obj.take();
-        if self.cm32p.is_none() {
-            St::Cm { idx: 0, ph: 0, fr: Fr::default() }
-        } else {
-            St::Pick
-        }
+        St::Pick
     }
 
     /// 실기 보드 준비: `ph` 5 리버브 롬 읽기 · 6 보드에 올리기 · 7 펌웨어 부팅 (나눠서). 안 되면 예전 방식(Munt)
@@ -1158,11 +1446,15 @@ impl MidiLoad {
             (cx.say)(format_args!("MIDI: CM-32P ROMs loaded (CM-64 = MT-32 + CM-32P)\n"));
             return St::Pick;
         };
+        self.cm_failed = true; // 아래 어느 걸음에서든 그만두면 "안 됨" — 다 읽으면 위에서 내놓음 (이어 가는 걸음은 아래에서 다시 끔)
         let path = path2("\\MidiSound\\MT32\\", name);
         let want = if i == 0 { PROGRAM_SIZE } else { WAVE_SIZE };
         if ph == 0 {
             return match cx.src.size(&path) {
-                Some(sz) if sz == want => St::Cm { idx, ph: 1, fr: Fr::new(sz) },
+                Some(sz) if sz == want => {
+                    self.cm_failed = false;
+                    St::Cm { idx, ph: 1, fr: Fr::new(sz) }
+                }
                 found => {
                     if i > 0 || found.is_some() {
                         (cx.say)(format_args!("MIDI: CM-32P ROM {name} missing or wrong size - CM-32P left out\n"));
@@ -1177,7 +1469,10 @@ impl MidiLoad {
                 (cx.say)(format_args!("MIDI: cannot read CM-32P ROM {name} - CM-32P left out\n"));
                 St::Pick
             }
-            Ok(false) => St::Cm { idx, ph, fr },
+            Ok(false) => {
+                self.cm_failed = false;
+                St::Cm { idx, ph, fr }
+            }
             Ok(true) => {
                 let data = &scratch[..want];
                 if i == 0 {
@@ -1205,6 +1500,7 @@ impl MidiLoad {
                         return St::Pick;
                     }
                 }
+                self.cm_failed = false;
                 St::Cm { idx: idx + 1, ph: 0, fr: Fr::default() }
             }
         }
@@ -1814,7 +2110,22 @@ impl MidiLoad {
     }
 
     /// SC-8820 부팅·GS 리셋 처리를 시간이 허락하는 만큼 (적어도 한 덩이)
-    fn boot_p20(&mut self, mut b: Sc55Boot, more: &mut dyn FnMut() -> bool) -> St {
+    fn boot_p20(&mut self, cx: &mut Cx<'_>, mut b: Sc55Boot, more: &mut dyn FnMut() -> bool, bg: Option<&dyn msx_core::msx::Fork>) -> St {
+        if self.p20_job.is_none() && bg.is_some() {
+            self.p20_job = cx.al.p20_boot();
+        }
+        match gs_boot_bg(&mut self.p20_obj, &mut self.p20_job, &mut self.p20_bg, &mut b, bg) {
+            BgRes::Done => {
+                self.sc8820 = self.p20_obj.take();
+                return St::Pick;
+            }
+            BgRes::Wait => return St::BootP20(b),
+            BgRes::Lost => {
+                (cx.say)(format_args!("MIDI: SC-8820 boot did not come back from the worker - SC-8820 left out\n"));
+                return self.rom_failed();
+            }
+            BgRes::Local => {}
+        }
         let Some(obj) = self.p20_obj.as_deref_mut() else {
             return St::Idle;
         };
@@ -1906,7 +2217,22 @@ impl MidiLoad {
     }
 
     /// SC-8850 부팅·GS 리셋 처리를 시간이 허락하는 만큼 (적어도 한 덩이)
-    fn boot_p50(&mut self, mut b: Sc55Boot, more: &mut dyn FnMut() -> bool) -> St {
+    fn boot_p50(&mut self, cx: &mut Cx<'_>, mut b: Sc55Boot, more: &mut dyn FnMut() -> bool, bg: Option<&dyn msx_core::msx::Fork>) -> St {
+        if self.p50_job.is_none() && bg.is_some() {
+            self.p50_job = cx.al.p50_boot();
+        }
+        match gs_boot_bg(&mut self.p50_obj, &mut self.p50_job, &mut self.p50_bg, &mut b, bg) {
+            BgRes::Done => {
+                self.sc8850 = self.p50_obj.take();
+                return St::Pick;
+            }
+            BgRes::Wait => return St::BootP50(b),
+            BgRes::Lost => {
+                (cx.say)(format_args!("MIDI: SC-8850 boot did not come back from the worker - SC-8850 left out\n"));
+                return self.rom_failed();
+            }
+            BgRes::Local => {}
+        }
         let Some(obj) = self.p50_obj.as_deref_mut() else {
             return St::Idle;
         };

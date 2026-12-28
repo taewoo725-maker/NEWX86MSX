@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-23
+// made in Kim.T.W. 수정일 : 2026-12-27
 //! UEFI 경계 — 펌웨어 표·콘솔·대기·MP Services. 모든 공개 함수는 [`BspToken`]을 요구한다(메인 코어 전용).
 //!
 //! 구조체는 필요한 칸까지만 UEFI 규격 순서대로 정의한다.
@@ -460,6 +460,39 @@ pub fn timer_start(t: &BspToken, period_ms: u64, notify: TimerNotify) -> bool {
         set(ev, 1, period_ms * 10_000) == SUCCESS // TimerPeriodic = 1, 100 ns 단위
     }
 }
+/// [`timer_start_stoppable`] 로 건 주기 타이머 (펌웨어 이벤트 손잡이)
+pub struct TimerHandle(usize);
+
+/// [`timer_start`] 와 같되 나중에 [`timer_stop`] 으로 끌 수 있다 (부팅 타이틀처럼 잠깐만 도는 것).
+pub fn timer_start_stoppable(t: &BspToken, period_ms: u64, notify: TimerNotify) -> Option<TimerHandle> {
+    // SAFETY: CreateEvent(7)·SetTimer(8)·CloseEvent(11) 함수 모양은 규격대로. 종류 = EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK = 8.
+    unsafe {
+        let ce: extern "efiapi" fn(u32, usize, TimerNotify, *const c_void, *mut *mut c_void) -> Status = core::mem::transmute(bs_fn(t, 7));
+        let set: extern "efiapi" fn(*mut c_void, u32, u64) -> Status = core::mem::transmute(bs_fn(t, 8));
+        let close: extern "efiapi" fn(*mut c_void) -> Status = core::mem::transmute(bs_fn(t, 11));
+        let mut ev: *mut c_void = core::ptr::null_mut();
+        if ce(0x8000_0200, 8, notify, core::ptr::null(), &mut ev) != SUCCESS || ev.is_null() {
+            return None;
+        }
+        if set(ev, 1, period_ms * 10_000) != SUCCESS {
+            close(ev);
+            return None;
+        }
+        Some(TimerHandle(ev as usize))
+    }
+}
+
+/// [`timer_start_stoppable`] 로 건 타이머를 끄고 없앤다. 돌아온 뒤에는 알림 함수가 다시 불리지 않는다.
+pub fn timer_stop(t: &BspToken, h: TimerHandle) {
+    // SAFETY: SetTimer(8, TimerCancel = 0)·CloseEvent(11) 함수 모양은 규격대로. 손잡이는 위에서 만든 것이고 여기서 한 번만 닫는다(값으로 받아 없앰).
+    unsafe {
+        let set: extern "efiapi" fn(*mut c_void, u32, u64) -> Status = core::mem::transmute(bs_fn(t, 8));
+        let close: extern "efiapi" fn(*mut c_void) -> Status = core::mem::transmute(bs_fn(t, 11));
+        let ev = h.0 as *mut c_void;
+        set(ev, 0, 0);
+        close(ev);
+    }
+}
 /// 펌웨어 파일 시스템 볼륨 여러 개(목록·범위 읽기) — USB 고르기 펌웨어 길.
 #[path = "uefi_sfs.rs"]
 pub mod sfs;
@@ -787,6 +820,37 @@ pub fn smbios_structs(t: &BspToken) -> Option<&'static [u8]> {
         let addr = rd32(e.add(0x18)) as usize;
         (addr != 0 && len > 0).then(|| core::slice::from_raw_parts(addr as *const u8, len))
     }
+}
+
+/// `slot` 마다 한 번만 잡아 프로그램 끝까지 두는 큰 자리. 다시 부르면 같은 자리를 준다 (기종을 바꿔 앱을 새로 만들 때 또 잡지 않으려고).
+/// 부르는 쪽 약속: 앞서 이 `slot` 으로 받은 조각을 더는 쓰지 않을 때만 다시 부른다 (메인 코어, 앱을 새로 만드는 때).
+pub fn alloc_pages_keep(t: &BspToken, slot: &core::sync::atomic::AtomicUsize, bytes: usize) -> Option<&'static mut [u8]> {
+    use core::sync::atomic::Ordering::Relaxed;
+    if slot.load(Relaxed) == 0 {
+        slot.store(alloc_pages(t, bytes, false)?.as_mut_ptr() as usize, Relaxed);
+    }
+    // SAFETY: `slot` 의 주소는 바로 위에서 `alloc_pages` 가 준 `bytes` 바이트 이상의 자리(쪽 단위, 돌려주지 않음)다. `BspToken` 이 있으니
+    // 메인 코어이고, 앞서 준 조각은 부르는 쪽이 더 쓰지 않는다는 약속(위 설명)으로 겹쳐 쓰이지 않는다.
+    Some(unsafe { core::slice::from_raw_parts_mut(slot.load(Relaxed) as *mut u8, bytes) })
+}
+
+/// [`alloc_pages`]·[`alloc_u32`] 로 받은 메모리를 펌웨어에 돌려준다 (잠깐만 쓰는 큰 자리 — 부팅 타이틀).
+/// 받은 조각을 통째로(처음부터) 넘겨야 한다. 값으로 받아 없애므로 돌려준 뒤에는 쓸 길이 없다. 쪽 경계에서 시작하지 않으면 아무것도 안 하고 `false`.
+pub fn free_pages(t: &BspToken, mem: &'static mut [u8]) -> bool {
+    let (addr, pages) = (mem.as_mut_ptr() as usize, mem.len().div_ceil(4096));
+    if addr == 0 || addr % 4096 != 0 || pages == 0 {
+        return false;
+    }
+    // SAFETY: FreePages(3) 함수 모양은 규격대로. `mem` 은 AllocatePages 가 준 영역의 처음부터이고(위 약속), 유일한 빌림을 값으로 받아 여기서 끝낸다.
+    let f: extern "efiapi" fn(u64, usize) -> Status = unsafe { core::mem::transmute(bs_fn(t, 3)) };
+    f(addr as u64, pages) == SUCCESS
+}
+
+/// [`free_pages`] 의 32비트 판.
+pub fn free_u32(t: &BspToken, mem: &'static mut [u32]) -> bool {
+    let n = mem.len() * 4;
+    // SAFETY: 같은 메모리를 바이트로 다시 본다 — 유일한 빌림을 값으로 받았으므로 겹치는 빌림이 없다.
+    free_pages(t, unsafe { core::slice::from_raw_parts_mut(mem.as_mut_ptr().cast::<u8>(), n) })
 }
 
 /// [`alloc_pages`] 의 32비트 판 (화면 뒷버퍼 — 화소 `n` 개).

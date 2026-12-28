@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-22
+// made in Kim.T.W. 수정일 : 2026-12-28
 // 만든 파일 — rust/tools/lang/mklang.py 가 tools/lang/strings.txt 와 9.0.23 kernel/lang.h·lang2.h 로 만든다. 고치지 말 것.
 // 칸 차례 = 9.0.23 언어 번호 (0 한국어 · 1 영어 · 2 일본어 · 3 독 · 4 프 · 5 스페인 · 6 스웨덴 · 7 러 · 8 포르투갈(브) · 9 에스토니아), 빈 칸 = 영어로.
 
@@ -99,6 +99,12 @@ pub enum S {
     HelpKeys,
     InputSet,
     InputHelp,
+    InHelpJoy,
+    InNoteSens,
+    InNoteUse,
+    InNotePort,
+    InNoteInvx,
+    InNoteInvy,
     InTestMouse,
     InTestJoy,
     InMoving,
@@ -1019,9 +1025,11 @@ pub enum S {
     HtState,
     HtShortcuts,  // 9.0.23 S_HT_SHORTCUTS
     HtTrouble,  // 9.0.23 S_HT_TROUBLE
+    MidiPickBusy,
+    MidiOneGs,
 }
 
-pub const N: usize = 1008;
+pub const N: usize = 1016;
 
 pub static TAB: [[&str; LANGS]; N] = [
     ["계속", "Resume", "続ける", "", "", "", "", "", "", ""],
@@ -1111,7 +1119,13 @@ pub static TAB: [[&str; LANGS]; N] = [
     ["도움말", "Help", "ヘルプ", "", "", "", "", "", "", ""],
     ["Up/Down 주제, Left/Right 넘기기, Esc 닫기", "Up/Down topic, Left/Right page, Esc close", "Up/Down 項目、Left/Right ページ、Esc 閉じる", "", "", "", "", "", "", ""],
     ["입력 장치", "Input devices", "入力デバイス", "", "", "", "", "", "", ""],
-    ["Tab 탭 바꾸기, Up/Down 고르기, Left/Right 바꾸기, Esc 닫기", "Tab switch, Up/Down move, Left/Right change, Esc close", "Tab 切替、Up/Down 移動、Left/Right 変更、Esc 閉じる", "", "", "", "", "", "", ""],
+    ["Tab 탭, Up/Down 줄, Left/Right 값 바꾸기, Enter 켜기/끄기, Esc 닫기", "Tab tab, Up/Down row, Left/Right change, Enter on/off, Esc close", "Tab タブ、Up/Down 行、Left/Right 変更、Enter オン/オフ、Esc 閉じる", "", "", "", "", "", "", ""],
+    ["Tab 탭, Up/Down 줄, Left/Right 연결 바꾸기, Enter 키 바꾸기, Esc 닫기", "Tab tab, Up/Down row, Left/Right connection, Enter change key, Esc close", "Tab タブ、Up/Down 行、Left/Right 接続、Enter キー変更、Esc 閉じる", "", "", "", "", "", "", ""],
+    ["마우스가 움직이는 빠르기", "How fast the mouse moves", "マウスの動く速さ", "", "", "", "", "", "", ""],
+    ["MSX 에 마우스를 연결", "Connect a mouse to the MSX", "MSX にマウスをつなぐ", "", "", "", "", "", "", ""],
+    ["마우스를 꽂을 포트", "Port the mouse is plugged into", "マウスをつなぐポート", "", "", "", "", "", "", ""],
+    ["좌우를 뒤집음", "Flip left and right", "左右を逆にする", "", "", "", "", "", "", ""],
+    ["위아래를 뒤집음", "Flip up and down", "上下を逆にする", "", "", "", "", "", "", ""],
     ["시험 - 마우스나 터치패드를 움직여 보세요", "Test - move the mouse or touchpad", "テスト - マウスかタッチパッドを動かしてください", "", "", "", "", "", "", ""],
     ["시험 - 조이스틱의 방향과 단추를 눌러 보세요", "Test - press the joystick directions and buttons", "テスト - ジョイスティックのレバーとボタンを押してください", "", "", "", "", "", "", ""],
     ["지금 움직이는 것: {}", "Moving now: {}", "動いている機器: {}", "", "", "", "", "", "", ""],
@@ -2032,6 +2046,8 @@ pub static TAB: [[&str; LANGS]; N] = [
     ["상태 저장", "Saving states", "状態の保存", "", "", "", "", "", "", ""],
     ["단축키", "Shortcuts", "ショートカット", "", "", "", "", "", "", ""],
     ["문제가 생기면", "Troubleshooting", "困ったときは", "", "", "", "", "", "", ""],
+    ["MSX 가 MIDI 를 연주하는 중에는 음원을 바꿀 수 없습니다", "The sound module cannot be changed while the MSX is playing MIDI", "MSXがMIDIを演奏中は音源を変更できません", "", "", "", "", "", "", ""],
+    ["GS 롬 음원은 한 대만 꽂을 수 있습니다 (둘째는 GS SoundFont 로)", "Only one GS ROM module can be plugged (use GS SoundFont for a second one)", "GS ROM音源は1台だけです (2台目はGS SoundFontで)", "", "", "", "", "", "", ""],
 ];
 
 /// 도움말 주제 수·이름·본문 [한국어, 영어] (tools/lang/help.txt — 9.0.23 help.h 꼴: "# " 소제목, "- " 글머리, [키])

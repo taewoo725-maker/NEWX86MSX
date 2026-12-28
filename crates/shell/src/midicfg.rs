@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-12
+// made in Kim.T.W. 수정일 : 2026-12-28
 //! MIDI 기계 설정과 프레임마다의 바깥 기계 출력 (E-18) — 9.0.23 `kernel/fe.c` 의 INI `MidiDev`·`MidiOutMode`, `midi_bus_from_ui`·`midi_ui_from_bus`,
 //! `kernel/fe_prn.inc` 의 `midi_frame`(USB MIDI 장치로 보내기·`.mid` 녹음기). 기계 틀 자체는 `msx_core::mididev`.
 //!
@@ -172,10 +172,18 @@ impl MidiCfg {
     }
 
     /// 꽂힌 기계마다 지금 설정을 그 기종의 기록으로 (설정을 바꿀 때마다 — [`MidiCfg::store`])
-    fn remember(&mut self, bus: &MidiBus, sc55_set: u8) {
-        for d in bus.devs() {
-            let (_, _, set) = model_of(d.kind, d.opt, sc55_set);
-            self.put_model(ModelRec { set, c: DevCfg { kind: d.kind, opt: d.opt, rx_mask: d.rx_mask, vol: d.vol, pan: d.pan, mute: d.mute, port: d.port } });
+    /// 같은 기종이 두 대면 방금 값이 바뀐 기계(`old` = 바로 앞 설정 줄과 다른 것)를 나중에 적어 그 값이 남게 한다
+    /// (2026-12-28: 전에는 늘 뒤 기계가 이겨, 앞 기계 음량을 바꿔도 뺐다 꽂으면 뒤 기계의 옛 값이 됐음)
+    fn remember(&mut self, bus: &MidiBus, sc55_set: u8, old: &DevList) {
+        for pass in [false, true] {
+            for (i, d) in bus.devs().iter().enumerate() {
+                let c = DevCfg { kind: d.kind, opt: d.opt, rx_mask: d.rx_mask, vol: d.vol, pan: d.pan, mute: d.mute, port: d.port };
+                if (old.items().get(i) != Some(&c)) != pass {
+                    continue;
+                }
+                let (_, _, set) = model_of(d.kind, d.opt, sc55_set);
+                self.put_model(ModelRec { set, c });
+            }
         }
     }
 
@@ -226,8 +234,9 @@ impl MidiCfg {
 
     /// 지금 꽂힌 기계를 저장 줄로 (9.0.23: `MidiDev` 줄 + 예전 판이 읽을 `MidiOutMode` — `midi_ui_from_bus`)
     pub fn store(&mut self, bus: &MidiBus, sc55_set: u8) {
+        let old = self.devs;
         self.devs = bus.to_cfg();
-        self.remember(bus, sc55_set);
+        self.remember(bus, sc55_set, &old);
         self.out_mode = Some(match bus.devs().first().map(|d| d.kind) {
             None => 0,
             Some(MDK_USB) => 2,
@@ -277,6 +286,11 @@ impl MidiCfg {
         self.out_mode = Some(if synth == 0 { 0 } else { 1 });
     }
 
+    /// 첫 MT-32 계열 기계가 자동으로 찾을 때 먼저 볼 롬 묶음 (0 MT-32 · 1 CM-32L — 기계 설정이 CM-32L·CM-64 일 때)
+    pub fn mt_model(&self) -> u8 {
+        self.devs.items().iter().find(|d| d.kind == MDK_MT32).map_or(0, |d| u8::from(d.opt != 0))
+    }
+
     /// 부팅 때 읽어야 할 롬·SoundFont — 껍데기 `fetch_midi` 의 방식 번호(2 SoundFont · 3 MT-32 · 4 SC-55 · 5 GS 기계의 SoundFont, 0 = 없음).
     /// GS 기계가 SoundFont 방식이면 GM 쪽(2)과 GS 쪽(5)을 함께 읽는다 (GS 쪽 이름이 비었거나 GM 쪽과 같으면 읽기 진행자가 5 를 건너뜀 — 9.0.23 `gs_slot`)
     pub fn rom_codes(&self, synth: u8) -> [u8; 5] {
@@ -284,11 +298,13 @@ impl MidiCfg {
         let mut add = |k: u8, o: u8| {
             let mut put = |code: u8| c[usize::from(code - 2)] = code;
             match (k, o) {
-                // 6 = CM-32P 롬(`MidiSound\MT32` 에 네 개가 다 있을 때만 읽혀 CM-64 가 됨, 하나라도 없으면 건너뜀)
-                (MDK_MT32, _) => {
+                // 6 = CM-32P 롬: CM-64 로 고른 기계(opt 2)일 때만 읽는다 (2026-12-28 — 전에는 롬 네 개가 있으면 늘 CM-64 가 됐음).
+                // 하나라도 없으면 건너뛰어 CM-32L 로 남는다
+                (MDK_MT32, 2) => {
                     put(3);
                     put(6);
                 }
+                (MDK_MT32, _) => put(3),
                 (MDK_GS, 0) => put(4),
                 (MDK_GS, _) => {
                     put(2);

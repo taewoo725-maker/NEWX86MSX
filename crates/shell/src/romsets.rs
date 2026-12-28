@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-13
+// made in Kim.T.W. 수정일 : 2026-12-28
 //! MIDI 탭 롬 · 음원 풀다운에 보여 줄 목록 만들기 — 9.0.23 `kernel/fe_romsets.inc`(MT-32/CM-32L 롬 묶음 찾기·SC-55 묶음 확인)와 `fe_miditab.inc` 의 `mt_dd_sel`(기계 종류별 풀다운).
 //!
 //! `MidiSound\MT32` 의 `.ROM` 파일을 내용(SHA-1)으로 알아봐 "MT-32 v1.07" 처럼 이름 붙이고, 같은 내용의 파일은 한 묶음으로 합친다. 소리 롬(PCM)은 크기로 짝 지운다
@@ -64,6 +64,151 @@ pub trait RomIo {
     fn has_in(&mut self, dir: &str, name: &str) -> bool;
     /// `MidiSound\SoundFont` 의 파일 이름들 (읽힌 차례)
     fn sf_files(&mut self, f: &mut dyn FnMut(&str));
+}
+
+/// 켤 때 한 번 물어 둔 롬 폴더의 답 (2026-12-28). 롬 고르기 목록을 열 때마다 USB 에 수십 번 묻느라 MSX 가 서던 것을 없앤다:
+/// MSX 가 돌기 전에 [`MemoRec`] 로 적어 두고, 창에서는 [`MemoPlay`] 가 그 답을 돌려준다 (적어 두지 않은 물음만 실제로 묻는다).
+/// 기록 꼴: `h` 열쇠 4 답 1 · `m` 크기 4 길이 1 이름 · `s` 길이 1 이름. 자리가 모자라면 `full` (그때는 쓰지 않음)
+pub struct RomMemo<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+    /// 자리가 모자라 다 적지 못했다
+    pub full: bool,
+    /// MT32 폴더·SoundFont 폴더 목록을 적어 두었다
+    lists: [bool; 2],
+}
+
+fn memo_key(dir: &str, name: &str) -> u32 {
+    dir.bytes().chain(core::iter::once(b'/')).chain(name.bytes()).fold(2_166_136_261u32, |h, b| (h ^ u32::from(b.to_ascii_lowercase())).wrapping_mul(16_777_619))
+}
+
+impl<'a> RomMemo<'a> {
+    pub fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, len: 0, full: false, lists: [false; 2] }
+    }
+    fn put(&mut self, tag: u8, num: u32, name: &str) {
+        let n = name.len().min(255);
+        let need = 1 + 4 + 1 + n;
+        let Some(d) = self.buf.get_mut(self.len..self.len + need) else {
+            self.full = true;
+            return;
+        };
+        d[0] = tag;
+        d[1..5].copy_from_slice(&num.to_le_bytes());
+        d[5] = n as u8;
+        d[6..].copy_from_slice(&name.as_bytes()[..n]);
+        self.len += need;
+    }
+    fn each(&self, tag: u8, f: &mut dyn FnMut(u32, &str) -> bool) {
+        let mut p = 0;
+        while p + 6 <= self.len {
+            let n = usize::from(self.buf[p + 5]);
+            let num = u32::from_le_bytes([self.buf[p + 1], self.buf[p + 2], self.buf[p + 3], self.buf[p + 4]]);
+            if self.buf[p] == tag
+                && let Ok(nm) = core::str::from_utf8(&self.buf[p + 6..p + 6 + n])
+                && f(num, nm)
+            {
+                return;
+            }
+            p += 6 + n;
+        }
+    }
+    fn has(&self, key: u32) -> Option<bool> {
+        let mut r = None;
+        self.each(b'h', &mut |k, v| {
+            if k == key {
+                r = Some(v == "1");
+            }
+            r.is_some()
+        });
+        r
+    }
+}
+
+/// 실제로 물으면서 답을 적어 둔다
+pub struct MemoRec<'m, 'a> {
+    pub io: &'m mut dyn RomIo,
+    pub memo: &'m mut RomMemo<'a>,
+}
+
+impl RomIo for MemoRec<'_, '_> {
+    fn mt32_files(&mut self, f: &mut dyn FnMut(&str, usize)) {
+        let first = !core::mem::replace(&mut self.memo.lists[0], true);
+        let memo = &mut *self.memo;
+        self.io.mt32_files(&mut |nm, sz| {
+            if first {
+                memo.put(b'm', sz as u32, nm);
+            }
+            f(nm, sz);
+        });
+    }
+    fn read_mt32(&mut self, name: &str, buf: &mut [u8]) -> Option<usize> {
+        self.io.read_mt32(name, buf)
+    }
+    fn sc55_has(&mut self, name: &str) -> bool {
+        let r = self.io.sc55_has(name);
+        self.memo.put(b'h', memo_key("SC55", name), if r { "1" } else { "0" });
+        r
+    }
+    fn has_in(&mut self, dir: &str, name: &str) -> bool {
+        let r = self.io.has_in(dir, name);
+        self.memo.put(b'h', memo_key(dir, name), if r { "1" } else { "0" });
+        r
+    }
+    fn sf_files(&mut self, f: &mut dyn FnMut(&str)) {
+        let first = !core::mem::replace(&mut self.memo.lists[1], true);
+        let memo = &mut *self.memo;
+        self.io.sf_files(&mut |nm| {
+            if first {
+                memo.put(b's', 0, nm);
+            }
+            f(nm);
+        });
+    }
+}
+
+/// 적어 둔 답을 돌려준다. 적어 두지 않은 물음만 `io` 로 실제로 묻는다
+pub struct MemoPlay<'m, 'a> {
+    pub io: &'m mut dyn RomIo,
+    pub memo: &'m RomMemo<'a>,
+}
+
+impl RomIo for MemoPlay<'_, '_> {
+    fn mt32_files(&mut self, f: &mut dyn FnMut(&str, usize)) {
+        if self.memo.lists[0] && !self.memo.full {
+            self.memo.each(b'm', &mut |sz, nm| {
+                f(nm, sz as usize);
+                false
+            });
+        } else {
+            self.io.mt32_files(f);
+        }
+    }
+    fn read_mt32(&mut self, name: &str, buf: &mut [u8]) -> Option<usize> {
+        self.io.read_mt32(name, buf)
+    }
+    fn sc55_has(&mut self, name: &str) -> bool {
+        match self.memo.has(memo_key("SC55", name)) {
+            Some(r) => r,
+            None => self.io.sc55_has(name),
+        }
+    }
+    fn has_in(&mut self, dir: &str, name: &str) -> bool {
+        match self.memo.has(memo_key(dir, name)) {
+            Some(r) => r,
+            None => self.io.has_in(dir, name),
+        }
+    }
+    fn sf_files(&mut self, f: &mut dyn FnMut(&str)) {
+        if self.memo.lists[1] && !self.memo.full {
+            self.memo.each(b's', &mut |_, nm| {
+                f(nm);
+                false
+            });
+        } else {
+            self.io.sf_files(f);
+        }
+    }
 }
 
 /// 못 고르는 이유
@@ -288,6 +433,17 @@ fn dim(t: &mut Txt<96>, name: &str) {
     let _ = t.write_str(name);
 }
 
+/// `MidiSound\MT32` 에 CM-32P 롬 네 개(CM-64 의 PCM 쪽)가 다 있나 — 폴더 목록 한 번으로 봄
+pub fn cm32p_have(io: &mut dyn RomIo) -> bool {
+    let mut seen = 0u8;
+    io.mt32_files(&mut |name, _| {
+        if let Some(i) = crate::midiload::CM32P_FILES.iter().position(|f| f.eq_ignore_ascii_case(name)) {
+            seen |= 1 << i;
+        }
+    });
+    seen == 0x0F
+}
+
 /// 기계 종류별 롬 · 음원 고르기 목록 (9.0.23 `mt_dd_sel`). `dev` = 기계 번호, `opt` = 기계의 종류별 설정,
 /// `sf` = 지금 고른 SoundFont 파일 이름, `(ctl, pcm)` = 고른 MT-32 롬 파일, `sc55_set` = SC-55 묶음(0 자동 · 1 mkII · 2 원판)
 #[allow(clippy::too_many_arguments)] // 9.0.23 mt_dd_sel 이 받는 값을 그대로 넘김(호출이 한 곳이라 묶음 구조체는 이득이 없음)
@@ -310,7 +466,8 @@ pub fn build_pick(
             let scan = scan.unwrap_or(&MtScan::EMPTY); // 아직 못 찾았으면 빈 목록 (부르는 쪽이 먼저 `scan` 해 둠)
             let cur = scan.current(rom.0, rom.1);
             for (i, s) in scan.sets[..scan.n].iter().enumerate() {
-                let mut it = item("", PickAct::MtSet, s.why == Why::None, cur == Cur::Set(i));
+                // 같은 CM-32L 롬을 CM-64 줄도 쓰므로, 지금 고른 표시는 기계 설정(opt 2 = CM-64)으로 가른다
+                let mut it = item("", PickAct::MtSet, s.why == Why::None, cur == Cur::Set(i) && opt != 2);
                 let name = if s.label.is_empty() {
                     tr(S::PrRomUnknown)
                 } else {
@@ -339,6 +496,25 @@ pub fn build_pick(
                 it.a = s.ctl;
                 it.b = s.pcm;
                 it.opt = s.model;
+                pk.push(it);
+            }
+            // CM-64 = CM-32L 롬 + CM-32P 롬 네 개 (2026-12-28: 따로 고름 — 고르면 기계 설정이 2 가 되고 CM-32P 를 읽어 채널 11~16 을 맡김)
+            let cm = cm32p_have(io);
+            for (i, s) in scan.sets[..scan.n].iter().enumerate() {
+                if s.model != 1 || s.why != Why::None {
+                    continue;
+                }
+                let mut it = item("", PickAct::MtSet, cm, cur == Cur::Set(i) && opt == 2);
+                let mut t = Txt::<96>::new();
+                if cm {
+                    t.set("CM-64  (");
+                } else {
+                    dim(&mut t, "CM-64  (");
+                }
+                let _ = t.write_str(if s.label.is_empty() { "CM-32L" } else { s.label });
+                let _ = t.write_str(if cm { " + CM-32P)" } else { " + CM-32P ROM ?)" });
+                it.label = t;
+                (it.a, it.b, it.opt) = (s.ctl, s.pcm, 2);
                 pk.push(it);
             }
             if scan.n == 0 {

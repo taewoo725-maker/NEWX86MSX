@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-25
+// made in Kim.T.W. 수정일 : 2026-12-28
 //! 믹서 창 (S2c) — F10 메뉴의 "Mixer". 9.0.23 믹서(`fe.c draw_mixer`·키 처리)의 값과 규칙을 따르되, 창은 S2b 파일 창과 같은 목록 꼴:
 //! 줄 차례는 9.0.23 `mix_visible` 처럼 이 기계에 있는 음원(`Msx::ch_present`) 다음 마스터, 끝에 이 판의 "설정 저장"·"닫기". 처음 고른 줄 = 마스터(9.0.23 8.7.16).
 //! 키(9.0.23 믹서 키 그대로): ←→ 채널 고르기(돌아감) · ↑ 음량 +5(끔 풀림) · ↓ 음량 −5 · Space·Enter·키패드 Enter 끄기/켜기
@@ -171,7 +171,7 @@ impl MixerWin {
                 MixEvent::None
             }
             Key::Esc => MixEvent::Close,
-            Key::Tab | Key::Num(_) | Key::PageUp | Key::PageDown | Key::Auto | Key::Insert | Key::Delete => {
+            Key::Tab | Key::Num(_) | Key::PageUp | Key::PageDown | Key::Auto | Key::Insert | Key::Delete | Key::Home => {
                 MixEvent::None
             }
             Key::Up | Key::Down => {

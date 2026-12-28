@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-22
+// made in Kim.T.W. 수정일 : 2026-12-28
 //! 속성 창 (F10 → 옵션 → 에뮬레이션·비디오·소리·출력 장치·MIDI, 도구 → 입력 장치, 옵션 → 네트워크) — 9.0.23 `kernel/fe.c` 의 `open_props`·`props_items`·
 //! `props_change` 와 설정 표 `fe_opts[]` 의 속성 창 줄(`prop` 번호) 가운데 R 에 기능이 있는 것만, 9.0.23 탭·줄 차례대로.
 //!
@@ -1111,7 +1111,7 @@ pub struct PickItem {
     pub ok: bool,
     /// 지금 고른 것
     pub cur: bool,
-    /// 고르면 기계의 종류별 설정(`MidiDev::opt`)으로 넣을 값 — MT-32 롬 묶음에서만 뜻이 있음 (0 MT-32 · 1 CM-32L)
+    /// 고르면 기계의 종류별 설정(`MidiDev::opt`)으로 넣을 값 — MT-32 롬 묶음에서만 뜻이 있음 (0 MT-32 · 1 CM-32L · 2 CM-64)
     pub opt: u8,
     /// 이 PC 의 코어로는 못 돌림 ([`crate::midiguard::Block::code`], 0 = 됨) — 흐리게 그리고, 고르면 까닭을 알림
     pub block: u8,
@@ -4027,6 +4027,7 @@ impl PropWin {
                             _ => tr(S::MtNameGm),
                         };
                         let sub = match kindv {
+                            MDK_MT32 if opt == 2 => "CM-64 (CM-32L + CM-32P)",
                             MDK_MT32 => tr(if opt != 0 { S::MtSubCm32 } else { S::MtSubReal }),
                             MDK_GM => tr(if opt != 0 { S::MtSubFm } else { S::MtSubSf }),
                             MDK_GS => tr(if opt != 0 { S::MtSubGssf } else { S::MtSubReal }),

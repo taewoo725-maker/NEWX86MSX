@@ -1,4 +1,4 @@
-﻿// made in Kim.T.W. 수정일 : 2026-12-13
+﻿// made in Kim.T.W. 수정일 : 2026-12-28
 //! MIDI 전면창 — MIDI 설정·MIDI 믹서와 별개의 창. 단축키(F9)·메뉴로 열고, 꽂힌 음원마다 탭 하나,
 //! 탭을 고르면 그 음원의 전면판이 나온다. 전면판 그림은 USB `Icons\MidiPanel\` 의 PNG (마스터님 그림 `전면패널_900x200`);
 //! 없으면 기종 이름만 보인다. F2: SC-55 는 LCD 글자·막대 점 그림을 코어에서 읽어 그리고, 그림 속 견본 값(LCD 글·VOICES 수)은 지운다.
@@ -208,6 +208,65 @@ pub fn plugged(sound: [DevSound; MAX]) -> ([DevSound; MAX], usize) {
         }
     }
     (kinds, n)
+}
+
+/// 음원 고르기 상자의 한 칸 (마스터님 2026-12-28: 전면창에서 바로 음원을 고름)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PickSyn {
+    /// GS 롬 기종 (`Sc55Set` 번호: 1 SC-55mkII · 2 SC-55 · 3.. [`gs_of_set`])
+    Gs(u8),
+    /// 그 밖의 기계 (`mididev::MDK_*`, 종류별 설정 `opt`)
+    Kind(u8, u8),
+    /// 이 자리의 음원을 뺀다
+    Unplug,
+}
+
+/// 고르기 상자의 칸: 세 줄기 × 여덟 줄 (`None` = 빈 칸). 칸 번호 = 줄기 × 8 + 줄
+pub const PICK_ROWS: usize = 8;
+pub const PICK_CELLS: usize = 24;
+pub const PICK: [Option<PickSyn>; PICK_CELLS] = {
+    use PickSyn::{Gs, Kind, Unplug};
+    use msx_core::mididev::{MDK_GM, MDK_MT32, MDK_USB};
+    [
+        Some(Gs(1)), Some(Gs(2)), Some(Gs(3)), Some(Gs(4)), Some(Gs(5)), Some(Gs(6)), Some(Gs(7)), Some(Gs(8)),
+        Some(Gs(9)), Some(Gs(10)), Some(Gs(11)), Some(Gs(12)), Some(Gs(13)), Some(Gs(14)), Some(Gs(15)), Some(Gs(16)),
+        // MT-32 계열은 기계 설정으로 가른다: 0 MT-32 · 1 CM-32L · 2 CM-64 (CM-32L + CM-32P, 2026-12-28)
+        Some(Kind(MDK_MT32, 0)), Some(Kind(MDK_MT32, 1)), Some(Kind(MDK_MT32, 2)), Some(Kind(MDK_GM, 0)), Some(Kind(MDK_GM, 1)), Some(Kind(MDK_USB, 0)), None, Some(Unplug),
+    ]
+};
+
+/// 고르기 상자에 보이는 이름
+pub fn pick_name(p: PickSyn) -> &'static str {
+    use msx_core::mididev::{MDK_GM, MDK_MT32, MDK_USB};
+    match p {
+        PickSyn::Gs(1) => "SC-55mkII",
+        PickSyn::Gs(2) => "SC-55",
+        PickSyn::Gs(set) => tab_name(gs_of_set(set)),
+        PickSyn::Kind(MDK_MT32, 0) => "MT-32",
+        PickSyn::Kind(MDK_MT32, 2) => "CM-64",
+        PickSyn::Kind(MDK_MT32, _) => "CM-32L",
+        PickSyn::Kind(MDK_GM, 0) => "GM SoundFont",
+        PickSyn::Kind(MDK_GM, _) => "GM FM",
+        PickSyn::Kind(MDK_USB, _) => "USB MIDI",
+        PickSyn::Kind(..) => "MIDI",
+        PickSyn::Unplug => crate::browse_ui::pick("빼기", "Remove", "外す"),
+    }
+}
+
+/// 그 칸이 지금 탭의 음원인가 (초록 점)
+fn pick_is(p: PickSyn, s: DevSound) -> bool {
+    use msx_core::mididev::{MDK_GM, MDK_MT32, MDK_USB};
+    match p {
+        PickSyn::Gs(1) => s == DevSound::Sc55,
+        PickSyn::Gs(set) => s == gs_of_set(set),
+        PickSyn::Kind(MDK_MT32, 0) => s == DevSound::Mt32,
+        PickSyn::Kind(MDK_MT32, 2) => s == DevSound::Cm64,
+        PickSyn::Kind(MDK_MT32, _) => s == DevSound::Cm32l,
+        PickSyn::Kind(MDK_GM, 0) => s == DevSound::Sf2,
+        PickSyn::Kind(MDK_GM, _) => s == DevSound::Fm,
+        PickSyn::Kind(MDK_USB, _) => s == DevSound::UsbOut,
+        _ => false,
+    }
 }
 
 /// 전면 단추 한 칸: 그림 좌표 사각형 `(x, y, 폭, 높이)` 와 코어 단추 번호. 왼쪽 반을 누르면 `l`, 오른쪽 반을 누르면 `r` (◀▶ 쌍).
@@ -806,6 +865,13 @@ pub struct FrontWin<'a> {
     play: Option<(usize, [u8; 64], usize, u32)>,
     /// CUTOFF·RESO 손잡이 값 ([`cc_knobs`], JV-1080). GS 롬 음원 자리는 하나뿐이라 한 벌
     cc: [u8; 2],
+    /// 음원 고르기 상자: 열려 있으면 커서 칸, 못 고르는 칸(롬 없음) 비트, 열어 달라(부르는 쪽이 롬 유무를 알아 와 [`FrontWin::open_pick`]),
+    /// 고른 것, 마지막으로 그린 자리 (첫 칸 x·y, 줄기 폭, 줄 높이)
+    pick: Option<usize>,
+    pick_dim: u32,
+    pick_ask: bool,
+    pick_out: Option<PickSyn>,
+    pick_geo: (u32, u32, u32, u32),
 }
 
 /// 늘린 그림의 열쇠: (그림 시작, 폭, 높이, 배율, 화소 순서 BGR) — 같으면 늘린 그림을 다시 쓴다 (창을 닫았다 열어도, 부르는 쪽이 간직)
@@ -875,6 +941,11 @@ impl<'a> FrontWin<'a> {
             skip_out: 0,
             play: None,
             cc: [CC_HOME; 2],
+            pick: None,
+            pick_dim: 0,
+            pick_ask: false,
+            pick_out: None,
+            pick_geo: (0, 0, 0, 0),
         }
         .homed()
     }
@@ -887,6 +958,126 @@ impl<'a> FrontWin<'a> {
     /// 커서를 음량 다이얼(GAIN)로 — 창을 열 때마다 (다이얼이 없는 탭은 첫 단추). 마스터님 2026-12-13
     pub fn home(&mut self) {
         self.cursor = self.home_cursor();
+    }
+
+    /// 음원 고르기 상자를 열어 달라 (기기가 하나도 없이 창을 열었을 때 부르는 쪽이)
+    pub fn ask_pick(&mut self) {
+        self.pick_ask = true;
+    }
+
+    /// 고르기 상자를 열어 달라는 청이 있었나 (가져가면 지워짐) — 부르는 쪽이 롬 유무를 알아 와 [`FrontWin::open_pick`] 을 부른다
+    pub fn pick_ask_step(&mut self) -> bool {
+        core::mem::take(&mut self.pick_ask)
+    }
+
+    /// 고르기 상자를 연다. `dim` = 못 고르는 칸(롬 없음)의 비트. 커서는 지금 탭의 음원 칸부터
+    pub fn open_pick(&mut self, dim: u32) {
+        let unplug = PICK.iter().position(|p| *p == Some(PickSyn::Unplug)).unwrap_or(0);
+        self.pick_dim = dim | if self.n == 0 { 1 << unplug } else { 0 };
+        let cur = self.cur_kind();
+        let at = PICK.iter().position(|p| p.is_some_and(|p| pick_is(p, cur)));
+        let free = (0..PICK_CELLS).find(|&i| PICK[i].is_some() && self.pick_dim >> i & 1 == 0);
+        self.pick = Some(at.or(free).unwrap_or(0));
+    }
+
+    /// 고르기 상자가 열려 있나
+    pub fn pick_open(&self) -> bool {
+        self.pick.is_some()
+    }
+
+    /// 고르기 상자에서 고른 것 (가져가면 지워짐). 상자는 부르는 쪽이 꽂는 데 성공하면 창을 새로 만들며 닫힌다
+    pub fn pick_step(&mut self) -> Option<PickSyn> {
+        self.pick_out.take()
+    }
+
+    /// 탭이 하나도 없나
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    /// 고르기 상자의 키. 창을 닫아야 하면 `true` (기기가 없는데 Esc)
+    fn pick_key(&mut self, at: usize, k: Key) -> bool {
+        let step = |from: usize, d: isize| {
+            // 빈 칸은 건너뛴다 (같은 방향으로 계속)
+            let mut i = from as isize;
+            for _ in 0..PICK_CELLS {
+                i = (i + d).rem_euclid(PICK_CELLS as isize);
+                if PICK[i as usize].is_some() {
+                    return i as usize;
+                }
+            }
+            from
+        };
+        match k {
+            Key::Esc => {
+                self.pick = None;
+                return self.n == 0;
+            }
+            Key::Up => self.pick = Some(step(at, -1)),
+            Key::Down => self.pick = Some(step(at, 1)),
+            Key::Left => self.pick = Some(step(at, -(PICK_ROWS as isize))),
+            Key::Right => self.pick = Some(step(at, PICK_ROWS as isize)),
+            Key::Enter | Key::Space if self.pick_dim >> at & 1 == 0 => self.pick_out = PICK[at],
+            _ => {}
+        }
+        false
+    }
+
+    /// 고르기 상자를 그린다 (전면판 자리 위에) — 아래 키 안내 줄도 상자의 키로 바꾼다
+    fn draw_pick(&mut self, c: &mut Canvas<'_>, f: &Font, sc: u32, (x, y, w): (u32, u32, u32), at: usize) {
+        const EDGE: u32 = 0x00FF_B030;
+        let py = y + TAB_H * sc;
+        let (bx, by) = (x + 8 * sc, py + 3 * sc);
+        let (bw, bh) = ((w - 16 * sc).min(600 * sc), (PANEL_H - 6) * sc);
+        c.fill_rect(bx, by, bw, bh, 0x0016_1A2E);
+        c.frame(bx, by, bw, bh, EDGE);
+        c.frame(bx + sc, by + sc, bw - 2 * sc, bh - 2 * sc, EDGE);
+        let mut tb = [0u8; 20];
+        let seat = text20(format_args!("{}", if self.n == 0 { 1 } else { self.sel + 1 }));
+        tb.copy_from_slice(&seat);
+        let tx = bx + 12 * sc;
+        let tx = tx + c.text_s(f, tx, by + 7 * sc, crate::browse_ui::pick("음원 고르기 - ", "Pick a sound module - slot ", "音源を選ぶ - "), EDGE, None, sc);
+        let tx = tx + c.text_s(f, tx, by + 7 * sc, core::str::from_utf8(&tb).unwrap_or("").trim_end(), EDGE, None, sc);
+        c.text_s(f, tx, by + 7 * sc, crate::browse_ui::pick("번 자리", "", "番"), EDGE, None, sc);
+        let (cw, rh) = ((bw - 16 * sc) / 3, 19 * sc);
+        let (gx, gy) = (bx + 8 * sc, by + 32 * sc);
+        self.pick_geo = (gx, gy, cw, rh);
+        let cur = self.cur_kind();
+        let none = crate::browse_ui::pick("롬 없음", "no ROM", "ROMなし");
+        for (i, p) in PICK.iter().enumerate() {
+            let Some(p) = *p else { continue };
+            let (cx, cy) = (gx + (i / PICK_ROWS) as u32 * cw, gy + (i % PICK_ROWS) as u32 * rh);
+            let (sel, dim) = (i == at, self.pick_dim >> i & 1 != 0);
+            if sel {
+                c.fill_rect(cx, cy, cw - 8 * sc, rh - sc, if dim { 0x0050_4630 } else { EDGE });
+            }
+            let col = match (sel, dim) {
+                (true, false) => 0x0014_141E,
+                (_, true) => 0x006E_7282,
+                _ => 0x00E8_ECF8,
+            };
+            if self.n > 0 && pick_is(p, cur) {
+                c.fill_rect(cx + 5 * sc, cy + 6 * sc, 6 * sc, 6 * sc, if sel { 0x0010_6030 } else { 0x005A_DC8C });
+            }
+            let nw = c.text_s(f, cx + 16 * sc, cy + sc, pick_name(p), col, None, sc);
+            if dim && p != PickSyn::Unplug {
+                c.text_s(f, (cx + cw - 12 * sc).saturating_sub(f.text_width(none) * sc).max(cx + 22 * sc + nw), cy + sc, none, 0x006E_7282, None, sc);
+            }
+        }
+        // 키 안내 줄
+        let hy = y + (TAB_H + PANEL_H) * sc;
+        c.fill_rect(x + sc, hy, w - 2 * sc, HINT_H * sc - sc, 0x0018_181C);
+        let hint = crate::browse_ui::pick(
+            "Enter 이 음원으로 · Esc 그대로 두기",
+            "Enter use this module · Esc keep",
+            "Enter この音源にする · Esc そのまま",
+        );
+        let hw = c.text_s(f, x + 8 * sc, hy + 4 * sc, hint, 0x00C8_C8D0, None, sc);
+        if self.n > 0 {
+            let dx = x + 8 * sc + hw + 20 * sc;
+            c.fill_rect(dx, hy + 9 * sc, 6 * sc, 6 * sc, 0x005A_DC8C);
+            c.text_s(f, dx + 10 * sc, hy + 4 * sc, crate::browse_ui::pick("지금 음원", "current", "今の音源"), 0x0096_96A0, None, sc);
+        }
     }
 
     /// CUTOFF·RESO 손잡이 값을 넣는다 (창을 열 때 — 부르는 쪽이 지난 값을 간직)
@@ -1153,8 +1344,12 @@ impl<'a> FrontWin<'a> {
         let items = self.items();
         let knob = self.on_knob();
         let cc = self.on_cc();
+        if let Some(at) = self.pick {
+            return self.pick_key(at, k);
+        }
         match k {
             Key::Esc | Key::Enter => return true,
+            Key::Home => self.pick_ask = true,
             // 파일 연주: Ins = 고르기 창 (연주 중이면 다른 곡), Del = 멈춤
             Key::Insert if self.n > 0 => self.file_out = true,
             Key::Delete if self.n > 0 => self.stop_out = true, // 연주 중 = 멈춤, 멈춰 있으면 = 다시 (부르는 쪽이 정함)
@@ -1186,6 +1381,11 @@ impl<'a> FrontWin<'a> {
         false
     }
 
+    /// 창을 새로 만든 직후: 아직 누르고 있는 마우스 단추를 새 누름으로 받지 않는다 (음원을 마우스로 골라 창이 바뀌었을 때 — 떼면 풀림)
+    pub fn hold_mouse(&mut self) {
+        self.mouse_down = true;
+    }
+
     /// 마우스 한 번 (화면 좌표 `x`·`y`, 왼쪽 단추를 누르고 있나). 그림 위 단추를 누르면 누르고 있는 동안 눌림, 떼면 뗌 — 누른 채 단추 밖으로 나가도 뗄 때까지 눌린 채.
     /// 탭 줄을 누르면 그 탭으로 바꾼다. 다시 그려야 하면 `true`
     pub fn mouse(&mut self, x: i32, y: i32, down: bool) -> bool {
@@ -1197,6 +1397,24 @@ impl<'a> FrontWin<'a> {
         }
         if self.mouse_down || !self.geo.ok {
             return false; // 누른 채 끌기는 새 누름이 아님
+        }
+        // 고르기 상자가 열려 있으면 칸만 받는다 (누르면 그 음원으로)
+        if self.pick.is_some() {
+            self.mouse_down = true;
+            let (gx, gy, cw, rh) = self.pick_geo;
+            let (dx, dy) = (x - gx as i32, y - gy as i32);
+            if cw == 0 || rh == 0 || dx < 0 || dy < 0 {
+                return false;
+            }
+            let i = (dx as u32 / cw) as usize * PICK_ROWS + (dy as u32 / rh) as usize;
+            if dx as u32 / cw >= 3 || dy as u32 / rh >= PICK_ROWS as u32 || PICK[i].is_none() {
+                return false;
+            }
+            self.pick = Some(i);
+            if self.pick_dim >> i & 1 == 0 {
+                self.pick_out = PICK[i];
+            }
+            return true;
         }
         self.mouse_down = true;
         let g = self.geo;
@@ -1367,9 +1585,9 @@ impl<'a> FrontWin<'a> {
         } else {
             let msg = if self.n == 0 {
                 crate::browse_ui::pick(
-                    "MIDI 설정에서 음원을 꽂으면 나타납니다",
-                    "Plug a sound module in MIDI settings to see it here",
-                    "MIDI 設定で音源を挿すとここに表示されます",
+                    "Home 을 눌러 음원을 고르세요",
+                    "Press Home to pick a sound module",
+                    "Home で音源を選んでください",
                 )
             } else {
                 tab_name(self.kinds[cur])
@@ -1399,7 +1617,7 @@ impl<'a> FrontWin<'a> {
         } else if self.playing_here() {
             crate::browse_ui::pick("Ins 목록 · PgUp/PgDn 이전/다음 곡 · Del 멈춤/다시 · ", "Ins list · PgUp/PgDn prev/next · Del stop/again · ", "Ins リスト · PgUp/PgDn 前/次 · Del 停止 · ")
         } else {
-            crate::browse_ui::pick("Ins 연주 목록 · ", "Ins playlist · ", "Ins 演奏リスト · ")
+            crate::browse_ui::pick("Home 음원 · Ins 연주 목록 · ", "Home module · Ins playlist · ", "Home 音源 · Ins 演奏リスト · ")
         };
         let hy = y + (TAB_H + PANEL_H) * sc + 4 * sc;
         let fkw = c.text_s(f, x + 8 * sc, hy, fk, 0x00C8_C8D0, None, sc);
@@ -1431,6 +1649,9 @@ impl<'a> FrontWin<'a> {
             let gx = x + 8 * sc + hw + 12 * sc;
             let gx = if self.on_knob() { gx + c.text_s(f, gx, y + (TAB_H + PANEL_H) * sc + 4 * sc, "GAIN ", 0x00FF_9A1E, None, sc) } else { gx };
             c.text_s(f, gx, y + (TAB_H + PANEL_H) * sc + 4 * sc, name, 0x00FF_9A1E, None, sc);
+        }
+        if let Some(at) = self.pick {
+            self.draw_pick(c, f, sc, (x, y, w), at);
         }
         (x, y, w, h)
     }

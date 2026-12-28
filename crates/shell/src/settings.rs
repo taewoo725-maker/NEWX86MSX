@@ -38,6 +38,8 @@ pub const FILE_SIZE: usize = 65536;
 pub const READ_MAX: usize = FILE_SIZE;
 pub const WRITE_MAX: usize = FILE_SIZE;
 /// 예전 R 설정 파일을 루트로 옮겼다는 표식(그 파일의 첫 줄). 예전 R 판이 그 파일을 다시 쓰면 표식이 없어져 한 번 더 합쳐짐
+/// 루트 설정 파일에 남기는 "예전 R 파일을 이미 합쳤음" 줄의 키 (R 이 모르는 줄로 보관되어 저장 때마다 따라감)
+pub const ROOT_MERGED_KEY: &str = "OldRMerged";
 pub const OLD_R_MARK: &[u8] = b"; X86MSX: merged into \\x86msx.ini\r\n";
 /// R 이 쓴 파일의 머리글
 const R_HEADER: &str = "; X86MSX R settings";
@@ -179,10 +181,14 @@ pub fn choose(
         c_old.filter(|_| some(c_old)),
     );
     let unmerged = old_r.is_some_and(|t| !t.starts_with(OLD_R_MARK.trim_ascii_end()));
+    // 루트 파일에 "이미 합쳤음" 줄이 있으면 다시 합치지 않는다 (2026-12-28: 예전 파일에 표식을 못 쓰면 부팅마다 예전 줄이 새 줄을 덮었음)
+    let root_merged = root.is_some_and(|r| lines(r).filter_map(key_value).any(|(k, _)| k == ROOT_MERGED_KEY));
     let mut n = 0;
     let (foreign, mark_old, save_soon) = match (root, old_r, c_old) {
-        (Some(r), Some(o), _) if unmerged => {
+        (Some(r), Some(o), _) if unmerged && !root_merged => {
             n = merge_old_r(r, o, work)?;
+            put(work, &mut n, ROOT_MERGED_KEY.as_bytes())?;
+            put(work, &mut n, b"=1\r\n")?;
             (false, true, true)
         }
         (Some(r), ..) => {
