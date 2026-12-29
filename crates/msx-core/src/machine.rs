@@ -15,6 +15,7 @@ use crate::mem::{Claims, MemoryMap};
 use crate::sched::{Event, Sched};
 use crate::z80::{Bus, CpuSwitch, Z80};
 use msx_types::{Cycles, Port};
+use crate::inspect::debug::{BreakKind, Debugger, Event as DbgEvent, EventKind, Pos, Run, Spy, Stop, Writer};
 
 /// 줄당 T-state (9.0.23 `MSX_TPL`)
 pub const TPL: i32 = 228;
@@ -129,6 +130,10 @@ pub trait Devices {
     }
     /// 조기 F 세우기 (9.0.23 `vdp.stat[0] |= 0x80`)
     fn set_vdp_f(&mut self) {}
+    /// 들여다보기 기록용: 다음에 쓸 VRAM 주소 (없으면 0)
+    fn dbg_vram_at(&self) -> u32 {
+        0
+    }
     /// 한 명령씩만 실행해야 하는가 (테이프 가로채기·IDE 호환 감시가 있을 때 — 9.0.23 `m->tape || m->ide_compat`)
     fn single_step(&self) -> bool {
         false
@@ -641,6 +646,164 @@ impl<'a, D: Devices> Machine<'a, D> {
         }
         self.call(|d, c| d.frame_end(c));
         self.frame += 1;
+    }
+
+    /// 디버거용 한 장면 — [`Machine::run_frame`] 과 같은 차례를 **한 명령씩** 돌고, 멈춤 조건에 걸리면 장면 중간에서 돌아온다
+    /// (다음 부름이 그 자리에서 이어 감). `true` = 장면을 끝까지 돎, `false` = 멈춤 (`dbg.stop`).
+    ///
+    /// 평소 길(`run_frame`)은 이 함수와 따로라서, 디버거를 안 쓰면 CPU 실행에 더해지는 것이 없다.
+    pub fn run_frame_dbg(&mut self, dbg: &mut Debugger) -> bool {
+        dbg.stop = None;
+        // "누가 움직이나": RAM 을 쓰는 곳이 끝내 안 나오면 화면에 옮긴 명령만 알리고 멈춤
+        if !dbg.pos.mid && dbg.ram_wait.is_some() {
+            dbg.ram_left = dbg.ram_left.saturating_sub(1);
+            if dbg.ram_left == 0 {
+                dbg.ram_wait = None;
+                dbg.stop = Some(Stop::Moved);
+                return false;
+            }
+        }
+        let lines = self.dev.display_lines();
+        let total = self.dev.frame_lines();
+        if !dbg.pos.mid {
+            self.frame_start = self.cpu.cycles;
+            self.mem.fast_refresh();
+            self.call(|d, c| d.frame_start(c));
+            self.sync_int();
+            dbg.pos = Pos { mid: false, line: 0, early_f: false, done: 0 };
+            dbg.nevents = 0;
+            dbg.lost = 0;
+        }
+        for line in dbg.pos.line..total {
+            if !dbg.pos.mid {
+                if line == lines {
+                    let ef = dbg.pos.early_f;
+                    self.call(|d, c| d.vblank(c, ef));
+                    dbg.pos.early_f = false;
+                    self.sync_int();
+                }
+                self.call(|d, c| d.line_start(c, line));
+                self.sync_int();
+                self.line_start = self.cpu.cycles;
+                self.cur_line = line;
+                self.line_budget += TPL;
+                dbg.pos.line = line;
+                dbg.pos.mid = true;
+            }
+            while self.line_budget > 0 {
+                if line + 1 == lines && !dbg.pos.early_f && self.line_budget < 8 && self.dev.vdp_f_clear() {
+                    let pc = self.cpu.pc;
+                    if self.mem_read(pc) == 0xDB && self.mem_read(pc.wrapping_add(1)) == 0x99 {
+                        self.dev.set_vdp_f();
+                        dbg.pos.early_f = true;
+                    }
+                }
+                let pc = self.cpu.pc;
+                // 실행 조건: 명령을 하기 앞
+                if !core::mem::take(&mut dbg.skip)
+                    && !self.cpu.halted
+                    && let Some(n) = dbg.breaks.iter().position(|b| b.on && b.kind == BreakKind::Exec && b.at == pc)
+                {
+                    dbg.stop = Some(Stop::Break { n, value: 0, old: 0, pc });
+                    dbg.skip = true;
+                    return false;
+                }
+                if self.dev.single_step() && self.dev.pre_step(&mut self.cpu, &mut self.mem) {
+                    self.wait_spins = self.wait_spins.wrapping_add(1);
+                    if self.dev.hold_keeps_time() {
+                        let to_ev = self.sched.next.get().saturating_sub(self.cpu.cycles.get()).max(1);
+                        let adv = HOLD_T.min(to_ev);
+                        self.cpu.cycles += Cycles::new(adv);
+                        self.line_budget -= adv as i32;
+                        if self.cpu.cycles >= self.sched.next {
+                            self.sched_run();
+                        }
+                    } else {
+                        self.line_budget -= HOLD_T as i32;
+                    }
+                    continue;
+                }
+                let op = self.peek(pc);
+                let sp = self.cpu.sp;
+                let len = crate::inspect::disasm::disasm(pc, self.cpu.r800, &|a| self.peek(a)).len;
+                let old = dbg.watch.map_or(0, |a| self.peek(a));
+                // 쓰기 조건의 앞 값: 첫 번째 쓰기 조건 주소
+                let cond_old = dbg.breaks.iter().find(|b| b.on && b.kind == BreakKind::Write).map_or(old, |b| self.peek(b.at));
+                let at = (228 - self.line_budget).clamp(0, 227) as u16;
+                let vram_at = self.dev.dbg_vram_at();
+                let irq = self.cpu.int_line && self.cpu.iff1 && !self.cpu.ei_delay;
+                if irq {
+                    dbg.event(DbgEvent { line: line as u16, at, pc, kind: EventKind::Irq, addr: 0, value: 0 });
+                }
+                let (t, stall, hit) = {
+                    let (cpu, bus) = self.split();
+                    let mut spy = Spy { bus, dbg: &mut *dbg, line: line as u16, at, pc, old: cond_old, vram_at, hit: None, sp };
+                    let t = cpu.step(&mut spy);
+                    (t, spy.bus.stall, spy.hit)
+                };
+                if stall > Cycles::ZERO {
+                    self.cpu.cycles += stall;
+                    self.io_stall += stall.get() as i32;
+                }
+                if self.cpu.r800 {
+                    self.r800_account(t);
+                } else {
+                    self.line_budget -= t as i32;
+                }
+                if self.io_stall != 0 {
+                    self.line_budget -= self.io_stall;
+                    self.io_stall = 0;
+                }
+                if self.cpu.cycles >= self.sched.next {
+                    self.sched_run();
+                }
+                dbg.pos.done = dbg.pos.done.wrapping_add(1);
+                crate::inspect::debug::after(dbg, pc, len, op, sp, &self.cpu);
+                if let Some(a) = dbg.watch {
+                    let new = self.peek(a);
+                    if new != old {
+                        dbg.writer = Some(Writer { pc, old, new, frame: self.frame });
+                    }
+                }
+                if let Some(s) = hit {
+                    dbg.stop = Some(s);
+                    return false;
+                }
+                let done = match &mut dbg.run {
+                    Run::Free => false,
+                    Run::Count(n) => {
+                        *n = n.saturating_sub(1);
+                        *n == 0
+                    }
+                    Run::Until { pc, sp } => self.cpu.pc == *pc && self.cpu.sp >= *sp,
+                    Run::Out { sp } => self.cpu.sp > *sp,
+                };
+                if done {
+                    dbg.run = Run::Free;
+                    dbg.stop = Some(Stop::Step);
+                    return false;
+                }
+            }
+            self.call(|d, c| d.line_end(c, line));
+            self.sync_int();
+            dbg.pos.mid = false;
+            dbg.pos.line = line + 1;
+        }
+        self.call(|d, c| d.frame_end(c));
+        self.frame += 1;
+        dbg.pos = Pos::default();
+        true
+    }
+
+    /// 부작용 없는 읽기: 지금 슬롯 배치의 메모리 (장치 창 — FDC·SCC 레지스터 — 자리는 그 밑 메모리가 보임)
+    pub fn peek(&self, a: u16) -> u8 {
+        if a == 0xFFFF {
+            let ps = usize::from(self.mem.primary >> 6);
+            if self.mem.subslotted[ps] {
+                return !self.mem.subslot[ps];
+            }
+        }
+        self.mem.read_table(a)
     }
 }
 

@@ -266,6 +266,7 @@ pub fn items(m: Menu, out: &mut [Item; MAX_ITEMS]) -> usize {
         // 시험판에도 "진단" 줄은 두지 않음 (사용자 결정 2026-12-07)
         Menu::System => &[
             a(S::MbSysview, Act::SysView),
+            a(S::MbInspect, Act::Inspect),
             a(S::MbDiskCopy, Act::DiskCopy),
             Sep,
             a(S::MbImageMake, Act::ImageMake),

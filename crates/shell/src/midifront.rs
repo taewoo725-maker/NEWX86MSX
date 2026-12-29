@@ -1616,7 +1616,7 @@ impl<'a> FrontWin<'a> {
         let fk = if self.n == 0 {
             ""
         } else if self.playing_here() {
-            crate::browse_ui::pick("Ins 목록 · PgUp/PgDn 이전/다음 곡 · Del 멈춤/다시 · ", "Ins list · PgUp/PgDn prev/next · Del stop/again · ", "Ins リスト · PgUp/PgDn 前/次 · Del 停止 · ")
+            crate::browse_ui::pick("Home 음원 · Ins 목록 · PgUp/PgDn 곡 · Del 멈춤 · ", "Home module · Ins list · PgUp/PgDn song · Del stop · ", "Home 音源 · Ins リスト · PgUp/PgDn 曲 · Del 停止 · ")
         } else {
             crate::browse_ui::pick("Home 음원 · Ins 연주 목록 · ", "Home module · Ins playlist · ", "Home 音源 · Ins 演奏リスト · ")
         };

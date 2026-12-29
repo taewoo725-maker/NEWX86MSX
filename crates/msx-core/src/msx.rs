@@ -6673,6 +6673,9 @@ impl<O: IoObserver> Devices for Msx<'_, O> {
     fn vdp_f_clear(&self) -> bool {
         self.video.vdp.stat[0] & 0x80 == 0
     }
+    fn dbg_vram_at(&self) -> u32 {
+        self.video.vdp.addr
+    }
     fn set_vdp_f(&mut self) {
         self.video.vdp.stat[0] |= 0x80;
     }

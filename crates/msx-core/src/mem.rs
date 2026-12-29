@@ -60,9 +60,46 @@ pub struct MemoryMap<'a> {
     sh_orig: u16,
     sh_lo: u16,
     sh_hi: u16,
+    /// 상태 저장에 담을 블록 수 (0 = 영역 전부). 저장 직전에 [`MemoryMap::set_save_blocks`] 로 — 기계 상태가 아님
+    save_blocks: usize,
+}
+
+/// 상태 저장의 영역 기록: 쓴 블록까지만 적고, 불러올 때는 파일 길이가 영역 안이면 받고 남는 곳(지금 쓰던 곳까지)은 0 으로
+struct ArenaLeaf<'m> {
+    arena: &'m mut [u8],
+    used: usize,
+}
+
+impl crate::state::Leaf for ArenaLeaf<'_> {
+    fn kind(&self) -> u8 {
+        1
+    }
+    fn count(&self) -> usize {
+        self.used
+    }
+    fn fits(&self, n: usize) -> bool {
+        n <= self.arena.len() && n.is_multiple_of(BLOCK)
+    }
+    fn elem(&self) -> usize {
+        1
+    }
+    fn put(&self, out: &mut [u8]) {
+        out.copy_from_slice(&self.arena[..self.used]);
+    }
+    fn get(&mut self, src: &[u8]) {
+        self.arena[..src.len()].copy_from_slice(src);
+        if src.len() < self.used {
+            self.arena[src.len()..self.used].fill(0);
+        }
+    }
 }
 
 impl<'a> MemoryMap<'a> {
+    /// 상태 저장에 담을 블록 수를 정한다 (실행 중 카트리지용 여유는 빈 곳이라 담지 않음)
+    pub fn set_save_blocks(&mut self, blocks: usize) {
+        self.save_blocks = blocks;
+    }
+
     /// `arena`는 적어도 [`FIRST_FREE_BLOCK`]개 블록 이상이어야 한다. FFh·버림 블록을 채운다.
     pub fn new(arena: &'a mut [u8]) -> Self {
         assert!(arena.len() >= usize::from(FIRST_FREE_BLOCK) * BLOCK && arena.len().is_multiple_of(BLOCK));
@@ -85,6 +122,7 @@ impl<'a> MemoryMap<'a> {
             sh_orig: 0,
             sh_lo: 0,
             sh_hi: 0,
+            save_blocks: 0,
         }
     }
 
@@ -275,7 +313,12 @@ impl crate::state::Field for Claims {
 impl<'a> crate::state::Field for MemoryMap<'a> {
     fn st(&mut self, v: &mut dyn crate::state::Visit, name: &str) {
         v.enter(name);
-        crate::st_fields!(v, self; arena, slot_rd, slot_wr, primary, subslot, subslotted, rd, wr);
+        let used = match self.save_blocks {
+            0 => self.arena.len(),
+            n => (n * BLOCK).min(self.arena.len()),
+        };
+        v.leaf("arena", &mut ArenaLeaf { arena: &mut self.arena[..], used });
+        crate::st_fields!(v, self; slot_rd, slot_wr, primary, subslot, subslotted, rd, wr);
         crate::state::each(&mut self.claims, v, "claims");
         crate::st_fields!(v, self; fast_rd, fast_wr, hide_fdc, sh_blk, sh_orig, sh_lo, sh_hi);
         v.leave();

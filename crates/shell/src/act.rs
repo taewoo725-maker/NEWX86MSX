@@ -127,6 +127,8 @@ pub enum Act {
     NetWifi,
     NetWired,
     SysView,
+    /// 들여다보기 창 (치트 찾기·되감기·화면·메모리·디버거·장면 시간표, `inspwin`)
+    Inspect,
     DiskCopy,
     ImageMake,
     UsbGrow,

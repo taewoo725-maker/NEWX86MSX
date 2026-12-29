@@ -122,6 +122,10 @@ impl Field for usize {
 pub trait Leaf {
     fn kind(&self) -> u8;
     fn count(&self) -> usize;
+    /// 파일의 값 `n` 개를 받을 수 있는가 (길이가 달라도 되는 것만 고쳐 씀 — 상태 저장의 메모리 영역)
+    fn fits(&self, n: usize) -> bool {
+        n == self.count()
+    }
     fn elem(&self) -> usize;
     /// `out.len() == count * elem`
     fn put(&self, out: &mut [u8]);

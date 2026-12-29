@@ -33,6 +33,7 @@ use shell::screen::Screen;
 use shell::settings::{self, Mixer, Settings};
 use shell::win::Win;
 
+mod insp_app;
 mod arcio;
 #[path = "bootlog_min.rs"]
 mod bootlog;
@@ -1316,6 +1317,9 @@ struct App<'a> {
     ov_card: [(Act, Act); 14],
     /// 뒤에서 쓰는 상태 저장 (처음 저장할 때 버퍼를 잡음)
     stsave: Option<stsave::StSave>,
+    /// 들여다보기 창 (처음 열 때 메모리를 잡음, `insp_app`) · 지금 게임을 가리키는 값
+    insp: Option<&'static mut shell::inspwin::Inspect>,
+    insp_key: u32,
     /// 만들고 있는 화면 저장 ([`App::shot_step`])
     shot: Option<ShotJob>,
     /// 저장이 끝나길 기다리는 상태 저장·불러오기 단축키
@@ -2159,6 +2163,8 @@ impl<'a> App<'a> {
             in_key: (0, 0),
             ov_card: [(Act::None, Act::None); 14],
             stsave: None,
+            insp: None,
+            insp_key: 0,
             shot: None,
             st_queued: None,
             st_load: None,
@@ -4652,7 +4658,10 @@ impl App<'_> {
             }
         } else {
             video_in_step(&mut self.m.dev.video.vdp, &mut self.misc.cam_until, &self.cur, tsc_hz);
-            self.m.run_frame();
+            if insp_app::machine_frame(t, &mut self.m, self.insp.as_deref_mut()) {
+                self.menu.hot = Some(Act::Inspect);
+                self.misc.mode = self.misc.mode.with_paused(true);
+            }
             // 바깥 장치(가상 하드 USB 읽기)가 아직이라 MSX 시계가 선 프레임 — 그 프레임은 MSX 가 만든 소리 표본이 모자라다 (아래에서 MIDI 로 메움)
             let ws = core::mem::take(&mut self.m.wait_spins);
             // 시험판: 그런 프레임을 적는다 (처음 60 번만)
@@ -5631,11 +5640,14 @@ impl App<'_> {
         let music = recent(self.audio.midi_sent_at) || recent(self.audio.loud_at);
         // I-O 동작음 음량을 올려 두었으면 디스크·인쇄를 빨리 감지 않는다 (빨리 감는 동안은 소리를 안 내므로 동작음을 들을 수 없음)
         let io_snd = self.m.dev.sound.vol_io > 0;
-        if self.pace.speed_max
+        // MSX 가 멈춰 있으면(일시 정지·MIDI 전면창) 빨리 감을 것이 없다: 디스크 모터가 켜진 채 굳어 있으면 쉬지 않고 돌아 메인 코어가 100 % 가 되었다 (2026-12-29)
+        let frozen = self.misc.mode.paused() || self.midi.hold;
+        if !frozen
+            && (self.pace.speed_max
             || self.pace.turbo_hold
             || (loading && !music && !io_snd)
             || (hd_busy && !music && !io_snd)
-            || (self.prn.mode != 0 && self.prn.len != 0 && !io_snd)
+            || (self.prn.mode != 0 && self.prn.len != 0 && !io_snd))
         {
             self.pace.target = f1; // 최대 속도: 기다리지 않음 (9.0.23 `fe_speed_pct() == 0`)
             self.pace.free_run = true;
@@ -9712,6 +9724,10 @@ fn state_say(job: &mut Option<stsave::StSave>, toast: &mut Toast) {
     let Some(r) = job.as_mut().and_then(stsave::StSave::announce) else {
         return;
     };
+    // 들여다보기의 치트 목록은 조용히 (못 썼을 때만 알림)
+    if r == usbmenu::SaveRes::Saved && job.as_ref().is_some_and(|j| j.name().starts_with("CHEAT_")) {
+        return;
+    }
     match job.as_ref() {
         Some(j) if j.capture().is_some() => {
             if let Some(what) = j.capture()
@@ -13485,11 +13501,31 @@ impl App<'_> {
         }
         self.disp.help_save[..n].copy_from_slice(&self.disp.back[..n]);
         let mut hv = shell::helpview::HelpView::screen(usize::from(mk.topic - 1));
-        let sc = (h / 480).max(1);
+        // 팝업 자리. 그 뒤 MSX 화면이 덮어쓴 곳은 창 그림으로 되돌린 뒤 팝업을 다시 그린다 (뒤 그림은 멈춘 채, MSX 와 소리는 계속)
+        let mut pop = (0, 0, 0, 0);
         let mut redraw = true;
         loop {
-            if core::mem::take(&mut redraw) | core::mem::take(&mut self.disp.live_redraw) {
-                self.disp.paint(t, None, |cv| hv.draw(cv, &font::SMALL, sc));
+            let under = self.disp.live_dirty.take();
+            self.disp.live_redraw = false;
+            if core::mem::take(&mut redraw) || under.is_some() {
+                for r in [under, Some(pop)].into_iter().flatten() {
+                    for y in r.1..r.3.min(h) {
+                        let (a, b) = ((y * w + r.0) as usize, (y * w + r.2.min(w)) as usize);
+                        if a < b {
+                            self.disp.back[a..b].copy_from_slice(&self.disp.help_save[a..b]);
+                        }
+                    }
+                }
+                let mut cv = overlay::Canvas {
+                    buf: &mut self.disp.back[..n],
+                    w,
+                    h,
+                    bgr: self.disp.scr.bgr,
+                };
+                pop = hv.draw_popup(&mut cv);
+                let up = under.map_or(pop, |r| (r.0.min(pop.0), r.1.min(pop.1), r.2.max(pop.2), r.3.max(pop.3)));
+                self.disp.show_changed(t, up);
+                usbled::redraw();
             }
             let mut done = self.win_ptr().is_some_and(|p| p.press & 2 != 0);
             let (keys, nk) = mk.poll(t, l.usbio.as_mut());
@@ -13505,6 +13541,7 @@ impl App<'_> {
         self.disp.back[..n].copy_from_slice(&self.disp.help_save[..n]);
         self.disp.blit(t, (0, 0, w, h));
         (self.disp.pop_last, self.disp.pop_tile) = (None, None);
+        self.disp.scr.invalidate();
         self.disp.live_redraw = true;
     }
 
@@ -14349,6 +14386,91 @@ impl App<'_> {
                 // 전면창에서 왔는데 다른 단축키로 나감(전면창으로 돌아가지 않음): 간직한 전면창·연주를 놓고 MSX 를 다시 돌린다
                 if self.midi.reopen && ur.mk.hot_act.is_some_and(|h| h != Act::MidiFront) {
                     self.front_abandon(t);
+                }
+            }
+            Some(Win::Inspect) => {
+                ur.mk.topic = shell::scrhelp::INSPECT;
+                let was_paused = self.misc.mode.paused();
+                let ok = self.inspect_prepare(t, tsc_hz, ui.live.env.name, ui.live.usbio.as_mut(), ui.live.set_scratch.as_deref_mut());
+                if ok {
+                    self.win_open(t);
+                    // F5~F8·F12 같은 글쇠를 창이 받게: 메뉴(F10)와 바로 하는 단축키만 먼저
+                    ur.mk.hot_mode(shell::keys::HotMode::MenuOnly);
+                    let (mut full, mut tick, mut paused) = (true, 0u32, was_paused);
+                    // 멈춤 표시에 닿아 열렸으면 그 멈춤은 창의 것: 닫으면 다시 돔
+                    let was_paused = was_paused && !self.insp.as_deref().is_some_and(|i| i.stopped);
+                    let mut done = false;
+                    while !done && ur.mk.hot_act.is_none() {
+                        let (close, changed, save) = self.inspect_input(t, &mut ur.mk, ui.live.usbio.as_mut());
+                        full |= changed;
+                        match save {
+                            Some(shell::inspwin::Flow::SavePicture) => self.inspect_save_picture(t),
+                            Some(_) => {
+                                // 매체 정보는 지금 것 (MENU 의 상태 저장과 같음)
+                                fill_media(
+                                    ui.media,
+                                    &self.m,
+                                    &self.cs.specials.present_kinds(&self.m),
+                                    &self.cs.boot_sp,
+                                    &self.cs.sram_rom,
+                                    &self.cs.sram_special,
+                                    core::str::from_utf8(&self.cs.tape_name.0[..self.cs.tape_name.1]).unwrap_or(""),
+                                    ui.dg.scsi,
+                                    *ui.slot_exp,
+                                    (self.pace.speed_pct, self.pace.speed_max),
+                                );
+                                // 넘겨받은 USB 가 없으면 펌웨어 볼륨을 잠시 꺼냈다 돌려 놓는다
+                                if let Some(scratch) = ui.live.set_scratch.as_deref_mut() {
+                                    if let Some(s) = ui.live.usbio.as_mut() {
+                                        self.inspect_save_state(t, tsc_hz, s, scratch, ui.media);
+                                    } else {
+                                        let mut fwv = self.link.fwv.take();
+                                        if let Some(f) = fwv.as_deref_mut() {
+                                            self.inspect_save_state(t, tsc_hz, f, scratch, ui.media);
+                                        }
+                                        self.link.fwv = fwv;
+                                    }
+                                }
+                            }
+                            None => {}
+                        }
+                        done = close;
+                        // 멈춤·다시 돌기
+                        let want = self.insp.as_deref().is_some_and(|i| i.stopped);
+                        if want != paused {
+                            paused = want;
+                            self.misc.mode = self.misc.mode.with_paused(want);
+                            if want {
+                                if let Some(h) = self.sd.dev.as_mut() {
+                                    shell::audio::silence_ring(h);
+                                }
+                            } else {
+                                self.pace.target = hal::time::tsc();
+                            }
+                            full = true;
+                        }
+                        tick += 1;
+                        // 움직이는 곳은 1초에 열 번
+                        if !done && (full || tick.is_multiple_of(6) || core::mem::take(&mut self.disp.live_redraw)) {
+                            self.inspect_paint(t, ur.sc);
+                            full = false;
+                        }
+                        self.live_wait_mk(&mut ui.live, &mut ur.mk);
+                    }
+                    if let Some(i) = self.insp.as_deref_mut() {
+                        i.close(&mut self.m);
+                    }
+                    // 창이 떠 있는 동안 멈춤 표시에 닿은 "다시 열기" 신호는 버림
+                    if self.menu.hot == Some(Act::Inspect) {
+                        self.menu.hot = None;
+                    }
+                    if self.misc.mode.paused() != was_paused {
+                        self.misc.mode = self.misc.mode.with_paused(was_paused);
+                        self.pace.target = hal::time::tsc();
+                    }
+                    if let (Some(st), Some(scratch)) = (ui.live.usbio.as_mut(), ui.live.set_scratch.as_deref_mut()) {
+                        self.inspect_save(t, tsc_hz, st, scratch);
+                    }
                 }
             }
             Some(Win::About) => {

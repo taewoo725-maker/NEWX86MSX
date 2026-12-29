@@ -263,6 +263,19 @@ impl HelpView {
 
     /// 키 하나 (9.0.23 `help_key`: ↑↓ 주제, 넘기기는 ←→). 닫으면 `true`.
     pub fn key(&mut self, k: Key) -> bool {
+        if self.screen {
+            // 팝업은 한 화면 설명만: ↑↓ 한 줄, ←→ 한 쪽, Esc 닫기
+            let max = self.total.saturating_sub(self.vis);
+            let page = self.vis.saturating_sub(1).max(1);
+            self.scroll = match k {
+                Key::Up => self.scroll.saturating_sub(1),
+                Key::Down => (self.scroll + 1).min(max),
+                Key::Left | Key::PageUp => self.scroll.saturating_sub(page),
+                Key::Right | Key::PageDown => (self.scroll + page).min(max),
+                _ => self.scroll,
+            };
+            return k == Key::Esc;
+        }
         match k {
             Key::Up if self.sel > 0 => {
                 self.sel -= 1;
@@ -312,6 +325,19 @@ impl HelpView {
             &mut self.scroll,
         );
         (self.total, self.vis) = (total, vis);
+    }
+
+    /// 윈도우+H 팝업을 지금 그림 위에 그린다. 돌려줌 = 그린 사각형 `(x0, y0, x1, y1)`
+    pub fn draw_popup(&mut self, c: &mut Canvas<'_>) -> (u32, u32, u32, u32) {
+        let mut lines = [WLine {
+            kind: Kind::Blank,
+            a: 0,
+            b: 0,
+        }; 160];
+        let (name, text) = (self.name_of()(self.sel), self.body());
+        let (total, vis, q) = crate::browse_ui::draw_help_popup(c, name, text, &mut lines, &mut self.scroll);
+        (self.total, self.vis) = (total, vis);
+        q
     }
 
     /// 그린다 (파일 창과 같은 자리·크기). 그린 사각형.

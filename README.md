@@ -15,6 +15,15 @@ MSX, MSX2, MSX2+, turbo R 의 게임과 프로그램을 키보드·마우스·�
 - **MSX 프로그램 사용설명서** (X86MV·X86MP3·X86FC2·X86MIDI·X86VIEW): [docs/X86프로그램_사용설명서.md](docs/X86프로그램_사용설명서.md)
 - **기종·MIDI 음원 롬 이름 목록:** [docs/X86MSX_기종_MIDI_롬_목록.md](docs/X86MSX_기종_MIDI_롬_목록.md)
 
+## 새 소식 — 1.0.7
+
+- **들여다보기** (왼쪽 `Ctrl` + `F5`): 치트 찾기, 되감기, 스프라이트·타일·팔레트 보기, 메모리, 디버거, 장면 시간표. 켜지 않으면 MSX 속도는 전과 같습니다.
+- **윈도우 키 + H** 의 설명이 지금 창 위에 작은 창으로 뜹니다.
+- 고침: 상태 저장이 "너무 큼"으로 안 되던 것, MSX 가 멈춘 동안(MIDI 전면창·일시 정지) 메인 코어가 100 % 가 될 수 있던 것, 파일 고르기 빈 폴더의 잔상.
+- 실제 PC 에서는 MIDI 전면창의 메인 코어 고침만 확인했습니다. 들여다보기는 가상 PC 에서만 확인했습니다.
+
+<img src="docs/manual_img/inspect_cheat.png" width="760" alt="들여다보기 창">
+
 ## 새 소식 — 1.0.6
 
 - **프린터 용지 창:** `LPRINT` 한 것이 엡손 FX-80 처럼 연속 용지에 실물 속도로 찍힙니다. PDF·PNG·TXT 로 저장합니다. (진짜 종이 프린터로 보내는 기능은 없습니다.)
@@ -173,7 +182,7 @@ PCI 장치가 아닌 것은 PCI ID 칸에 USB·ACPI·SMBIOS 번호를 적었습�
 
 ## 소스에서 만들기
 
-이 저장소는 배포판(1.0.6)의 소스입니다. Rust 도구 모음은 `rust-toolchain.toml` 에 적혀 있습니다.
+이 저장소는 배포판(1.0.7)의 소스입니다. Rust 도구 모음은 `rust-toolchain.toml` 에 적혀 있습니다.
 
 ```
 cargo build --release --target x86_64-unknown-uefi -p shell --offline

@@ -23,7 +23,7 @@ pub const DEF: [Def; 75] = [
     (0x28, 0x10, Act::VolDown), // 8
     (0, 0, Act::None), // 9
     (0, 0, Act::None), // 10
-    (0, 0, Act::None), // 11
+    (0x74, 0x04, Act::Inspect), // 11 (LCtrl+F5 — 2026-12-29)
     (0x7B, 0x01, Act::TurboHold), // 12 (LShift+F12 — 2026-12-11 마스터님: F9 는 MIDI 전면창이 씀)
     (0x7B, 0x02, Act::SpeedNormal), // 13 (RShift+F12)
     (0, 0, Act::None), // 14
@@ -90,7 +90,7 @@ pub const DEF: [Def; 75] = [
 ];
 
 /// 지금 단축키 표의 판 (`ShortcutsVer`) — 기본 키를 바꾸면 올리고 [`Shortcuts::apply_versions`] 에 한 단계를 더한다
-pub const SC_VER: i32 = 6003;
+pub const SC_VER: i32 = 6004;
 
 /// 3.2.8 까지의 INI `Shortcuts` 가 담던 앞 칸 수 ([`Shortcuts::load_old`])
 const OLD_SLOTS: usize = 46;
@@ -306,6 +306,9 @@ impl Shortcuts {
         if ver < 6003 {
             // MIDI 전면창 F9 · 터보 LShift+F12 · 보통 속도 RShift+F12 · 스테레오 RAlt+F9 (차례가 중요: 전면창이 F9 를 먼저 차지하고 터보가 옮겨 감)
             self.apply_list(&[Act::MidiFront, Act::TurboHold, Act::SpeedNormal, Act::Stereo]);
+        }
+        if ver < 6004 {
+            self.apply_list(&[Act::Inspect]);
         }
         self.migrate();
         ver.max(SC_VER)
@@ -606,6 +609,7 @@ pub fn action_name_in(a: Act, l: u8, out: &mut [u8; NAME_MAX]) -> usize {
         Act::Disks => Some(["디스크 창", "Disk window", "ディスク画面"]),
         Act::TapeWin => Some(["카세트 창", "Cassette window", "カセット画面"]),
         Act::MidiFront => Some(["MIDI 전면창", "MIDI front panel", "MIDI フロントパネル"]),
+        Act::Inspect => Some(["들여다보기 창", "Inspector window", "のぞき見画面"]),
         _ => None,
     };
     if let Some(w) = win {

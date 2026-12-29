@@ -392,7 +392,10 @@ static JOIN_STACK_LEN: [AtomicUsize; JOIN_SLOTS] = [const { AtomicUsize::new(0) 
 /// [`Pool::join`] 의 칸 수 (0 = MIDI 합성, 1 = 영상 화면 변환, 2 = MIDI 합성 둘째 — 롬 음원 두 대를 서로 다른 일꾼에 나눌 때,
 /// 3 = 무리 도우미 자리 0 ([`Pool::spawn_helper`] — 음원 한 대 안을 표본마다 나눌 때), 4 = 롬 음원 켜기,
 /// 5.. = 무리 도우미 자리 1..[`GANG_MAX`] (칸 [`helper_slot`]))
-pub const JOIN_SLOTS: usize = 5 + GANG_MAX - 1;
+pub const JOIN_SLOTS: usize = 5 + GANG_MAX;
+
+/// 되감기 누르기 칸 (맨 끝 — 큰 스택 없음)
+pub const REWIND_SLOT: usize = JOIN_SLOTS - 1;
 
 /// 무리 도우미 자리 `seat` 가 쓰는 함께 하기 칸 (자리 0 = 칸 3, 자리 1.. = 칸 5..)
 pub const fn helper_slot(seat: usize) -> usize {

@@ -1,6 +1,6 @@
 // made in Kim.T.W. 수정일 : 2026-12-29
 //! 화면별 도움말 (윈도우+H): 지금 떠 있는 창이 무엇을 하는 곳이고 어떻게 쓰는지. 키 순서표가 아니라 기능 설명.
-//! 보여 주는 창은 도움말 창(`helpview`) 그대로 — 왼쪽에서 다른 화면의 설명도 고른다.
+//! 보던 창은 그대로 두고 그 위에 작은 팝업으로 그 화면의 설명만 보인다 (`helpview::HelpView::draw_popup`, 마스터님 2026-12-29).
 //! 본문 꼴은 도움말과 같음 (`# ` 소제목, `- ` 글머리, `[키]` = 키 칩). 한국어가 아니면 영어.
 
 use crate::lang;
@@ -36,9 +36,10 @@ pub const NET: u8 = 26;
 pub const USB: u8 = 27;
 pub const LANG: u8 = 28;
 pub const CAMERA: u8 = 29;
+pub const INSPECT: u8 = 30;
 
 /// (이름 [한, 영], 본문 [한, 영]) — 차례 = 화면 번호 - 1
-static PAGES: [([&str; 2], [&str; 2]); 29] = [
+static PAGES: [([&str; 2], [&str; 2]); 30] = [
     (
         ["카트리지 슬롯", "Cartridge slots"],
         [
@@ -49,8 +50,8 @@ static PAGES: [([&str; 2], [&str; 2]); 29] = [
     (
         ["롬 고르기", "Choosing a ROM"],
         [
-            "# 고를 수 있는 파일\n- 롬: .rom .mx1 .mx2 .ri .bin .col\n- 묶음 파일: .zip .lzh .lha .lzs .arj .pma .7z — 폴더처럼 안을 볼 수 있습니다.\n\n# 화면\n왼쪽 위는 지금 폴더, 왼쪽은 파일 목록, 오른쪽은 게임 화면 그림과 정보입니다. 게임 파일과 같은 이름의 PNG 를 옆에 두면 그 그림이 나옵니다.\n\n# 롬 종류 (매퍼)\n데이터베이스로 저절로 알아냅니다. 게임이 안 뜨면 [F3] 으로 다른 종류를 골라 보세요. 처음 보는 롬은 종류를 묻고 기억합니다.\n\n# 키\n[Enter] 고르기, [F1] 정보, [F4] 다시 읽기, [F5] 원래대로, [Esc] 취소",
-            "# Files\n- ROM: .rom .mx1 .mx2 .ri .bin .col\n- Archives: .zip .lzh .lha .lzs .arj .pma .7z, browsed like folders\n\n# Screen\nFolder at top left, files on the left, screenshot and info on the right. A PNG with the same name as the game is shown.\n\n# ROM type (mapper)\nDetected from the database. If a game does not start, try another type with [F3].\n\n# Keys\n[Enter] choose, [F1] info, [F4] reload, [F5] restore, [Esc] cancel",
+            "# 고를 수 있는 파일\n- 롬: .rom .mx1 .mx2 .ri .bin .col\n- 묶음 파일: .zip .lzh .lha .lzs .arj .pma .7z — 폴더처럼 안을 볼 수 있습니다.\n\n# 화면\n왼쪽 위는 지금 폴더, 왼쪽은 파일 목록, 오른쪽은 게임 화면 그림과 정보입니다. 게임 파일과 같은 이름의 PNG 를 옆에 두면 그 그림이 나옵니다.\n\n# 롬 종류 (매퍼)\n데이터베이스로 저절로 알아냅니다. 게임이 안 뜨면 [F3] 으로 다른 종류를 골라 보세요. 처음 보는 롬은 종류를 묻고 기억합니다.",
+            "# Files\n- ROM: .rom .mx1 .mx2 .ri .bin .col\n- Archives: .zip .lzh .lha .lzs .arj .pma .7z, browsed like folders\n\n# Screen\nFolder at top left, files on the left, screenshot and info on the right. A PNG with the same name as the game is shown.\n\n# ROM type (mapper)\nDetected from the database. If a game does not start, try another type with [F3].",
         ],
     ),
     (
@@ -71,7 +72,7 @@ static PAGES: [([&str; 2], [&str; 2]); 29] = [
         ["하드 디스크 창", "Hard disks"],
         [
             "# 두 가지 하드\n- 이미지 하드: 파일 하나가 하드 디스크입니다.\n- 가상 하드: USB 의 폴더가 MSX 의 하드 디스크가 됩니다 (Storage Device\\VMFolder).\n오른쪽 위에서 고릅니다.\n\n# 쓰는 법\n[Enter] 이미지 고르기, [F2] 가상 하드로, [F4] 꺼내기, [F5] 리셋하고 실행, [Shift+F5] 디스켓으로 부팅, [I] 하드 정보\n부팅 때 [Del] 을 누르고 있으면 디스켓을 먼저 읽습니다.\n\n# 가상 하드 폴더\n- MSXDOSA: MSXDOS.SYS, COMMAND.COM → MSX-DOS1 (15 MB 까지)\n- MSXDOS2A: MSXDOS2.SYS, COMMAND2.COM → MSX-DOS2\n- NEXTORA: NEXTOR.SYS, COMMAND2.COM → Nextor\nMSX 가 바꾼 파일은 USB 에 다시 저장됩니다. 저장이 끝나기 전에 전원을 끄지 마세요.",
-            "# Two kinds\n- Image: one file is the hard disk.\n- Virtual: a folder on USB becomes the MSX hard disk (Storage Device\\VMFolder).\n\n# Keys\n[Enter] choose image, [F2] virtual, [F4] eject, [F5] reset and run, [Shift+F5] boot from floppy, [I] info\n\n# Virtual folders\n- MSXDOSA: MSX-DOS1 (up to 15 MB)\n- MSXDOS2A: MSX-DOS2\n- NEXTORA: Nextor\nDo not power off before saving ends.",
+            "# Two kinds\n- Image: one file is the hard disk.\n- Virtual: a folder on USB becomes the MSX hard disk (Storage Device\\VMFolder).\n\n# Virtual folders\n- MSXDOSA: MSX-DOS1 (up to 15 MB)\n- MSXDOS2A: MSX-DOS2\n- NEXTORA: Nextor\nDo not power off before saving ends.",
         ],
     ),
     (
@@ -84,15 +85,15 @@ static PAGES: [([&str; 2], [&str; 2]); 29] = [
     (
         ["카세트 창", "Cassette"],
         [
-            "# 이 화면\n데이터 레코더 모양 그대로입니다. 녹음, 재생, 되감기, 빨리감기, 정지·꺼냄 단추와 카운터가 있고 왼쪽에 최근 테이프가 나옵니다.\n\n# 테이프 쓰기\n- 테이프 파일은 .cas 입니다.\n- 넣은 뒤 BASIC 에서 읽습니다: RUN\"CAS: 또는 LOAD\"CAS:\"\n- 기계어 프로그램: BLOAD\"CAS:\",R\n- 저장: SAVE\"CAS:이름\"\n\n# 키\n[Enter] 테이프 넣기, [F3] 되감기, [F4] 꺼내기",
-            "# This screen\nA data recorder with record, play, rewind, forward and stop, and recent tapes on the left.\n\n# Tapes\n- Files are .cas\n- In BASIC: RUN\"CAS: or LOAD\"CAS:\"\n- Machine code: BLOAD\"CAS:\",R\n- Save: SAVE\"CAS:name\"\n\n# Keys\n[Enter] insert, [F3] rewind, [F4] eject",
+            "# 이 화면\n데이터 레코더 모양 그대로입니다. 녹음, 재생, 되감기, 빨리감기, 정지·꺼냄 단추와 카운터가 있고 왼쪽에 최근 테이프가 나옵니다.\n\n# 테이프 쓰기\n- 테이프 파일은 .cas 입니다.\n- 넣은 뒤 BASIC 에서 읽습니다: RUN\"CAS: 또는 LOAD\"CAS:\"\n- 기계어 프로그램: BLOAD\"CAS:\",R\n- 저장: SAVE\"CAS:이름\"",
+            "# This screen\nA data recorder with record, play, rewind, forward and stop, and recent tapes on the left.\n\n# Tapes\n- Files are .cas\n- In BASIC: RUN\"CAS: or LOAD\"CAS:\"\n- Machine code: BLOAD\"CAS:\",R\n- Save: SAVE\"CAS:name\"",
         ],
     ),
     (
         ["기종 고르기", "Choosing a machine"],
         [
-            "# 이 화면\n어떤 MSX 컴퓨터로 켤지 고릅니다. MSX, MSX2, MSX2+, turbo R 네 세대로 나뉩니다.\n\n# 알아 두기\n- 흐리게 보이는 기종은 롬 파일이 없는 것입니다.\n- 처음에는 롬 없이 쓰는 C-BIOS 가 있습니다.\n- 다른 기종을 고르면 그 기종으로 다시 켜집니다.\n\n# 키\n[↑] [↓] 기종, [Tab] 또는 [1]~[4] 세대, 글자를 치면 그 글자로 시작하는 기종",
-            "# This screen\nChoose which MSX computer to start: MSX, MSX2, MSX2+, turbo R.\n\n# Note\nGreyed machines have no ROM files. C-BIOS needs none. Choosing another machine restarts.\n\n# Keys\n[↑] [↓] machine, [Tab] or [1]~[4] generation, type to jump",
+            "# 이 화면\n어떤 MSX 컴퓨터로 켤지 고릅니다. MSX, MSX2, MSX2+, turbo R 네 세대로 나뉩니다.\n\n# 알아 두기\n- 흐리게 보이는 기종은 롬 파일이 없는 것입니다.\n- 처음에는 롬 없이 쓰는 C-BIOS 가 있습니다.\n- 다른 기종을 고르면 그 기종으로 다시 켜집니다.",
+            "# This screen\nChoose which MSX computer to start: MSX, MSX2, MSX2+, turbo R.\n\n# Note\nGreyed machines have no ROM files. C-BIOS needs none. Choosing another machine restarts.",
         ],
     ),
     (
@@ -105,15 +106,15 @@ static PAGES: [([&str; 2], [&str; 2]); 29] = [
     (
         ["파일 관리자", "File manager"],
         [
-            "# 이 화면\n두 칸을 놓고 USB 의 파일을 옮기고 정리합니다. USB 가 여러 개면 서로 복사할 수 있습니다.\n\n# 키\n- [Tab] 왼쪽·오른쪽 칸, [Space] 여러 개 고르기\n- [F5] 복사, [F2] 이름 바꾸기, [Ins] 새 폴더, [Del] 지우기\n\n# 주의\n지운 파일은 되살릴 수 없습니다.",
-            "# This screen\nTwo panes to copy and tidy files on USB drives.\n\n# Keys\n- [Tab] pane, [Space] select\n- [F5] copy, [F2] rename, [Ins] new folder, [Del] delete\n\n# Caution\nDeleted files cannot be restored.",
+            "# 이 화면\n두 칸을 놓고 USB 의 파일을 옮기고 정리합니다. USB 가 여러 개면 서로 복사할 수 있습니다.\n\n# 주의\n지운 파일은 되살릴 수 없습니다.",
+            "# This screen\nTwo panes to copy and tidy files on USB drives.\n\n# Caution\nDeleted files cannot be restored.",
         ],
     ),
     (
         ["게임 데이터베이스", "Game database"],
         [
-            "# 이 화면\n게임마다 되는 기종(turbo R·MSX2+·MSX2·MSX1)과 쓰는 음원을 보고 고칩니다.\n\n# 키\n글자를 치면 제목으로 찾습니다. [F2] 보기, [F3] 정렬, [F4] 종류, [Enter] 정보 고치기, [Ins] 지금 게임 넣기, [Del] 정보 지우기",
-            "# This screen\nSee and edit which machines and sound chips each game uses.\n\n# Keys\nType to search. [F2] view, [F3] sort, [F4] kind, [Enter] edit, [Ins] add the running game, [Del] remove",
+            "# 이 화면\n게임마다 되는 기종(turbo R·MSX2+·MSX2·MSX1)과 쓰는 음원을 보고 고칩니다.",
+            "# This screen\nSee and edit which machines and sound chips each game uses.",
         ],
     ),
     (
@@ -154,8 +155,8 @@ static PAGES: [([&str; 2], [&str; 2]); 29] = [
     (
         ["속성·설정", "Settings"],
         [
-            "# 속성\nMSX 기종, 카트리지 슬롯 확장, 상태 아이콘, 에뮬레이션 속도, 상태 저장 방식, 프런트 스위치를 정합니다.\n\n# 화면·효과\n가로 비율(4:3, TV, 전체화면), 모니터 색(컬러·흑백·녹색·호박색), 스캔라인·흐림·잔상, 스프라이트 제한 풀기\n\n# 소리·출력장치\n음원마다 ON·AUTO·OFF, 화면과 소리가 나갈 곳(스피커·HDMI)\n\n# 키\n[Tab] 탭 바꾸기, [←] [→] 값 바꾸기",
-            "# Settings\nMachine, slot expansion, status icons, speed, save state mode.\n\n# Video and effects\nAspect ratio, monitor colour, scanlines, blur.\n\n# Sound and output\nChips ON, AUTO, OFF; where picture and sound go.\n\n# Keys\n[Tab] tabs, [←] [→] values",
+            "# 속성\nMSX 기종, 카트리지 슬롯 확장, 상태 아이콘, 에뮬레이션 속도, 상태 저장 방식, 프런트 스위치를 정합니다.\n\n# 화면·효과\n가로 비율(4:3, TV, 전체화면), 모니터 색(컬러·흑백·녹색·호박색), 스캔라인·흐림·잔상, 스프라이트 제한 풀기\n\n# 소리·출력장치\n음원마다 ON·AUTO·OFF, 화면과 소리가 나갈 곳(스피커·HDMI)",
+            "# Settings\nMachine, slot expansion, status icons, speed, save state mode.\n\n# Video and effects\nAspect ratio, monitor colour, scanlines, blur.\n\n# Sound and output\nChips ON, AUTO, OFF; where picture and sound go.",
         ],
     ),
     (
@@ -182,8 +183,8 @@ static PAGES: [([&str; 2], [&str; 2]); 29] = [
     (
         ["MIDI 믹서", "MIDI mixer"],
         [
-            "# 이 화면\n음원마다, 채널마다 음량과 값을 정합니다. 바꾼 값은 닫을 때 저장됩니다.\n\n# 키\n- [←] [→] 음원, [↑] [↓] 줄, [[] []] 값, [\\] 처음 값\n- [Enter] 켜기·끄기, [1]~[0] [Q]~[Y] 채널 1~16, [A] 모두, [D] 기본값",
-            "# This screen\nLevels per synth and channel, saved on close.\n\n# Keys\n- [←] [→] synth, [↑] [↓] row, [[] []] value, [\\] default\n- [Enter] on/off, [1]~[0] [Q]~[Y] channels, [A] all, [D] defaults",
+            "# 이 화면\n음원마다, 채널마다 음량과 값을 정합니다. 바꾼 값은 닫을 때 저장됩니다.",
+            "# This screen\nLevels per synth and channel, saved on close.",
         ],
     ),
     (
@@ -196,22 +197,22 @@ static PAGES: [([&str; 2], [&str; 2]); 29] = [
     (
         ["세부 믹서", "Detail mixer"],
         [
-            "# 이 화면\n음원 칩 안의 소리 줄을 하나씩 듣고 끄고 음량을 정합니다.\n\n# 키\n[←] [→] 줄, [↑] [↓] 음량, [Tab] 칩, [Space] 켜기·끄기, [S] 이 줄만 듣기, [A] 모두 켜기, [\\] 처음 값",
-            "# This screen\nEach voice inside a sound chip.\n\n# Keys\n[←] [→] voice, [↑] [↓] level, [Tab] chip, [Space] on/off, [S] solo, [A] all, [\\] default",
+            "# 이 화면\n음원 칩 안의 소리 줄을 하나씩 듣고 끄고 음량을 정합니다.",
+            "# This screen\nEach voice inside a sound chip.",
         ],
     ),
     (
         ["프린터 용지", "Printer paper"],
         [
-            "# 이 화면\nMSX 가 인쇄한 것(LPRINT, LLIST)이 엡손 FX-80 처럼 연속 용지에 찍혀 나옵니다. 오른쪽 위 작은 화면은 지금 MSX 화면이고, 창을 닫아도 인쇄는 계속됩니다.\n\n# 저장\n[S] 뜯어서 PDF, [G] 그림(PNG), [T] 글자(.txt), [Del] 두 번 눌러 버리기. Printer 폴더에 남고 왼쪽 보관함에서 다시 엽니다.\n\n# 설정\n인쇄 모습(실물 속도·바로), 소리, 줄무늬, 리본(컬러·검정), 한글 모아쓰기, 용지 길이, 구멍 띠·접는 선\n\n# 다루기\n[Space] 멈춤, [L] 줄 넘김, [F] 쪽 넘김, [H] 16진수, [R] 프린터 초기화, [+] [-] 확대, [Tab] 보관함",
-            "# This screen\nWhat the MSX prints (LPRINT, LLIST) comes out on continuous paper like an Epson FX-80. Printing goes on after closing.\n\n# Save\n[S] PDF, [G] PNG, [T] text, [Del] twice to discard.\n\n# Settings\nSpeed, sound, stripes, ribbon, Hangul, paper length, holes and folds.\n\n# Paper\n[Space] pause, [L] line feed, [F] form feed, [H] hex, [R] reset, [+] [-] zoom, [Tab] box",
+            "# 이 화면\nMSX 가 인쇄한 것(LPRINT, LLIST)이 엡손 FX-80 처럼 연속 용지에 찍혀 나옵니다. 오른쪽 위 작은 화면은 지금 MSX 화면이고, 창을 닫아도 인쇄는 계속됩니다.\n\n# 저장\n[S] 뜯어서 PDF, [G] 그림(PNG), [T] 글자(.txt), [Del] 두 번 눌러 버리기. Printer 폴더에 남고 왼쪽 보관함에서 다시 엽니다.\n\n# 설정\n인쇄 모습(실물 속도·바로), 소리, 줄무늬, 리본(컬러·검정), 한글 모아쓰기, 용지 길이, 구멍 띠·접는 선",
+            "# This screen\nWhat the MSX prints (LPRINT, LLIST) comes out on continuous paper like an Epson FX-80. Printing goes on after closing.\n\n# Save\n[S] PDF, [G] PNG, [T] text, [Del] twice to discard.\n\n# Settings\nSpeed, sound, stripes, ribbon, Hangul, paper length, holes and folds.",
         ],
     ),
     (
         ["시스템 보기", "System view"],
         [
-            "# 이 화면\nCPU 코어마다 하는 일, 메모리, 디스크, MSX 속도를 봅니다. 이 PC 가 얼마나 여유 있는지 알 수 있습니다.\n\n# 키\n[2] 배치 탭, [Tab] 탭 바꾸기",
-            "# This screen\nWhat each CPU core does, memory, disks and MSX speed.\n\n# Keys\n[2] layout tab, [Tab] tabs",
+            "# 이 화면\nCPU 코어마다 하는 일, 메모리, 디스크, MSX 속도를 봅니다. 이 PC 가 얼마나 여유 있는지 알 수 있습니다.",
+            "# This screen\nWhat each CPU core does, memory, disks and MSX speed.",
         ],
     ),
     (
@@ -240,6 +241,13 @@ static PAGES: [([&str; 2], [&str; 2]); 29] = [
         [
             "# 이 화면\nPC 에 달린 USB 카메라의 영상을 봅니다.\n\n# 알아 두기\n카메라를 못 찾으면 꽂힌 USB 장치를 확인하세요. [Esc] 로 닫습니다.",
             "# This screen\nShows the USB camera picture. [Esc] closes.",
+        ],
+    ),
+    (
+        ["들여다보기", "Inspector"],
+        [
+            "# 이 화면\n게임 속을 들여다보는 곳입니다. 위의 여섯 탭을 [Tab] 으로 바꿉니다.\n\n# 탭\n- 치트 찾기: 화면에 보이는 숫자를 치고, 값이 바뀔 때마다 다시 좁혀 목숨·돈 자리를 찾아 고정합니다. 찾은 것은 게임마다 USB 의 Cheats 폴더에 남습니다.\n- 되감기: 켜 두면 1초마다 장면을 담아 지난 때로 돌아갑니다.\n- 화면: 스프라이트·팔레트를 살펴봅니다.\n- 메모리: 값을 보고 고치고, 누가 바꾸는지 지켜봅니다.\n- 디버거: 명령을 한 줄씩, 뒤로도 가고, 조건에 멈춥니다.\n- 장면 시간표: 한 장면 안에서 언제 무엇을 썼는지 봅니다.\n\n# 알아 두기\n아무것도 안 켜면 MSX 속도에 영향이 없습니다. 멈춤 표시·지켜보기를 켜 두면 창을 닫아도 느린 길로 돕니다.",
+            "# This screen\nLook inside the running game. [Tab] switches the six tabs.\n\n# Tabs\n- Cheats: type the number you see, narrow down as it changes, then hold it. Saved per game in the Cheats folder.\n- Rewind: keeps a picture every second when on.\n- Screen: sprites and palette.\n- Memory: view, edit and watch bytes.\n- Debugger: step forward and back, stop on conditions.\n- Timeline: what was written when, within one frame.\n\n# Note\nWith nothing turned on, the MSX runs exactly as before. Breakpoints and watches stay active after closing.",
         ],
     ),
 ];

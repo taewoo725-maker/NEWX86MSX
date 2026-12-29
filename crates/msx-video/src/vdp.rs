@@ -263,6 +263,8 @@ pub struct Vdp<'a> {
     /// 스프라이트 그리기만 숨김 / 한 줄 제한 풀기 (상태는 실제대로)
     pub spr_hide: bool,
     pub spr_nolimit: bool,
+    /// 들여다보기: 이 번호의 스프라이트만 그리지 않음 (비트 = 번호, 충돌·상태는 그대로, 상태 저장에는 안 담음)
+    pub spr_mask: u32,
     /// 팔레트 번호 → RGB
     pub palette: [[u8; 3]; 16],
     /// 줄마다 팔레트 (프레임 안에서 팔레트를 바꾸는 게임)
@@ -369,6 +371,7 @@ impl<'a> Vdp<'a> {
             line_bd: [0; VDP_H],
             spr_hide: false,
             spr_nolimit: false,
+            spr_mask: 0,
             palette: [[0; 3]; 16],
             pal_snap: [[[0; 3]; 16]; PAL_SNAPS],
             line_pal: [0; VDP_H],
@@ -1242,6 +1245,7 @@ impl<'a> Vdp<'a> {
             let cc = mode2 && attr & 0x40 != 0;
             let ic = mode2 && attr & 0x20 != 0;
             let col = attr & 0x0F;
+            let seen = self.spr_mask >> i & 1 == 0;
             if attr & 0x80 != 0 {
                 x -= 32;
             }
@@ -1271,7 +1275,7 @@ impl<'a> Vdp<'a> {
                     }
                     occupied[sx] = true;
                     acc[sx] = col;
-                    chainvis[sx] = !shown[sx];
+                    chainvis[sx] = seen && !shown[sx];
                     if chainvis[sx] && (col != 0 || tp) {
                         shown[sx] = true;
                         line[sx] = paint(col);
@@ -1279,11 +1283,11 @@ impl<'a> Vdp<'a> {
                 } else if occupied[sx] {
                     // 앞 번호 스프라이트와 겹침: 색 OR (MSX2 스프라이트 색 합치기)
                     acc[sx] |= col;
-                    if chainvis[sx] && (acc[sx] != 0 || tp) {
+                    if seen && chainvis[sx] && (acc[sx] != 0 || tp) {
                         shown[sx] = true;
                         line[sx] = paint(acc[sx]);
                     }
-                } else if !shown[sx] && (col != 0 || tp) {
+                } else if seen && !shown[sx] && (col != 0 || tp) {
                     shown[sx] = true;
                     chainvis[sx] = true;
                     acc[sx] = col;
@@ -1407,6 +1411,7 @@ impl<'a> Vdp<'a> {
             pat: u64,
             ps: u8,
             tp: u8,
+            id: u8,
         }
         if self.reg[8] & 0x02 != 0 {
             return; // SPD
@@ -1479,7 +1484,7 @@ impl<'a> Vdp<'a> {
                         pat |= u64::from(self.vr(off + i)) << (56 - 8 * i);
                     }
                 }
-                vis[nvis] = Vis { x, mgx, pat, ps: at & 15, tp: (at >> 6) & 3 };
+                vis[nvis] = Vis { x, mgx, pat, ps: at & 15, tp: (at >> 6) & 3, id: spr.to_le_bytes()[0] };
                 nvis += 1;
             }
             spr = if sps { (spr + 19) & 63 } else { spr + 1 };
@@ -1544,7 +1549,7 @@ impl<'a> Vdp<'a> {
         let use_ov = *dflag >= 2; // YJK 줄은 스프라이트를 따로 둠
         let mut drew = false;
         for v in &vis[..count] {
-            if v.pat == 0 {
+            if v.pat == 0 || (v.id < 32 && self.spr_mask >> v.id & 1 != 0) {
                 continue;
             }
             let (mut sx, mut dx, mut nx) = (0i32, v.x, v.mgx);

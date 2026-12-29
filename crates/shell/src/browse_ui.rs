@@ -2628,6 +2628,38 @@ pub fn draw_help(
     (total, vis)
 }
 
+/// 윈도우+H 팝업: 보던 창 위 가운데에 그 화면의 설명만 (제목 + 본문, 길면 넘김). 돌려줌 = `(본문 줄 수, 보이는 줄 수, 그린 사각형 x0 y0 x1 y1)`
+pub fn draw_help_popup(
+    c: &mut Canvas<'_>,
+    name: &str,
+    text: &str,
+    lines: &mut [WLine],
+    scroll: &mut usize,
+) -> (usize, usize, (u32, u32, u32, u32)) {
+    let k = Scale::of(c.w, c.h);
+    let p = |v: u32| k.p(v);
+    let t = k.line();
+    let w = p(640).min(c.w);
+    let tw = w.saturating_sub(p(72));
+    let total = wrap_body(k, text, tw, lines);
+    let lh = p(25).max(1);
+    let (head, foot) = (p(60), p(20));
+    let room = p(620).min(c.h.saturating_sub(p(60))).saturating_sub(head + foot);
+    let vis = total.min((room / lh) as usize).max(1);
+    let h = (head + vis as u32 * lh + foot).min(c.h);
+    let (x, y) = ((c.w - w) / 2, (c.h - h) / 2);
+    status::rrect(c, x + p(6), y + p(10), w, h, p(14), SHADOW);
+    boxed(c, x, y, w, h, p(14), t.max(p(2)), ACC, CARD);
+    uifont::draw(c, Face::Bold, x + p(28), y + p(12), p(30), name, p(18), ACC, tw);
+    rect(c, x + p(24), y + p(48), w.saturating_sub(p(48)), t, LINE);
+    *scroll = (*scroll).min(total.saturating_sub(vis));
+    let by = y + head;
+    body_lines(c, k, x + p(28), by, tw, text, &lines[*scroll..total], vis);
+    bar(c, k, x + w - p(18), by, vis as u32 * lh, *scroll, vis, total);
+    let q = (x, y, (x + w + p(6)).min(c.w), (y + h + p(10)).min(c.h));
+    (total, vis, q)
+}
+
 /// 대하여 창 머리 글
 pub struct AboutHead<'a> {
     pub title: &'a str,

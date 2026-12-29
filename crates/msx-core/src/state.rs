@@ -313,7 +313,7 @@ impl Visit for Loader<'_> {
             }
         }
         match found {
-            Some((k, cnt, data, next)) if k == l.kind() && cnt == l.count() => {
+            Some((k, cnt, data, next)) if k == l.kind() && l.fits(cnt) => {
                 if !self.dry {
                     l.get(data);
                 }
@@ -341,7 +341,12 @@ pub(crate) fn visit<O: IoObserver>(m: &mut Machine<'_, Msx<'_, O>>, v: &mut dyn 
     v.chunk(*b"MACH");
     st_fields!(v, m; int_vec, frame, frame_start, line_budget, cur_line, line_start, io_stall, r800_ref, r800_acc, r800_pct, irq, sched, io);
     v.chunk(*b"MEM ");
+    // 쓴 블록까지만 — 실행 중 카트리지용 여유(33 MiB)까지 담으면 저장 버퍼(32 MiB)를 넘어 "너무 큼" 이 됐다 (2026-12-29)
+    if !v.loading() {
+        m.mem.set_save_blocks(usize::from(m.dev.sys.free_block));
+    }
     m.mem.st(v, "mem");
+    m.mem.set_save_blocks(0); // 기계 상태가 아니므로 남기지 않음
     m.dev.st_chunks(v);
 }
 

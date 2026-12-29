@@ -36,6 +36,8 @@ pub enum Win {
     Camera,
     /// 속성 창 (옛 41, `propwin`)
     Props,
+    /// 들여다보기 창 (새 창 — 44, `inspwin`)
+    Inspect,
 }
 
 impl Win {
@@ -60,6 +62,7 @@ impl Win {
             Act::MidiMix => Some(Win::MidiMix),
             Act::MidiFront => Some(Win::MidiFront),
             Act::LineMix => Some(Win::LineMix),
+            Act::Inspect => Some(Win::Inspect),
             _ => None,
         }
     }
@@ -80,6 +83,7 @@ impl Win {
             Win::About => 32,
             Win::Camera => 10,
             Win::Props => 41,
+            Win::Inspect => 44,
         }
     }
 }

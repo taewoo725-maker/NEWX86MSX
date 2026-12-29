@@ -267,6 +267,7 @@ pub enum S {
     MbHelpMenu,  // 9.0.23 S_HELP_MENU
     MbMSystem,  // 9.0.23 S_M_SYSTEM
     MbAbout,  // 9.0.23 S_ABOUT
+    MbInspect,
     AbMachine,  // 9.0.23 S_MSX_MACHINE
     AbSnd,  // 9.0.23 S_AB_SND
     AbMediaV,  // 9.0.23 S_AB_MEDIA_V
@@ -1068,7 +1069,7 @@ pub enum S {
     HtTrouble,  // 9.0.23 S_HT_TROUBLE
 }
 
-pub const N: usize = 1055;
+pub const N: usize = 1056;
 
 pub static TAB: [[&str; LANGS]; N] = [
     ["계속", "Resume", "続ける", "", "", "", "", "", "", ""],
@@ -1327,6 +1328,7 @@ pub static TAB: [[&str; LANGS]; N] = [
     ["도움말...", "Help...", "ヘルプ...", "", "", "", "", "", "", ""],
     ["시스템", "System", "システム", "", "", "", "", "", "", ""],
     ["X86MSX에 대하여", "About X86MSX", "X86MSXについて", "Über X86MSX", "À propos de X86MSX", "Acerca de X86MSX", "Om X86MSX", "О программе X86MSX", "Sobre o X86MSX", "X86MSX teave"],
+    ["들여다보기", "Inspector", "のぞき見", "", "", "", "", "", "", ""],
     ["MSX 기종", "MSX machine", "MSX機種", "MSX-Modell", "Machine MSX", "Máquina MSX", "MSX-maskin", "Модель MSX", "Máquina MSX", "MSX-masin"],
     ["음원", "Sound chips", "音源", "", "", "", "", "", "", ""],
     ["롬팩 · 디스크 · 테이프 · 하드 디스크(IDE) · 폴더를 디스크로", "ROM cartridges · disks · tapes · hard disks (IDE) · folders as disks", "ROMカートリッジ · ディスク · テープ · ハードディスク(IDE) · フォルダをディスクに", "", "", "", "", "", "", ""],

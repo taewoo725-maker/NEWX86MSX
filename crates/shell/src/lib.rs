@@ -61,6 +61,7 @@ pub mod kbdmaps;
 pub mod keyed;
 pub mod keymap;
 pub mod keys;
+pub mod inspwin;
 pub mod lang;
 pub mod langwin;
 pub mod machwin;

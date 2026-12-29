@@ -810,22 +810,22 @@ fn pick_help(
     }
     save[..n].copy_from_slice(&ui.back[..n]);
     let mut hv = shell::helpview::HelpView::screen(usize::from(topic - 1));
+    // 팝업 자리와, 팝업 뒤에서 되살려야 하는 곳 (MSX 화면이 바뀐 곳)
+    let mut pop = (0, 0, 0, 0);
+    let mut under: Option<(u32, u32, u32, u32)> = None;
     let mut redraw = true;
     loop {
         if core::mem::take(&mut redraw) {
-            let sc = ui.scale();
-            ui.paint(t, |c| {
-                hv.draw(c, &font::SMALL, sc);
-                (0, 0, w, h)
-            });
+            pop = help_popup(ui, t, &mut hv, &save[..n], pop, under.take());
         }
         match next_key(st, prev, hot) {
             K_HELP => break,
             0 if hot.act.is_some() => break,
             0 => {
                 if let Some(f) = tick.as_deref_mut()
-                    && f(st, &mut *ui.back).is_some()
+                    && let Some(r) = f(st, &mut *ui.back)
                 {
+                    under = Some(r);
                     redraw = true;
                 }
             }
@@ -839,11 +839,35 @@ fn pick_help(
             }
         }
     }
-    let back = &save[..n];
-    ui.paint(t, |c| {
-        c.buf[..n].copy_from_slice(back);
-        (0, 0, w, h)
-    });
+    ui.back[..n].copy_from_slice(&save[..n]);
+    ui.show(t, (0, 0, w, h));
+    ui.restore_behind();
+}
+
+/// 팝업 도움말 한 번: 팝업 자리와 `under`(MSX 화면이 덮어쓴 곳)를 창 그림 `save` 로 되돌리고 팝업을 다시 그려 올린다. 돌려줌 = 팝업 자리
+fn help_popup(
+    ui: &mut Ui<'_>,
+    t: &BspToken,
+    hv: &mut shell::helpview::HelpView,
+    save: &[u32],
+    pop: (u32, u32, u32, u32),
+    under: Option<(u32, u32, u32, u32)>,
+) -> (u32, u32, u32, u32) {
+    let w = ui.mn.w;
+    for r in [under, Some(pop)].into_iter().flatten() {
+        for y in r.1..r.3.min(ui.mn.h) {
+            let a = (y * w + r.0) as usize;
+            let b = (y * w + r.2.min(w)) as usize;
+            if a < b {
+                ui.back[a..b].copy_from_slice(&save[a..b]);
+            }
+        }
+    }
+    let q = hv.draw_popup(&mut ui.canvas());
+    let up = under.map_or(q, |r| (r.0.min(q.0), r.1.min(q.1), r.2.max(q.2), r.3.max(q.3)));
+    ui.show(t, up);
+    crate::usbled::redraw();
+    q
 }
 
 /// 탐색기가 떠 있는 동안 단축키를 창보다 먼저 받는 거르개와 받은 단축키 (9.0.23 `key_event`)
@@ -3208,6 +3232,7 @@ pub fn pick(
             let from = hal::time::tsc();
             msx_dirty = None;
             let n = (ui.mn.w * ui.mn.h) as usize;
+            let was = geo.win;
             match pers.layer(t, n) {
                 // 창을 따로 한 장에 한 번 그리고 MSX 화면 위에 얹는다
                 Some(layer) => {
@@ -3264,6 +3289,10 @@ pub fn pick(
             }
             paint_note(hal::time::tsc() - from, tsc_hz);
             w.top = geo.top;
+            // 창이 좁아지거나 옮겨 가면(빈 폴더라 정보 칸이 빠질 때 등) 앞 그림이 남는다: 뒤의 MSX 화면을 다시 그리게 한다
+            if was.2 != 0 && geo.win != was {
+                ui.restore_behind();
+            }
         } else if let Some(r) = msx_dirty.take()
             && let Some(layer) = pers.layer_ready()
         {
