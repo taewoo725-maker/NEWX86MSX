@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-30
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! 껍데기 동작 번호 [`Act`] — 9.0.23 `kernel/fe.c` 의 `A_*` 열거(메뉴 항목·단축키가 부르는 일)에서 R 의 메뉴 막대·단축키 표가 쓰는 것.
 //!
 //! 단축키 표([`crate::shortcuts`])와 메뉴 막대([`crate::menubar`])는 이 값만 주고받고, 하는 일은 `main.rs` 의 동작 처리(`run_act`)가 한다.
@@ -41,8 +41,6 @@ pub enum Act {
     HardWin,
     /// 카세트 창 (`shell::tapewin`): 최근 테이프 꽂이와 카세트 녹음기
     TapeWin,
-    /// 게임 화면 위의 작은 데이터 레코더 여닫기 (`shell::tapewin::draw_running`)
-    TapeCard,
     CartInsert(u8),
     CartEject(u8),
     /// 그 슬롯의 게임을 지금 기종·음원에서 잘 된다고 게임 DB 에 등록 (`shell::gamedb`)
@@ -155,7 +153,6 @@ impl Act {
                 | Disks
                 | HardWin
                 | TapeWin
-                | TapeCard
                 | CartInsert(_)
                 | DiskInsert(_)
                 | TapeInsert

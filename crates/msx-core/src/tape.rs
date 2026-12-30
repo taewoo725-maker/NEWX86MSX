@@ -31,10 +31,6 @@ pub struct Tape<'a> {
     pos: usize,
     motor: bool,
     dirty: bool,
-    /// 사용자가 정지 단추를 눌러 둠: BIOS 가 읽거나 쓰려 하면 그 자리에서 기다린다 (상태 파일에는 안 넣음)
-    stop: bool,
-    /// 방금 `trap` 이 정지 때문에 명령을 미뤘다
-    waiting: bool,
     frame: u64,
     last_frame: u64,
 }
@@ -54,9 +50,7 @@ impl crate::state::Field for Tape<'_> {
         v.leave();
         if v.loading() {
             self.pos = self.pos.min(self.size); // 다른 테이프를 끼운 채 불러와도 끝을 넘지 않게
-            self.last_frame = if self.motor { self.frame } else { 0 };
-            self.stop = false; // 저장할 때는 돌던 테이프
-            self.waiting = false;
+            self.last_frame = self.frame;
         }
     }
 }
@@ -69,9 +63,6 @@ impl<'a> Tape<'a> {
         self.pos = 0;
         self.dirty = false;
         self.motor = false;
-        self.stop = false;
-        self.waiting = false;
-        self.last_frame = 0;
     }
 
     /// 끼워져 있는가
@@ -82,29 +73,6 @@ impl<'a> Tape<'a> {
     /// 모터가 켜져 있는가
     pub fn motor(&self) -> bool {
         self.motor
-    }
-
-    /// 읽거나 쓰는 중인가: BASIC 은 블록 사이마다 모터를 잠깐 끄므로 마지막으로 건드린 뒤 1 초까지는 이어지는 것으로 친다
-    pub fn active(&self) -> bool {
-        self.motor || (self.last_frame != 0 && self.frame - self.last_frame < 60)
-    }
-
-    /// 정지 단추가 눌려 있는가
-    pub fn stopped(&self) -> bool {
-        self.stop
-    }
-
-    /// 정지·재생 단추
-    pub fn set_stop(&mut self, on: bool) {
-        self.stop = on;
-        if self.motor {
-            self.last_frame = self.frame;
-        }
-    }
-
-    /// 정지 때문에 MSX 가 테이프 루틴에서 기다리는 중인가
-    pub fn waiting(&self) -> bool {
-        self.waiting
     }
 
     /// 읽기·쓰기 자리(바이트)
@@ -157,36 +125,6 @@ impl<'a> Tape<'a> {
         self.pos = pos.min(self.size);
     }
 
-    /// 빨리 감기로 갈 자리: 다음에 읽을 파일 머리 바로 앞. 뒤에 파일이 없으면 다음 블록 머리표 앞, 그것도 없으면 끝
-    pub fn next_read(&self) -> usize {
-        let b = self.data();
-        let mut block = None;
-        let mut p = (self.pos / 8 + 1) * 8;
-        while p + 8 <= b.len() {
-            if b[p..p + 8] == CAS_HEADER {
-                if file_head(&b[p + 8..]) {
-                    return p;
-                }
-                block.get_or_insert(p);
-            }
-            p += 8;
-        }
-        block.unwrap_or(self.size)
-    }
-
-    /// 뒤로 감기로 갈 자리: 지금 읽는 파일의 머리 (이미 머리에 있으면 그 앞 파일), 없으면 맨 앞
-    pub fn prev_read(&self) -> usize {
-        let b = self.data();
-        let mut p = self.pos.div_ceil(8) * 8;
-        while p >= 8 {
-            p -= 8;
-            if p + 8 <= b.len() && b[p..p + 8] == CAS_HEADER && file_head(&b[p + 8..]) {
-                return p;
-            }
-        }
-        0
-    }
-
     /// 테이프를 맨 앞으로 감는다
     pub fn rewind(&mut self) {
         self.pos = 0;
@@ -216,9 +154,7 @@ impl<'a> Tape<'a> {
     }
 
     /// 명령 실행 전에 부른다: PC 가 BIOS 테이프 루틴이면 대신 처리하고 RET 한 뒤 `true`(그 명령은 실행하지 않음, 100 사이클 씀).
-    /// 정지 단추가 눌려 있으면 읽기·쓰기는 PC 를 그대로 두고 `true` — 다시 재생하거나 `brk`(Ctrl+STOP)일 때까지 기다린다.
-    pub fn trap(&mut self, cpu: &mut Z80, mem: &MemoryMap<'_>, brk: bool) -> bool {
-        self.waiting = false;
+    pub fn trap(&mut self, cpu: &mut Z80, mem: &MemoryMap<'_>) -> bool {
         let pc = cpu.pc;
         if self.buf.is_none() || !matches!(pc, 0x00E1 | 0x00E4 | 0x00E7 | 0x00EA | 0x00ED | 0x00F0 | 0x00F3) {
             return false;
@@ -232,17 +168,7 @@ impl<'a> Tape<'a> {
             self.last_frame = self.frame;
         }
         let mut carry = false;
-        let hold = self.stop && matches!(pc, 0x00E1 | 0x00E4 | 0x00EA | 0x00ED);
-        if hold && !brk {
-            self.waiting = true;
-            self.motor = true; // MSX 쪽은 모터를 켜 둔 채 기다린다
-            return true;
-        }
         match pc {
-            _ if hold => {
-                carry = true; // Ctrl+STOP: BIOS 처럼 캐리로 끝냄
-                self.motor = false;
-            }
             0x00E1 => {
                 // TAPION: 다음 블록 머리표 찾기
                 let mut p = (self.pos + 7) & !7;
@@ -300,10 +226,5 @@ impl<'a> Tape<'a> {
         cpu.sp = sp.wrapping_add(2);
         true
     }
-}
-
-/// 블록 머리표 뒤가 파일 머리인가 (같은 종류 바이트 10개와 이름 6글자)
-fn file_head(h: &[u8]) -> bool {
-    h.len() >= 16 && matches!(h[0], 0xD3 | 0xEA | 0xD0) && h[1..10].iter().all(|&x| x == h[0])
 }
 

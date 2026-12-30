@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-30
+// made in Kim.T.W. 수정일 : 2026-12-25
 //! 단축키 편집기 창 (9.0.23 `fe_tools.inc` `draw_sced`·`sced_key`, 시안 `docs/ui_시안_20261203/Sced.dc.html`):
 //! 동작(메뉴 경로)마다 누를 키를 정한다. ↑/↓ 줄 고르기, Enter 새 키 조합 받기(수식 키 + 키), Del 비우기, F5 모두 기본으로, Esc 닫기.
 //! 이미 다른 동작이 쓰는 조합이면 "이미 쓰는 키입니다" 를 묻고(Enter 가져오기 / Esc 취소) 예면 그 칸의 키를 빼서 이 줄에 붙인다.
@@ -55,7 +55,7 @@ fn cat(a: Act) -> u8 {
         | DbRegister(_) => 3,
         DiskInsert(_) | DiskDir(_) | DiskEject(_) | DiskNext(_) | DiskWp(_) | DiskResetAfter
         | Disks => 4,
-        TapeInsert | TapeEject | TapeRewind | TapeNew | TapePos(_) | TapeWin | TapeCard => 5,
+        TapeInsert | TapeEject | TapeRewind | TapeNew | TapePos(_) | TapeWin => 5,
         QuickLoad | QuickSave | StateLoad | StateSave => 6,
         Screenshot | VidRec | IconsToggle | SprToggle => 7,
         PrnOff | PrnText | PrnRaw | PrnEnd | PrnView | PrnTear | PrnPop(_) => 8,

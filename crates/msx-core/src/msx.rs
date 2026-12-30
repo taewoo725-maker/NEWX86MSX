@@ -5681,8 +5681,7 @@ impl<O: IoObserver> Devices for Msx<'_, O> {
         if self.media.vhd_pending != 0 && self.vhd_service(cpu, mem) {
             return true; // 가상 하드 읽기가 아직 — 이 명령은 미루고 다시 (호스트가 USB 에서 가져오는 동안 CPU 는 멈춰 있음)
         }
-        let brk = self.io.kbd[6] & 2 == 0 && self.io.kbd[7] & 0x10 == 0; // Ctrl+STOP
-        if self.io.tape.trap(cpu, mem, brk) {
+        if self.io.tape.trap(cpu, mem) {
             return true;
         }
         if self.media.ide_compat {
@@ -5693,8 +5692,7 @@ impl<O: IoObserver> Devices for Msx<'_, O> {
 
     fn hold_keeps_time(&self) -> bool {
         // 가상 하드(VHD) 하이퍼콜이 USB 읽기를 기다리는 중 — CPU 만 세우고 MSX 시계는 흘린다 (소리 칩이 계속 표본을 만듦)
-        // 테이프를 정지해 둔 동안도 같다
-        self.media.vhd_pending != 0 || self.io.tape.waiting()
+        self.media.vhd_pending != 0
     }
 
     fn r800_delays(&self, mem: &MemoryMap<'_>) -> Option<[u8; 4]> {

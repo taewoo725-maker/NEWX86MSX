@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-30
+// made in Kim.T.W. 수정일 : 2026-12-07
 //! 테이프(카세트) 창 (F10 ▶ 파일 ▶ 미디어 ▶ 카세트) — 왼쪽 "최근 테이프" 꽂이, 오른쪽 데이터 레코더(카세트 녹음기).
 //! 카세트에서 Enter = 카세트 탐색기(.cas 고르기), 꽂이에서 Enter = 그 테이프를 바로 넣음.
 //! 넣기: 뚜껑이 열리고 → 테이프가 꽂이에서 날아와 들어가고 → 뚜껑이 닫힘 → 릴이 돈다. 꺼내기(F4): 뚜껑이 열리고 → 테이프가 솟아 꽂이로 돌아가고 → 뚜껑이 닫힘.
@@ -68,8 +68,6 @@ pub struct State {
     pub pos_kb: u32,
     /// 모터가 돌고 있다 (MSX 가 읽거나 쓰는 중)
     pub motor: bool,
-    /// 정지 단추를 눌러 둠 (MSX 가 읽으려 하면 기다린다)
-    pub stopped: bool,
     /// 최근 테이프 이름 (맨 위가 가장 최근)
     pub recent: [Txt<40>; RECENT],
     pub recent_n: usize,
@@ -100,10 +98,6 @@ pub enum Event {
     Rewind,
     /// 다음 파일 머리로 빨리감기 (창에 머문 채)
     Fwd,
-    /// 정지해 둔 테이프를 다시 재생
-    Play,
-    /// 돌던 테이프를 정지 (다시 누르면 꺼냄)
-    Stop,
     /// 빈 새 테이프(녹음)
     New,
     /// 넣는 움직임이 끝남 — 창이 사라지고 직전 메뉴 없이 게임 화면(BASIC)으로
@@ -351,7 +345,6 @@ impl TapeWin {
             || self.st.pos_kb != st.pos_kb
             || self.st.size_kb != st.size_kb
             || self.st.motor != st.motor
-            || self.st.stopped != st.stopped
             || self.st.name.as_str() != st.name.as_str()
             || self.st.recent_n != st.recent_n;
         self.st = *st;
@@ -504,14 +497,12 @@ impl TapeWin {
     fn press_key(&mut self, i: usize) -> Event {
         match i {
             0 => Event::New,
-            1 if self.st.present && self.st.stopped => Event::Play,
             1 => Event::Insert,
             2 => {
                 self.rewind();
                 Event::None
             }
             3 if self.st.present => Event::Fwd,
-            4 if self.st.present && self.st.motor => Event::Stop,
             4 => {
                 self.eject();
                 Event::None
@@ -1025,61 +1016,17 @@ impl TapeWin {
     }
 }
 
-/// 작은 데이터 레코더의 움직임 (표시등·릴·눌린 단추)
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Deck {
-    /// 재생이 눌려 있고 MSX 가 읽거나 쓰는 중
-    Run,
-    /// 재생이 눌려 있지만 MSX 가 아직 안 읽음
-    #[default]
-    Ready,
-    Stop,
-    Rew,
-    Fwd,
-}
-
-/// 작은 데이터 레코더의 단추 (왼쪽부터 [`RunCard::btn`] 차례)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RunBtn {
-    Play,
-    Stop,
-    Rew,
-    Fwd,
-}
-
-/// 작은 데이터 레코더에 그릴 것
-#[derive(Clone, Copy, Default)]
-pub struct RunIn<'a> {
-    pub name: &'a str,
-    pub pos_kb: u32,
-    pub size_kb: u32,
-    pub now_ms: u64,
-    pub deck: Deck,
-    /// 이 창을 여닫는 단축키 이름 (왼쪽 아래에 작게, 없으면 빈 글)
-    pub key: &'a str,
-}
-
-/// 그린 자리 `(x0, y0, x1, y1)` 와 단추 자리 `(x, y, w, h)`
-#[derive(Clone, Copy, Default)]
-pub struct RunCard {
-    pub rect: (u32, u32, u32, u32),
-    pub btn: [(u32, u32, u32, u32); 4],
-}
-
-impl RunCard {
-    /// 화면의 점 `(x, y)` 에 있는 단추
-    pub fn at(&self, x: i32, y: i32) -> Option<RunBtn> {
-        let i = self.btn.iter().position(|&r| hit(r, x, y))?;
-        Some([RunBtn::Play, RunBtn::Stop, RunBtn::Rew, RunBtn::Fwd][i])
-    }
-}
-
-/// 테이프가 도는 동안(또는 단축키로 열어 둔 동안) 게임 화면 한가운데에 얹는 작은 데이터 레코더: 릴이 도는 뚜껑 창 · 이름과 위치 · 아래 단추 넷
-pub fn draw_running(c: &mut Canvas<'_>, inp: &RunIn<'_>) -> RunCard {
-    let RunIn { name, pos_kb, size_kb, now_ms, deck, key } = *inp;
+/// 테이프가 도는 동안 게임 화면 한가운데에 얹는 작은 데이터 레코더 (세로 낮은 한 줄: 릴이 도는 뚜껑 창 · 이름과 위치). 돌려줌 = 그린 자리 `(x0, y0, x1, y1)`
+pub fn draw_running(
+    c: &mut Canvas<'_>,
+    name: &str,
+    pos_kb: u32,
+    size_kb: u32,
+    now_ms: u64,
+) -> (u32, u32, u32, u32) {
     let k = Scale::of(c.w, c.h);
     let p = |v: u32| k.p(v);
-    let (w, h) = (p(400).min(c.w), p(196).min(c.h));
+    let (w, h) = (p(400).min(c.w), p(150).min(c.h));
     let (x, y) = ((c.w - w) / 2, (c.h - h) / 2);
     // 몸통: 그림자 · 테두리 · 하늘회색 몸통 · 위 띠
     rrect(c, x + p(4), y + p(6), w, h, p(12), SHADOW);
@@ -1123,26 +1070,19 @@ pub fn draw_running(c: &mut Canvas<'_>, inp: &RunIn<'_>) -> RunCard {
         INK,
         w / 2,
     );
-    // 표시등: 읽는 중에는 깜박이는 빨간 점, 감는 동안 주황, 나머지는 회색
+    // 읽는 중 표시등: 깜박이는 빨간 점 + 글
     let on = (now_ms / 350).is_multiple_of(2);
-    let (lamp_col, lamp_txt) = match deck {
-        Deck::Run => (if on { RED } else { BTN }, pick("읽는 중", "READING", "読込中")),
-        Deck::Ready => (BTN, pick("대기", "READY", "待機")),
-        Deck::Stop => (BTN, pick("정지", "STOP", "停止")),
-        Deck::Rew => (ACC, pick("뒤로 감기", "REWIND", "巻戻し")),
-        Deck::Fwd => (ACC, pick("빨리 감기", "FORWARD", "早送り")),
-    };
     let lamp = p(10);
     let lx = x + w.saturating_sub(p(96));
     let ly = y + p(2) + (bar.saturating_sub(lamp)) / 2;
-    rrect(c, lx, ly, lamp, lamp, lamp / 2, lamp_col);
+    rrect(c, lx, ly, lamp, lamp, lamp / 2, if on { RED } else { BTN });
     uifont::draw(
         c,
         Face::Semi,
         lx + lamp + p(6),
         y + p(6),
         p(16),
-        lamp_txt,
+        pick("읽는 중", "READING", "読込中"),
         p(11),
         INK,
         p(80),
@@ -1152,14 +1092,8 @@ pub fn draw_running(c: &mut Canvas<'_>, inp: &RunIn<'_>) -> RunCard {
         .checked_div(size_kb)
         .map_or(0, |f| f.min(1000));
     let top = y + p(2) + bar + p(8);
-    let lid = (x + p(12), top, p(190), (y + h).saturating_sub(top + p(60)));
-    let ph = match deck {
-        Deck::Run => (now_ms / 60 % 12) as usize,
-        Deck::Fwd => (now_ms / 25 % 12) as usize,
-        Deck::Rew => 11 - (now_ms / 25 % 12) as usize,
-        Deck::Ready | Deck::Stop => 0,
-    };
-    draw_lid(c, k, lid, Some(""), frac, ph, 0);
+    let lid = (x + p(12), top, p(190), (y + h).saturating_sub(top + p(14)));
+    draw_lid(c, k, lid, Some(""), frac, (now_ms / 60 % 12) as usize, 0);
     // 이름표(갈색): 이름 · 진행 막대 · 위치
     let pn = (
         lid.0 + lid.2 + p(10),
@@ -1227,51 +1161,6 @@ pub fn draw_running(c: &mut Canvas<'_>, inp: &RunIn<'_>) -> RunCard {
         CREAM,
         inner,
     );
-    // 아래 단추 넷: 재생 · 정지 · 뒤로 감기 · 빨리 감기 (눌린 것은 갈색)
-    let gap = p(8);
-    let row = (pn.0 + pn.2).saturating_sub(lid.0) + gap; // 뚜껑 창 왼쪽부터 이름표 오른쪽까지
-    let bw = (row / 4).saturating_sub(gap);
-    let (bt, bh) = ((y + h).saturating_sub(p(52)), p(30));
-    let down = match deck {
-        Deck::Run | Deck::Ready => 0,
-        Deck::Stop => 1,
-        Deck::Rew => 2,
-        Deck::Fwd => 3,
-    };
-    let mut btn = [(0, 0, 0, 0); 4];
-    for (i, slot) in btn.iter_mut().enumerate() {
-        let bx = lid.0 + i as u32 * row / 4;
-        *slot = (bx, bt, bw, bh);
-        let on = i == down;
-        rrect(c, bx, bt, bw, bh, p(5), BODY_EDGE);
-        let e = k.line();
-        rrect(
-            c,
-            bx + e,
-            bt + e,
-            bw.saturating_sub(2 * e),
-            bh.saturating_sub(2 * e),
-            p(4),
-            if on { BROWN } else { BTN },
-        );
-        let col = if on { CREAM } else { INK };
-        let (cx, cy) = (bx + bw / 2, bt + bh / 2);
-        let (l, r, t) = (cx.saturating_sub(p(11)), cx, cy.saturating_sub(p(6)));
-        match i {
-            0 => tri(c, cx.saturating_sub(p(6)), cy.saturating_sub(p(7)), p(13), p(14), true, col),
-            1 => rect(c, cx.saturating_sub(p(6)), t, p(12), p(12), col),
-            _ => {
-                tri(c, l, t, p(11), p(12), i == 3, col);
-                tri(c, r, t, p(11), p(12), i == 3, col);
-            }
-        }
-    }
-    if !key.is_empty() {
-        uifont::draw(c, Face::Regular, x + p(14), bt + bh + p(3), p(14), key, p(9), INK, w / 2);
-    }
-    RunCard {
-        rect: (x, y, (x + w + p(6)).min(c.w), (y + h + p(8)).min(c.h)),
-        btn,
-    }
+    (x, y, (x + w + p(6)).min(c.w), (y + h + p(8)).min(c.h))
 }
 

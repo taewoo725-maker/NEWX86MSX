@@ -50,9 +50,6 @@ pub struct Keyboard {
     /// 영상이 MSX 화면에 나오는 중: Q 를 MSX 로 안 보내고 보기 단계 바꾸기(슈퍼임포즈·전체 화면)로 ([`Keyboard::take_full_key`])
     pub full_key_on: bool,
     full_key: bool,
-    /// 게임 화면 위에 작은 데이터 레코더가 떠 있음: Esc 를 MSX 로 안 보내고 그 창을 닫는다 ([`Keyboard::take_esc`])
-    pub esc_on: bool,
-    esc: bool,
     /// 받은 바이트 수 (진단)
     pub bytes_in: u32,
     /// 들어온 바이트 큐가 가득 차 버린 것이 있음 — 뗌을 잃었을 수 있어 다 처리한 뒤 모든 키를 뗀 것으로
@@ -95,8 +92,6 @@ impl Keyboard {
             shortcuts: Shortcuts::new(),
             full_key_on: false,
             full_key: false,
-            esc_on: false,
-            esc: false,
             bytes_in: 0,
             kq_over: false,
             epoch: 0,
@@ -131,11 +126,6 @@ impl Keyboard {
     /// 영상 전체 화면 키(Q)를 눌렀나 (한 번만 참)
     pub fn take_full_key(&mut self) -> bool {
         core::mem::take(&mut self.full_key)
-    }
-
-    /// 작은 데이터 레코더를 닫는 Esc 를 눌렀나 (한 번만 참)
-    pub fn take_esc(&mut self) -> bool {
-        core::mem::take(&mut self.esc)
     }
 
     /// 단축키 동작 하나 꺼내기
@@ -329,14 +319,6 @@ impl Keyboard {
             self.consumed[key] = true;
             self.full_key |= !was; // 길게 눌러도 한 번
             return;
-        }
-        if key == 0x01 && self.esc_on && self.mods == 0 && !was {
-            self.consumed[key] = true;
-            self.esc = true;
-            return;
-        }
-        if key == 0x01 && was && self.consumed[key] {
-            return; // 창을 닫은 Esc 를 길게 눌러도 MSX 로 새지 않게
         }
         // 윈도우+H = 도움말 (창에서는 그 화면 설명 — 창 쪽에서 따로 받음)
         if key == 0x23 && (self.key_down[0xDB] || self.key_down[0xDC]) {

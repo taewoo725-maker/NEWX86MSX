@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-30
+// made in Kim.T.W. 수정일 : 2026-12-11
 //! 단축키 표 — 9.0.23 `kernel/fe.c` 의 `sc_def`(blueMSX 기본 단축키 + X86MSX 메뉴 키)·`sc_tab`(바꿀 수 있는 표)·`find_shortcut`,
 //! `fe_tools.inc` 의 `combo_name`·`sc_save`(INI `Shortcuts2`: 칸마다 vk·수식 키 16진 4글자)·`sc_load_n`.
 //!
@@ -79,7 +79,7 @@ pub const DEF: [Def; 75] = [
     (0, 0, Act::None), // 64
     (0x78, 0x20, Act::Stereo), // 65 (RAlt+F9, 전엔 RAlt+F12)
     (0x78, 0x00, Act::MidiFront), // 66 (9.0.23 에는 빈 칸 — MIDI 전면창, F9)
-    (0x77, 0x04, Act::TapeCard), // 67 (작은 데이터 레코더, LCtrl+F8)
+    (0, 0, Act::None), // 67
     (0, 0, Act::None), // 68
     (0x2C, 0x01, Act::VidRec), // 69
     (0x7A, 0x00, Act::DiskCopy), // 70
@@ -90,7 +90,7 @@ pub const DEF: [Def; 75] = [
 ];
 
 /// 지금 단축키 표의 판 (`ShortcutsVer`) — 기본 키를 바꾸면 올리고 [`Shortcuts::apply_versions`] 에 한 단계를 더한다
-pub const SC_VER: i32 = 6005;
+pub const SC_VER: i32 = 6004;
 
 /// 3.2.8 까지의 INI `Shortcuts` 가 담던 앞 칸 수 ([`Shortcuts::load_old`])
 const OLD_SLOTS: usize = 46;
@@ -309,9 +309,6 @@ impl Shortcuts {
         }
         if ver < 6004 {
             self.apply_list(&[Act::Inspect]);
-        }
-        if ver < 6005 {
-            self.apply_list(&[Act::TapeCard]);
         }
         self.migrate();
         ver.max(SC_VER)
@@ -611,7 +608,6 @@ pub fn action_name_in(a: Act, l: u8, out: &mut [u8; NAME_MAX]) -> usize {
         Act::Slots => Some(["카트리지 슬롯 창", "Cartridge slot window", "カートリッジスロット画面"]),
         Act::Disks => Some(["디스크 창", "Disk window", "ディスク画面"]),
         Act::TapeWin => Some(["카세트 창", "Cassette window", "カセット画面"]),
-        Act::TapeCard => Some(["카세트 재생 창", "Cassette player", "カセット再生画面"]),
         Act::MidiFront => Some(["MIDI 전면창", "MIDI front panel", "MIDI フロントパネル"]),
         Act::Inspect => Some(["들여다보기 창", "Inspector window", "のぞき見画面"]),
         _ => None,
