@@ -1,10 +1,10 @@
-// made in Kim.T.W. 수정일 : 2026-12-20
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! 부팅 안내 화면에서 F2 로 들어가는 **MSX 글자 화면 설정** (마스터님 2026-12-08: F10 의 무선 창과 따로).
 //! 화면은 SCREEN 0 (설정은 40 칸, 부팅 안내는 MSX2 부터 80 칸) 이고 글자는 MSX 글꼴에 있는 영어만. 롬은 받은 글자를 찍고 키만 보내며(`netcard::SetupTerm`),
 //! 내용·동작은 모두 여기서 한다. 화면은 바뀐 줄만 다시 보낸다(VT52 `ESC Y`·`ESC K`).
 
 use crate::netsaved::SavedNets;
-use crate::netwin::{BOOT_WAIT_DEFAULT, NetCfg, NetSt, NtpRun, ip_text, parse_ip, step_boot_wait};
+use crate::netwin::{BOOT_WAIT_DEFAULT, NetCfg, NetSt, NtpRun, ip_text, step_boot_wait};
 use crate::toolwin::Txt;
 use crate::wifiwin::{MAX_ROWS, WifiCtl, WifiRow, WifiSt};
 
@@ -517,7 +517,7 @@ impl NetSetup {
             match k {
                 KEY_ESC => self.edit = None,
                 KEY_ENTER => {
-                    if e.is_empty() || parse_ip(e.as_str()).is_some() {
+                    if e.is_empty() || crate::netwin::addr_ok(e.as_str(), matches!(sel, 1 | 3)) {
                         *Self::addr_field(cfg, sel) = e;
                         (self.cfg_changed, self.changed) = (true, true);
                         self.edit = None;

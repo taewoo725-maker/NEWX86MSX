@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-21
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! FAT16/32 새 파일·새 폴더 만들기 (IO1-6b). 쓰기 순서는 [`crate::fat_write`]와 같은 원칙: **만들어짐의 순간은 한 섹터 쓰기 하나**.
 //!
 //! 순서: ① 데이터 클러스터를 새로 잡아 쓰고 사슬을 만든다(아직 아무도 안 가리킴) → flush
@@ -218,7 +218,8 @@ impl<R: BlockWrite> Fat<R> {
         };
         let (_, leaf) = split_leaf(path);
         if let Err(e) = self.add_dir_entry(parent.cluster, leaf, ATTR_ARCHIVE, first, size) {
-            if first >= 2 {
+            // 장치 오류면 항목이 이미 써졌을 수 있다: 풀면 그 파일의 자리를 다음 파일이 같이 쓴다 → 새는 쪽을 고름 (`switch_entry` 와 같음)
+            if first >= 2 && !matches!(e, Error::Io) {
                 let _ = self.free_chain(first);
             }
             return Err(e);
@@ -244,8 +245,9 @@ impl<R: BlockWrite> Fat<R> {
             }
         };
         // ②③ 폴더 항목 쓰기. 실패하면 방금 잡은 클러스터를 되돌린다(안 풀려도 구조는 정상).
+        // 장치 오류(Io)면 항목이 이미 써졌을 수 있어 되돌리지 않는다 (`create_finish` 와 같음).
         if let Err(e) = self.add_dir_entry(parent.cluster, leaf, attr, first, size) {
-            if first >= 2 {
+            if first >= 2 && !matches!(e, Error::Io) {
                 let _ = self.free_chain(first);
             }
             return Err(e);

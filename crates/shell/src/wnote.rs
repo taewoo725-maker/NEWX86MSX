@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-21
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! 쓰기 실패 알림 — USB 쓰기(SRAM·스크린샷·소리·영상·상태·설정·가상 하드 되쓰기 …)가 실패하면 조용히 넘기지 않고 화면 아래 띠로 알린다.
 //!
 //! 규칙(기억속에규칙 6-1): 쓰기 실패는 그 자체가 오류다. 실패해도 emu 는 멈추지 않지만 사용자에게 "무엇을 왜 못 썼는지"를 보이고, 시험판 진단 로그에도 남긴다.
@@ -278,7 +278,8 @@ pub fn active(frame: u64) -> Option<(What, Fail)> {
         return None;
     }
     let u = UNTIL.load(Ordering::Relaxed);
-    if u == 0 {
+    if u == 0 || u > frame + HOLD_FRAMES {
+        // (상태를 불러오면 프레임 수가 뒤로 갈 수 있다 — 알림이 몇 시간씩 남지 않게 다시 셈)
         UNTIL.store(frame + HOLD_FRAMES, Ordering::Relaxed);
     } else if frame >= u {
         PEND.store(0, Ordering::Relaxed);

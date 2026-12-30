@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-12
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! HID 보고 서술자 해석(게임패드·조이스틱·그 밖의 HID 입력) + Xbox 360 유선 패드 보고. 계산만 한다.
 //!
 //! 보고 서술자는 "이 보고의 몇 번째 비트가 무슨 값인가"를 적은 작은 언어다. 여기서는 **입력(Input) 필드**만 뽑아
@@ -172,7 +172,7 @@ impl ReportMap {
                     let variable = flags & 2 != 0;
                     let mut off = offs[idx];
                     if !constant && variable {
-                        for k in 0..count {
+                        for k in 0..count.min(1024) {
                             let usage = if nu > 0 {
                                 usages[(k as usize).min(nu - 1)]
                             } else if umax >= umin {
@@ -186,7 +186,7 @@ impl ReportMap {
                             }
                         }
                     }
-                    off += count * size;
+                    off = off.saturating_add(count.saturating_mul(size));
                     offs[idx] = off;
                     let bytes = (off as usize).div_ceil(8) + usize::from(m.uses_ids);
                     m.max_report_bytes = m.max_report_bytes.max(bytes);

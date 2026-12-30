@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-23
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! 키보드 앞단 — 9.0.23 `kernel/fe.c` 의 `fe_push_key`·`process_keys`·`key_event`(창이 없을 때)·`send_msx`·
 //! 잃은 뗌 풀기, `uefi/usbkbd.c` 의 USB 부트 보고 → 세트 1 스캔 코드 (S1b).
 //!
@@ -52,6 +52,10 @@ pub struct Keyboard {
     full_key: bool,
     /// 받은 바이트 수 (진단)
     pub bytes_in: u32,
+    /// 들어온 바이트 큐가 가득 차 버린 것이 있음 — 뗌을 잃었을 수 있어 다 처리한 뒤 모든 키를 뗀 것으로
+    kq_over: bool,
+    /// 키 상태를 처음으로 돌린 횟수 — USB 해석기([`UsbKbd`])가 보고 옛 보고 기억을 버린다
+    epoch: u32,
 }
 
 impl Keyboard {
@@ -89,16 +93,20 @@ impl Keyboard {
             full_key_on: false,
             full_key: false,
             bytes_in: 0,
+            kq_over: false,
+            epoch: 0,
         }
     }
 
-    /// 세트 1 바이트 하나 넣기 (9.0.23 `fe_push_key` — 가득 차면 버림)
+    /// 세트 1 바이트 하나 넣기 (9.0.23 `fe_push_key` — 가득 차면 버리고, 뗌을 잃었을 수 있으니 다음 처리 끝에 모든 키를 뗌)
     pub fn push(&mut self, c: u8) {
         let h = self.kq_head;
         if h.wrapping_add(1) != self.kq_tail {
             self.kq[usize::from(h)] = c;
             self.kq_head = h.wrapping_add(1);
             self.bytes_in = self.bytes_in.wrapping_add(1);
+        } else {
+            self.kq_over = true;
         }
     }
 
@@ -381,6 +389,9 @@ impl Keyboard {
         self.rctrl_down = false;
         self.key_down = [false; 256];
         self.consumed = [false; 256];
+        // MSX 로 보낸 눌림 기억도 함께: 창이 떠 있는 동안의 뗌은 여기로 안 오므로, 남겨 두면 창을 닫은 뒤 처음 누른 Ctrl·Shift 를 "이미 눌림"으로 버린다
+        self.msx_held = [false; 256];
+        self.epoch = self.epoch.wrapping_add(1);
         self.mq_head = 0;
         self.mq_tail = 0;
         let (l, m) = (self.input.km.layout, self.input.km.mkbd);
@@ -441,6 +452,13 @@ impl Keyboard {
                 self.e0 = false;
                 continue;
             }
+            if !self.e0 && matches!(c, 0xF1 | 0xF2) {
+                // 한국어 106 자판의 한자(F1)·한/영(F2): 누를 때 한 번만 오고 뗌이 없다 → 눌렀다 뗀 것으로 (USB 의 LANG2·LANG1 과 같은 키)
+                let k = if c == 0xF2 { 0xB8 } else { 0x9D };
+                self.key_event(k, true, now);
+                self.key_event(k, false, now);
+                continue;
+            }
             let press = c & 0x80 == 0;
             let mut key = usize::from(c & 0x7F) | if self.e0 { 0x80 } else { 0 };
             self.e0 = false;
@@ -460,6 +478,9 @@ impl Keyboard {
                 self.tm_key = -1;
             }
             self.key_event(key, press, now);
+        }
+        if core::mem::take(&mut self.kq_over) {
+            self.resync(kbd);
         }
         while self.mq_tail != self.mq_head {
             if !self
@@ -535,15 +556,17 @@ pub fn menu_key_of(key: usize) -> Option<crate::overlay::Key> {
 #[derive(Default, Clone)]
 pub struct UsbKbd {
     prev: [u8; 8],
+    /// `prev` 를 받은 때의 [`Keyboard`] 상태 번호 (바뀌었으면 그 사이 뗀 것을 못 봤으므로 `prev` 를 버림)
+    epoch: u32,
 }
 
-/// HID 사용 코드 → 세트 1 (0xE0xx = 확장 키)
+/// HID 사용 코드 → 세트 1 (0xE0xx = 확장 키). Pause(0x48)는 E0 46 (PS/2 의 E1 묶음은 뗌이 없어 쓰지 않음 — 단축키 표에서는 둘 다 Pause)
 static HID2SC: [u16; 0x66] = [
     0, 0, 0, 0, 0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31,
     0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C, 0x02, 0x03, 0x04, 0x05,
     0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x1C, 0x01, 0x0E, 0x0F, 0x39, 0x0C, 0x0D, 0x1A, 0x1B, 0x2B,
     0x2B, 0x27, 0x28, 0x29, 0x33, 0x34, 0x35, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41, 0x42,
-    0x43, 0x44, 0x57, 0x58, 0xE037, 0x46, 0, 0xE052, 0xE047, 0xE049, 0xE053, 0xE04F, 0xE051,
+    0x43, 0x44, 0x57, 0x58, 0xE037, 0x46, 0xE046, 0xE052, 0xE047, 0xE049, 0xE053, 0xE04F, 0xE051,
     0xE04D, 0xE04B, 0xE050, 0xE048, 0x45, 0xE035, 0x37, 0x4A, 0x4E, 0xE01C, 0x4F, 0x50, 0x51, 0x4B,
     0x4C, 0x4D, 0x47, 0x48, 0x49, 0x52, 0x53, 0x56, 0xE05D,
 ];
@@ -564,6 +587,11 @@ pub fn mod_key(bit: usize) -> u8 {
 fn usage_sc(u: u8) -> u16 {
     match u {
         u if u < 0x66 => HID2SC[usize::from(u)],
+        0x87 => 0x73,   // 국제 1: 일본어 _ (ろ)
+        0x88 => 0x70,   // 국제 2: かな
+        0x89 => 0x7D,   // 국제 3: ¥
+        0x8A => 0x79,   // 국제 4: 変換
+        0x8B => 0x7B,   // 국제 5: 無変換
         0x90 => 0xE038, // LANG1 한/영
         0x91 => 0xE01D, // LANG2 한자
         _ => 0,
@@ -584,6 +612,10 @@ impl UsbKbd {
 
     /// 보고 하나 (수식 키 + 예약 + 키 6개). 앞 보고와의 차이로 누름·뗌.
     pub fn report(&mut self, r: &[u8; 8], kb: &mut Keyboard) {
+        if self.epoch != kb.epoch {
+            self.epoch = kb.epoch;
+            self.prev = [0; 8]; // 창이 떠 있던 동안의 뗌은 여기로 안 왔다: 지금 보고에 있는 키만 눌린 것
+        }
         if r[2] == 0x01 {
             return; // 롤오버 오류 보고
         }

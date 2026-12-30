@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-11-25
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! WD2793 / MB8877A 계열 디스크 컨트롤러와 드라이브 2대 — 9.0.23 `src/fdc.c`·`fdc.h` 의 이식 (단계 4 첫 조각).
 //!
 //! 디스크 이미지는 메모리에 있는 `.dsk`(섹터 연속 배열)다. 크기로 형식을 정한다:
@@ -541,8 +541,13 @@ impl<'a> Fdc<'a> {
 impl<'a> crate::state::Field for FdcDrive<'a> {
     fn st(&mut self, v: &mut dyn crate::state::Visit, name: &str) {
         v.enter(name);
-        // 이미지 내용(`data`)은 저장하지 않는다 — 껍데기가 같은 이미지를 다시 넣는다
+        // 이미지 내용(`data`)은 저장하지 않는다. 불러올 때는 헤드 자리만 받고, 크기·보호·모양·아직 저장 안 한 자리는 지금 꽂힌 이미지 것을 지킨다
+        // (다른 크기의 디스크를 꽂은 채 불러오면 없는 자리를 읽다 멈췄고, 저장 안 한 표시가 지워져 바뀐 내용을 잃었다)
+        let now = (self.size, self.wp, self.dirty, self.sides, self.spt, self.tracks, self.dlo, self.dhi);
         crate::st_fields!(v, self; size, wp, dirty, sides, spt, tracks, head, dlo, dhi);
+        if v.loading() {
+            (self.size, self.wp, self.dirty, self.sides, self.spt, self.tracks, self.dlo, self.dhi) = now;
+        }
         v.leave();
     }
 }

@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-23
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! MP4 해독 그림 → MSX 비트맵 (9.0.23 `mp4play.c` 의 "색 줄이기" 부분: `scale_to_rgb`·`make_pic`·`make_palette`·`quantize`·`quantize_yjk`).
 //! 화면 크기로 줄이고(상자 평균, 위아래/좌우 검은 띠) → 3비트 RGB 512칸 히스토그램에서 팔레트(중앙값 자르기 + k-평균 2번) → 오차 확산(Floyd-Steinberg, SCREEN 8·12 는 자체 방식).
 //! 팔레트는 새 것이 15% 넘게 좋아질 때만 바꿈(깜박임 방지). 해독기와 무관한 순수 정수 계산 — 해독 그림은 [`Pic`] 으로 받는다.
@@ -239,6 +239,7 @@ impl Conv {
             dw = 256;
             dh = hh;
         } else {
+            let (sw, sh) = (sw.max(1), sh.max(1));
             let a = 256 * sh;
             let b = hh * sw; // 가로 맞춤이면 dh = 256*sh/sw
             let (mut x, mut y);

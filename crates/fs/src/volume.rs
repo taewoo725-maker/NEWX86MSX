@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-23
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! 볼륨: 디스크 하나를 열어 FAT/exFAT 를 알아서 고르고, 에뮬 본체가 `EFI_FILE` 로 하던 일(파일 열기·읽기·쓰기·저장)을 같은 모양으로 해 준다.
 //!
 //! 9.0.23 본체의 쓰임과 맞춘 것 (`ref\v9.0.23\msxemu\uefi\main.c`·`hdcache.inc`):
@@ -211,18 +211,24 @@ impl<D: BlockWrite> Volume<D> {
         r
     }
 
+    /// 읽을 파일을 찾는다. exFAT 에서 `path` 가 없고 `path.tmp` 가 있으면(저장 도중 끊긴 흔적 — tmp 는 다 쓴 뒤에야 항목이 생기므로 온전하다) 그것.
+    pub fn find(&mut self, path: &str) -> Result<Node, Error> {
+        match self.lookup(path) {
+            Err(Error::NotFound) if self.is_exfat() => {
+                let mut tmp = [0u8; TMP_MAX];
+                match tmp_name(path, &mut tmp) {
+                    Ok(t) => self.lookup(t),
+                    Err(_) => Err(Error::NotFound),
+                }
+            }
+            r => r,
+        }
+    }
+
     /// 파일 전체를 `out` 에 읽는다(ini·ROM·로그). 읽은 바이트 수를 돌려준다. `out` 이 모자라면 [`Error::OutOfRange`].
     /// `path` 가 없고 `path.tmp`(저장 도중 끊긴 흔적)가 있으면 그것을 읽는다.
     pub fn load(&mut self, path: &str, out: &mut [u8]) -> Result<usize, Error> {
-        let mut tmp = [0u8; TMP_MAX];
-        let node = match self.lookup(path) {
-            Ok(n) => n,
-            Err(Error::NotFound) => {
-                let t = tmp_name(path, &mut tmp)?;
-                self.lookup(t)?
-            }
-            Err(e) => return Err(e),
-        };
+        let node = self.find(path)?;
         if node.is_dir {
             return Err(Error::WrongKind);
         }
@@ -234,7 +240,8 @@ impl<D: BlockWrite> Volume<D> {
 
     /// **끊겨도 옛것 또는 새것**이 남게 파일을 통째로 저장한다(상태 저장·SRAM). 없으면 새로 만들고, 있으면 바꾼다.
     /// - FAT: 새 사슬을 쓰고 폴더 항목 섹터 하나로 바꿔치기(`replace_file`).
-    /// - exFAT: `path.tmp` 에 새것을 다 쓴 뒤 옛것을 지우고 새 이름으로 다시 만들고 tmp 를 지운다(어느 순간에 끊겨도 `path` 나 `path.tmp` 중 하나는 온전 — `load` 가 알아서 찾는다).
+    /// - exFAT: 새 자리에 쓰고 항목 묶음 섹터 하나로 바꿔치기. 묶음이 두 섹터에 걸쳐 있을 때만 `path.tmp` 에 새것을 다 쓴 뒤 옛것을 지우고 새 이름으로
+    ///   다시 만들고 tmp 를 지운다(어느 순간에 끊겨도 `path` 나 `path.tmp` 중 하나는 온전 — [`Volume::find`] 가 찾는다).
     pub fn save_atomic(&mut self, path: &str, data: &[u8]) -> Result<(), Error> {
         self.guarded(|s| s.save_atomic_raw(path, data))
     }
@@ -263,21 +270,28 @@ impl<D: BlockWrite> Volume<D> {
     }
 
     fn save_atomic_raw(&mut self, path: &str, data: &[u8]) -> Result<(), Error> {
-        match self.lookup(path) {
-            Err(Error::NotFound) => {}
+        let there = match self.lookup(path) {
+            Err(Error::NotFound) => false,
             Err(e) => return Err(e),
             Ok(n) if n.is_dir => return Err(Error::WrongKind),
-            Ok(_) => {
-                if let Volume::Fat(v) = self {
-                    return v.replace_file(path, data);
-                }
-            }
-        }
+            Ok(_) => true,
+        };
         match self {
+            Volume::Fat(v) if there => v.replace_file(path, data),
             Volume::Fat(v) => v.create_file(path, data),
             Volume::ExFat(v) => {
                 let mut tmp = [0u8; TMP_MAX];
                 let t = tmp_name(path, &mut tmp)?;
+                if !there {
+                    // 앞의 저장이 끊겨 tmp 만 남았을 수 있다: 새것이 다 써진 뒤에 지운다
+                    v.create_file(path, data)?;
+                    let _ = v.remove_file(t);
+                    return Ok(());
+                }
+                if v.replace_file(path, data)? {
+                    let _ = v.remove_file(t);
+                    return Ok(());
+                }
                 match v.remove_file(t) {
                     Ok(()) | Err(Error::NotFound) => {}
                     Err(e) => return Err(e),

@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-21
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! xHCI 컨트롤러 하나를 넘겨받아 USB 대용량 저장장치(BOT)를 읽는다 — IO1-1·IO1-2 (`docs\IO1_USB저장장치_설계안.md`).
 //!
 //! 순서: [`Xhci::start`](펌웨어 드라이버 떼기 → 소유권 넘겨받기 → 멈춤·리셋 → 링·문맥 표 설정 → 돌리기)
@@ -174,6 +174,14 @@ const DATA_PAGES: usize = MAX_IO / 4096 + 16;
 const SLOTS: u8 = 64;
 /// 쓰지 않고 들고만 있는 장치(허브·지원 안 하는 것) 칸 수
 const DEVS: usize = 16;
+/// USB MIDI 받기 한 번의 최대 바이트 (고속 벌크 한 묶음)
+const MIDI_IN_MAX: usize = 512;
+
+/// 마우스 보고 받기 길이: 끝점 한 묶음 (부트 방식으로 안 바뀌고 8 바이트 넘게 보내는 마우스가 있어 8 로 고정하면 매번 넘침 오류)
+fn mouse_len(i: &desc::HidKbd) -> usize {
+    usize::from(i.max_packet & 0x7FF).clamp(8, 64)
+}
+
 /// 열거가 한 번에 살피는 루트 포트 수 상한
 const MAX_ENUM_PORTS: usize = 64;
 /// 영상 알림 고리 칸 수
@@ -235,7 +243,7 @@ pub struct Xhci {
     /// 쓰지 않는 장치(허브·지원 안 하는 것)
     devs: [Option<Dev>; DEVS],
     /// 다른 장치용으로 받아 둔 전송 완료 알림
-    pending: [Trb; 32],
+    pending: [Trb; 64],
     pending_n: usize,
     /// 카메라 영상 끝점 (슬롯, DCI; 슬롯 0 = 없음)과 그 알림만 담는 고리(처음 자리, 개수), 넘쳐서 버린 수
     video_ep: (u8, usize),
@@ -269,6 +277,12 @@ pub struct Xhci {
     /// 포트에 연결이 다시 보이면(다시 꽂음) 그때 지운다. 번호는 루트 포트다(허브 뒤 장치의 `d.port` 도 그 허브가 달린 루트 포트).
     /// 허브 뒤 장치만 뽑으면 루트 포트의 CCS 가 1 로 남아 감지되지 않고 기존 5 s 경로로 간다(허브째 뽑으면 빠르게 잡힘)
     gone_ports: [bool; 256],
+    /// 연결 바뀜을 본 루트 포트 (다시 리셋할 때까지) — 그 밑의 허브가 답하지 않으면 허브째 뺐다 꽂은 것
+    root_chg: [bool; 256],
+    /// 대신 보내 달라는 CLEAR_FEATURE(ENDPOINT_HALT) (슬롯, 끝점 주소)
+    clear_req: Option<(u8, u8)>,
+    /// `devs` 의 허브마다: 빠졌나·새로 붙었나 (`replug.rs`)
+    hub_st: [replug::HubSt; DEVS],
 }
 
 impl Xhci {
@@ -445,7 +459,7 @@ impl Xhci {
             evt,
             erst,
             devs: [const { None }; DEVS],
-            pending: [Trb { param: 0, status: 0, control: 0 }; 32],
+            pending: [Trb { param: 0, status: 0, control: 0 }; 64],
             pending_n: 0,
             video_ep: (0, 0),
             video_q: [Trb { param: 0, status: 0, control: 0 }; VIDEO_Q],
@@ -462,6 +476,9 @@ impl Xhci {
             boot_port: 0,
             audio_ok: false,
             gone_ports: [false; 256],
+            root_chg: [false; 256],
+            clear_req: None,
+            hub_st: [replug::HubSt::default(); DEVS],
             err_log: [(0, 0, 0, 0); ERR_LOG],
             err_n: 0,
             n_cmd: 0,
@@ -593,8 +610,10 @@ impl Xhci {
         let addr = self.cmd.push(t).map_err(|_| Error::Ring)?;
         self.db.write32(0, 0);
         self.n_cmd = self.n_cmd.wrapping_add(1);
+        let deadline = self.now_us() + logic::CMD_TIMEOUT_US; // 다른 알림이 와도 늘리지 않는다
         loop {
-            let Some(e) = self.next_event(logic::CMD_TIMEOUT_US) else {
+            let left = deadline.saturating_sub(self.now_us());
+            let Some(e) = (if left == 0 { None } else { self.next_event(left) }) else {
                 return Err(self.command_timed_out(kind));
             };
             if e.trb_type() == TrbType::CommandCompletion as u8 && e.param == addr {
@@ -636,6 +655,7 @@ impl Xhci {
     /// 루트 포트 `p`를 리셋한다(`warm` = USB3 Warm Reset). 끝나길 기다리고 변화 표시를 지우고 회복 시간을 둔다. 리셋이 끝났으면 `true`
     /// (켜졌는지는 PED 로 따로 본다 — PRC 는 실패해도 선다).
     fn port_reset(&mut self, p: u8, warm: bool) -> bool {
+        self.root_chg[usize::from(p)] = false;
         self.gone_ports[usize::from(p)] = false; // 새로 잡으려는 포트: 이전 "빠짐" 표시를 버린다
         let sc = self.portsc(p);
         self.set_portsc(p, (sc & PORTSC_KEEP) | if warm { PORTSC_WPR } else { PORTSC_PR });
@@ -713,7 +733,6 @@ impl Xhci {
                     }
                 }
             };
-            deadline = self.now_us() + self.xfer_limit_us;
             if e.trb_type() != TrbType::TransferEvent as u8 {
                 continue;
             }
@@ -721,6 +740,8 @@ impl Xhci {
                 self.stash(e); // 다른 장치·끝점의 알림 — 나중에 그쪽이 가져간다
                 continue;
             }
+            // 이 전송이 나아갔을 때만 시간을 다시 준다. 남의 알림(USB 소리는 2 ms 마다)으로 늘리면 답 없는 장치를 끝없이 기다린다
+            deadline = self.now_us() + self.xfer_limit_us;
             let c = e.completion_code();
             if e.param == last || c != code::SUCCESS {
                 let _ = ring.retire_to(last);
@@ -828,7 +849,8 @@ impl Xhci {
         self.pending_n = w;
     }
 
-    /// 다른 장치용 전송 완료 알림 보관(가득 차면 가장 오래된 것을 버림).
+    /// 다른 장치용 전송 완료 알림 보관. 가득 차면 여럿 쌓인 끝점(소리처럼 계속 흐르는 것)의 가장 오래된 것을 버린다 —
+    /// 키보드·마우스·패드는 늘 하나만 걸려 있어 그 하나를 버리면 다시 걸지 못해 그 장치가 멎는다.
     fn stash(&mut self, e: Trb) {
         if e.trb_type() != TrbType::TransferEvent as u8 {
             return;
@@ -844,7 +866,8 @@ impl Xhci {
             return;
         }
         if self.pending_n == self.pending.len() {
-            self.pending.copy_within(1.., 0);
+            let i = logic::stash_victim(&self.pending, |e| (e.slot_id(), e.endpoint_id()));
+            self.pending.copy_within(i + 1.., i);
             self.pending_n -= 1;
         }
         self.pending[self.pending_n] = e;
@@ -1318,8 +1341,8 @@ impl Xhci {
         // 자리가 없으면 버퍼가 새지만(부팅 서비스 메모리, 재부팅이면 회수) 8개를 넘는 장치는 이 단계에서 드물다.
     }
 
-    /// 허브: 설정 → 서술자 → 슬롯 문맥에 허브 표시 → 포트마다 전원·리셋 → 뒤 장치 붙이기. USB2 허브만(USB3 허브는 [`Xhci::probe`] 가 쓰지 않고 둠).
-    fn setup_hub(&mut self, t: &BspToken, f: &mut Found, hub: &mut Dev, config_value: u8) -> Result<(), Error> {
+    /// USB2 허브: 설정 → 서술자 → 슬롯 문맥에 허브 표시. 메모리를 잡지 않아 켠 뒤 새로 꽂은 허브에도 쓴다.
+    fn hub_configure(&mut self, hub: &mut Dev, config_value: u8) -> Result<hub_mod::HubDesc, Error> {
         hub.control_out(self, desc::set_configuration(config_value))?;
         let mut hd = [0u8; 9];
         hub.control_in(self, hub_mod::get_hub_descriptor(false, 9), &mut hd)?;
@@ -1340,32 +1363,51 @@ impl Xhci {
         }
         put_ctx(&hub.in_ctx, 1, sc, c64);
         self.command(Trb::configure_endpoint(hub.in_ctx.dev, hub.slot))?;
-        f.hub_ports += h.ports;
         hub.hub_ports = h.ports;
+        Ok(h)
+    }
+
+    /// USB2 허브의 포트마다 전원 켜기
+    fn hub_power(&mut self, hub: &mut Dev) {
+        for port in 1..=hub.hub_ports {
+            let _ = hub.control_out(self, hub_mod::set_port_feature(port, hub_mod::feature::PORT_POWER));
+        }
+    }
+
+    /// 허브: 설정 → 서술자 → 슬롯 문맥에 허브 표시 → 포트마다 전원·리셋 → 뒤 장치 붙이기. USB2 허브만(USB3 허브는 [`Xhci::probe`] 가 쓰지 않고 둠).
+    fn setup_hub(&mut self, t: &BspToken, f: &mut Found, hub: &mut Dev, config_value: u8) -> Result<(), Error> {
+        let h = self.hub_configure(hub, config_value)?;
+        f.hub_ports += h.ports;
         if hub.tier >= 4 {
             return Err(Error::Unsupported("hub nesting too deep"));
         }
-        // 포트마다 전원 켜기
-        for port in 1..=h.ports {
-            let _ = hub.control_out(self, hub_mod::set_port_feature(port, hub_mod::feature::PORT_POWER));
-        }
+        self.hub_power(hub);
         let powered_us = u64::from(h.power_good_ms.max(100)) * 1000;
         self.clk.wait(powered_us, || false);
         self.hub_settle(hub, h.ports, powered_us);
         for port in 1..=h.ports {
             let mut st = [0u8; 4];
-            hub.control_in(self, hub_mod::get_port_status(port), &mut st)?;
+            // 포트 하나가 답하지 않아도 나머지 포트는 본다
+            if hub.control_in(self, hub_mod::get_port_status(port), &mut st).is_err() {
+                f.unsupported += 1;
+                continue;
+            }
             dnote!("hub p{} r{:X} port {}: status {:02X?}", hub.port, hub.route, port, st);
             if !hub_mod::parse_port_status(&st).connected {
                 continue;
             }
             let mut tries = 0u8;
             'again: loop {
-            hub.control_out(self, hub_mod::set_port_feature(port, hub_mod::feature::PORT_RESET))?;
+            if hub.control_out(self, hub_mod::set_port_feature(port, hub_mod::feature::PORT_RESET)).is_err() {
+                f.unsupported += 1;
+                break 'again;
+            }
             let mut ps = hub_mod::parse_port_status(&st);
             for _ in 0..50 {
                 self.clk.wait(10_000, || false);
-                hub.control_in(self, hub_mod::get_port_status(port), &mut st)?;
+                if hub.control_in(self, hub_mod::get_port_status(port), &mut st).is_err() {
+                    break;
+                }
                 ps = hub_mod::parse_port_status(&st);
                 if ps.c_reset || !ps.reset {
                     break;
@@ -1417,11 +1459,8 @@ impl Xhci {
         Ok(())
     }
 
-    /// USB3(SuperSpeed) 허브: 설정 → SS 허브 서술자(0x2A) → 슬롯 문맥에 허브 표시 → SET_HUB_DEPTH → 포트 전원·안정 →
-    /// 연결된 포트 리셋(갇혔으면 따뜻한 리셋) → 뒤 장치를 SuperSpeed 로 붙이기. 순서는 [`crate::hub3`] (USB 3.x 10장, Linux hub.c).
-    /// 기다림은 모두 끝이 있다: 전원·안정 ≤ 약 1 s, 포트 리셋 ≤ 0.8 s × 2.
-    fn setup_hub3(&mut self, t: &BspToken, f: &mut Found, hub: &mut Dev, config_value: u8) -> Result<(), Error> {
-        let t0 = self.now_us();
+    /// USB3 허브: 설정 → 서술자 → 슬롯 문맥에 허브 표시. (포트 수, 전원 안정 ms)
+    fn hub3_configure(&mut self, hub: &mut Dev, config_value: u8) -> Result<(u8, u16), Error> {
         if hub.tier >= 4 {
             return Err(Error::Unsupported("hub nesting too deep"));
         }
@@ -1443,12 +1482,21 @@ impl Xhci {
         }
         put_ctx(&hub.in_ctx, 1, crate::hub3::hub_slot_ctx(sc, ports), c64);
         self.command(Trb::configure_endpoint(hub.in_ctx.dev, hub.slot))?;
-        f.hub_ports += ports;
         hub.hub_ports = ports;
-        dnote!("hub3 p{} r{:X} ports={} depth={} pwr={}ms", hub.port, hub.route, ports, hub.tier, h.power_good_ms);
+        Ok((ports, h.power_good_ms))
+    }
+
+    /// USB3(SuperSpeed) 허브: 설정 → SS 허브 서술자(0x2A) → 슬롯 문맥에 허브 표시 → SET_HUB_DEPTH → 포트 전원·안정 →
+    /// 연결된 포트 리셋(갇혔으면 따뜻한 리셋) → 뒤 장치를 SuperSpeed 로 붙이기. 순서는 [`crate::hub3`] (USB 3.x 10장, Linux hub.c).
+    /// 기다림은 모두 끝이 있다: 전원·안정 ≤ 약 1 s, 포트 리셋 ≤ 0.8 s × 2.
+    fn setup_hub3(&mut self, t: &BspToken, f: &mut Found, hub: &mut Dev, config_value: u8) -> Result<(), Error> {
+        let t0 = self.now_us();
+        let (ports, power_good_ms) = self.hub3_configure(hub, config_value)?;
+        f.hub_ports += ports;
+        dnote!("hub3 p{} r{:X} ports={} depth={} pwr={}ms", hub.port, hub.route, ports, hub.tier, power_good_ms);
         // 허브 깊이: 루트 포트 바로 밑 허브 = 0 (Linux `hdev->level - 1`)
         let depth = hub.tier;
-        let (mask, settle_us) = crate::hub3::power_and_settle(&mut Hub3Io { x: self, d: hub }, depth, ports, h.power_good_ms)?;
+        let (mask, settle_us) = crate::hub3::power_and_settle(&mut Hub3Io { x: self, d: hub }, depth, ports, power_good_ms)?;
         dnote!("hub3 p{} r{:X} settled +{}ms mask={:X}", hub.port, hub.route, settle_us / 1000, mask);
         for port in 1..=ports {
             if let Ok(ps) = crate::hub3::port_status(&mut Hub3Io { x: self, d: hub }, port) {
@@ -1556,6 +1604,7 @@ impl Xhci {
             dead: true,
             revived: 0,
             resets: 0,
+            lost_at: None,
         })
     }
 
@@ -1607,6 +1656,7 @@ impl Xhci {
             dead: false,
             revived: 0,
             resets: 0,
+            lost_at: None,
         };
         self.msc_bring_up(&mut m)?;
         Ok(m)
@@ -1662,7 +1712,7 @@ impl Xhci {
         d.control_out(self, desc::set_configuration(info.config_value))?;
         let (b, i) = self.hid_iface_setup(&mut d, &info, true);
         self.mouse_diag(&mut d, &info, b, i);
-        Ok(Mouse { pipe: self.hid_pipe(t, d, info, 8)?, state: hid::Mouse::new() })
+        Ok(Mouse { pipe: self.hid_pipe(t, d, info, mouse_len(&info))?, state: hid::Mouse::new() })
     }
 
     /// 게임패드·조이스틱: Xbox 360 유선(FF/5D/01) 또는 일반 HID(보고 서술자를 받아 해석). 쓸 수 없는 HID(키보드류·모르는 용도)는 지원 안 함.
@@ -1688,11 +1738,15 @@ impl Xhci {
         let n = usize::from(g.report_desc_len).min(rd.len());
         d.control_in(self, hid::get_report_descriptor(info.iface, n as u16), &mut rd[..n])?;
         let map = padmap::ReportMap::parse(&rd[..n]).ok_or(Error::Unsupported("HID report descriptor"))?;
+        let hp = hidpad::HidPad::parse(&rd[..n]).unwrap_or_default();
+        let mut map = map;
+        if hp.kind != hidpad::PadType::None && matches!(map.kind, padmap::Kind::Other | padmap::Kind::Keyboard) {
+            map.kind = padmap::Kind::Gamepad; // 첫 모음은 다른 것(소비자 키·제조사용)이고 뒤 모음이 패드 (9.0.23 은 패드 해석이 되면 받았음)
+        }
         if !matches!(map.kind, padmap::Kind::Joystick | padmap::Kind::Gamepad | padmap::Kind::Mouse | padmap::Kind::Pointer) {
             return Err(Error::Unsupported("HID device kind"));
         }
         let len = map.max_report_bytes.clamp(1, 64);
-        let hp = hidpad::HidPad::parse(&rd[..n]).unwrap_or_default();
         dnote!("pad if{} ep {:02X} mps {} int {} report {} bytes, usage {:?}, gamepad {}", info.iface, info.ep_addr, info.max_packet, info.interval, len, map.kind, hp.kind != hidpad::PadType::None);
         for (i, line) in rd[..n].chunks(32).enumerate() {
             dnote!("pad desc {:03X}: {:02X?}", i * 32, line);
@@ -1803,7 +1857,7 @@ impl Xhci {
         if let Some((mi, inr)) = m {
             let (b, i) = self.hid_iface_setup(d, &mi, true);
             self.mouse_diag(d, &mi, b, i);
-            let ring = inr.reuse(ctx::dci(mi.ep_addr), mi.ep_addr, 8, d.tt.is_none());
+            let ring = inr.reuse(ctx::dci(mi.ep_addr), mi.ep_addr, mouse_len(&mi), d.tt.is_none());
             entries = entries.max(ctx::dci(mi.ep_addr));
             self.config_in_ep(d, &mi, ring, entries)?;
         }
@@ -1861,7 +1915,7 @@ impl Xhci {
             flags |= 1 << dci;
             max_dci = max_dci.max(dci);
             put_ctx(&d.in_ctx, 1 + dci, ctx::endpoint(EpType::BulkIn, info.in_max_packet, 0, 0, ring_dev, 512), c64);
-            inr = Some(InRing::new(ProducerRing::new(DmaTrbs(ring_buf), ring_dev).map_err(|_| Error::Ring)?, rep, dci, info.in_ep, 64, d.tt.is_none()));
+            inr = Some(InRing::new(ProducerRing::new(DmaTrbs(ring_buf), ring_dev).map_err(|_| Error::Ring)?, rep, dci, info.in_ep, usize::from(info.in_max_packet).clamp(64, MIDI_IN_MAX), d.tt.is_none()));
         }
         if info.out_ep != 0 {
             let ring_buf = pci.dma_alloc(t, RING_PAGES).ok_or(Error::Alloc)?;
@@ -2265,6 +2319,9 @@ impl Dev {
     fn control_in(&mut self, x: &mut Xhci, setup: desc::Setup, out: &mut [u8]) -> Result<(), Error> {
         self.control_retry(x, |d, x| {
             let len = out.len() as u32;
+            // 짧게 답하면 뒤쪽에 앞 요청의 찌꺼기가 남지 않게
+            out.fill(0);
+            d.io.write_bytes(IO_CTRL, out);
             let trbs = [Trb::setup_stage(setup, 3), Trb::data_stage(d.io.dev_at(IO_CTRL), len, true), Trb::status_stage(false)];
             let (c, _) = x.transfer(d.slot, d.port, 1, &mut d.ep0, &d.out_ctx, &trbs)?;
             if c != code::SUCCESS && c != code::SHORT_PACKET {
@@ -2458,7 +2515,9 @@ impl InRing {
         let _ = self.ring.retire_to(e.param);
         self.armed = false;
         let ok = x.recover_endpoint(slot, self.dci, &mut self.ring, oc);
-        if c == code::STALL {
+        // STALL 말고도 끝점을 되살리면 우리 쪽 순번이 0 이 된다: 장치 쪽도 맞춘다(안 맞추면 다음 보고 하나가 조용히 버려짐 — 키 뗌이면 눌린 채).
+        // 끊긴 장치에 되풀이하지 않게 처음 몇 번만
+        if c == code::STALL || self.errs <= 4 {
             self.need_clear = true;
         }
         self.hold_until = x.now_us() + logic::error_backoff_us(self.errs);
@@ -2471,11 +2530,13 @@ impl InRing {
     }
 
     /// STALL 이었다면 장치 쪽 끝점 멈춤을 푼다(CLEAR_FEATURE(ENDPOINT_HALT)). `d` = 이 끝점이 속한 장치(없으면 못 함).
-    fn clear_if_needed(&mut self, x: &mut Xhci, d: Option<&mut Dev>) {
+    fn clear_if_needed(&mut self, x: &mut Xhci, slot: u8, d: Option<&mut Dev>) {
         if self.need_clear {
             self.need_clear = false;
             if let Some(d) = d {
                 let _ = d.control_out(x, desc::clear_halt(self.addr));
+            } else {
+                x.clear_req = Some((slot, self.addr)); // 무선 수신기의 마우스 쪽: 장치를 들고 있는 키보드 쪽이 대신 보낸다
             }
         }
     }
@@ -2510,7 +2571,16 @@ impl HidPipe {
         }
         let own = if self.shared { None } else { self.d.as_mut() };
         let got = self.inr.poll(x, self.slot, own.as_ref().map(|d| &d.out_ctx), r);
-        self.inr.clear_if_needed(x, own);
+        if let (Some((s, addr)), Some(_)) = (x.clear_req, own.as_ref())
+            && s == self.slot
+        {
+            x.clear_req = None;
+            if let Some(d) = self.d.as_mut() {
+                let _ = d.control_out(x, desc::clear_halt(addr));
+            }
+        }
+        let own = if self.shared { None } else { self.d.as_mut() };
+        self.inr.clear_if_needed(x, self.slot, own);
         got
     }
 
@@ -2777,7 +2847,7 @@ impl r8152::Env for NicEnv<'_> {
     /// 걸어 둔 벌크 IN 요청이 끝났으면 그 데이터를, 아니면 시간 초과로 돌려준다(기다리지 않음 — `timeout_ms` 는 쓰지 않는다).
     fn bulk_in(&mut self, _ep: u8, buf: &mut [u8], _timeout_ms: u32) -> Result<usize, r8152::BulkErr> {
         let got = self.inr.poll_len(self.x, self.d.slot, Some(&self.d.out_ctx), buf);
-        self.inr.clear_if_needed(self.x, Some(&mut *self.d));
+        self.inr.clear_if_needed(self.x, 0, Some(&mut *self.d));
         match got {
             Some(n) => Ok(n),
             None => Err(r8152::BulkErr::Timeout),
@@ -2972,7 +3042,7 @@ impl Nic {
         x.pump();
         if self.ecm.is_some() {
             let got = self.inr.poll_len(x, self.d.slot, Some(&self.d.out_ctx), out).unwrap_or(0);
-            self.inr.clear_if_needed(x, Some(&mut self.d));
+            self.inr.clear_if_needed(x, 0, Some(&mut self.d));
             return got;
         }
         if let Some(n) = self.with_asix(x, &mut |_| {}, |drv, env| drv.rx(env, out)) {
@@ -3032,9 +3102,9 @@ impl Midi {
     /// 장치가 보낸 MIDI 를 꾸러미마다 `f(케이블, 바이트들)` 로 준다. 기다리지 않는다. 받은 꾸러미 수를 돌려준다.
     pub fn poll(&mut self, x: &mut Xhci, f: &mut dyn FnMut(u8, &[u8])) -> usize {
         let Some(inr) = self.inr.as_mut() else { return 0 };
-        let mut r = [0u8; 64];
+        let mut r = [0u8; MIDI_IN_MAX];
         let got = inr.poll(x, self.d.slot, Some(&self.d.out_ctx), &mut r);
-        inr.clear_if_needed(x, Some(&mut self.d));
+        inr.clear_if_needed(x, 0, Some(&mut self.d));
         if got { midi::parse_events(&r, f) } else { 0 }
     }
 
@@ -3105,6 +3175,8 @@ pub struct Msc {
     revived: u8,
     /// 명령이 성공하지 못한 채 이어서 한 포트 리셋 횟수 ([`PORT_RESETS`] 까지, 명령이 되면 0)
     resets: u8,
+    /// 제자리 살리기가 실패한 자리 (묶음, 포트) — [`Xhci::watch_stick`] 이 빠진 것으로 알리고 다시 잡는다
+    lost_at: Option<(usize, u8)>,
 }
 
 /// BOT 리셋으로도 안 될 때 그 자리에서 포트를 리셋해 다시 잡는 횟수 (명령이 하나도 안 된 채 이어서)

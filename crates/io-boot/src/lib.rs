@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-21
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! 예약 코어 파일 서비스 켜기·끄기 (UEFI): 에뮬 껍데기(S1)와 시험 프로그램이 같이 쓰는 "한 번에 켜는" 묶음.
 //!
 //! [`Storage::start`]:
@@ -596,12 +596,12 @@ impl IoState {
         let x = &mut self.vol.disk_mut().x;
         let mut gone = [None; INPUTS * 2];
         let mut n = 0;
-        for k in self.kbds.iter_mut().flatten() {
+        for (i, k) in self.kbds.iter_mut().enumerate().filter_map(|(i, k)| Some((i as u8, k.as_mut()?))) {
             if let Some(g) = x.watch_kbd(k) {
                 gone[n] = Some(g);
                 n += 1;
                 if let Some(tx) = self.key_tx.as_ref() {
-                    let _ = tx.push([0; 8]); // 모든 키 뗌
+                    let _ = tx.push([0, i, 0, 0, 0, 0, 0, 0]); // 이 키보드의 모든 키 뗌
                 }
             }
         }
@@ -692,17 +692,24 @@ impl IoState {
         let (pad, pad2, pad_tx, mice, mouse_tx) = unsafe { (&mut (*p).pad, &mut (*p).pad2, &(*p).pad_tx, &mut (*p).mice, &(*p).mouse_tx) };
         // SAFETY: 위와 같음.
         let (midi, midi_out, midi_dead, midi_in) = unsafe { (&mut (*p).midi, &mut (*p).midi_out, &mut (*p).midi_dead, &(*p).midi_in) };
-        for (k, tx) in kbds.iter_mut().flatten().filter_map(|k| Some((k, key_tx.as_ref()?))) {
-            while let Some(r) = k.poll_report(x) {
-                if tx.push(r).is_err() {
-                    break; // 가득이면 버린다(메인이 오래 안 읽음)
+        // 고리가 가득이면 꺼내지 않고 장치에 둔다 — 버리면 맨 끝의 "뗌"이 사라져 눌린 채 남는다
+        for (i, k, tx) in kbds.iter_mut().enumerate().filter_map(|(i, k)| Some((i as u8, k.as_mut()?, key_tx.as_ref()?))) {
+            while tx.free() > 0
+                && let Some(mut r) = k.poll_report(x)
+            {
+                if r[2] == 1 {
+                    continue; // 롤오버 오류 보고(키가 너무 많음): 키 정보가 없으므로 넘기지 않는다 (펌웨어 길 `usbkbd` 와 같음)
                 }
+                r[1] = i; // 늘 0 인 칸에 몇째 키보드인지 (키보드 + 숫자판처럼 둘일 때 서로의 키를 떼지 않게)
+                let _ = tx.push(r);
             }
         }
         for (idx, pad) in [pad.as_mut(), pad2.as_mut()].into_iter().enumerate() {
             if let (Some(p), Some(tx)) = (pad, pad_tx.as_ref()) {
                 let kind = p.usage_kind();
-                while let Some(st) = p.poll(x) {
+                while tx.free() > 0
+                    && let Some(st) = p.poll(x)
+                {
                     if tx.push((kind, PadState { idx: idx as u8, ..st })).is_err() {
                         break; // 가득이면 버린다(메인은 최신 것만 보면 된다)
                     }
@@ -710,7 +717,8 @@ impl IoState {
             }
         }
         for (m, tx) in mice.iter_mut().flatten().filter_map(|m| Some((m, mouse_tx.as_ref()?))) {
-            if let Some(e) = m.poll(x) {
+            if tx.free() > 0
+                && let Some(e) = m.poll(x) {
                 let _ = tx.push(e);
             }
         }
@@ -1546,6 +1554,7 @@ impl Storage {
                 *m = x.spare_mouse(t);
             }
             holder = x.spare_holder(t);
+            x.spare_hubs(t, 4);
         }
         store_pad_mask(&pad, &pad2);
         store_input_mask(&kbds, &mice);

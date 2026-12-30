@@ -1,4 +1,4 @@
-﻿// made in Kim.T.W. 수정일 : 2026-12-07
+﻿// made in Kim.T.W. 수정일 : 2026-12-30
 //! 해독기 본체: 저장소(파라미터 세트 활성화·접근 단위 경계)·슬라이스 데이터·가림·`decode` (원본 `h264bsd_storage.c`·`h264bsd_slice_data.c`·`h264bsd_conceal.c`·`h264bsd_decoder.c`).
 //!
 //! 메모리: 매크로블록 정보·슬라이스 그룹 지도·그림 영역은 호출 쪽이 빌려준다(모자라면 `MEMALLOC_ERROR`). 파라미터 세트는 SPS·PPS 각 4 개까지 보관한다
@@ -75,7 +75,7 @@ pub struct Decoder<'a> {
     curr_data: u32,
     prev_nal_unit: NalUnit,
     slice_header: [SliceHeader; 2],
-    prev_buf_not_finished: bool,
+    pub(super) prev_buf_not_finished: bool,
     prev_buf_pointer: usize,
     prev_bytes_consumed: u32,
     strm_start: usize,

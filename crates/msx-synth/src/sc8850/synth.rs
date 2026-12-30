@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-12
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! SC-8850 을 GS 음원 자리([`GsSynth`])에 꽂는 껍데기: 32 kHz 로 도는 보드를 48 kHz 로 바꿔 주고(거르는 변환, [`crate::resample`]) 24비트 소리를 16비트로 줄인다.
 //! 롬(CPU 64 KiB · 데이터 플래시 2 MiB · 웨이브 32 MiB)은 호출 쪽이 끝까지 들고 있다가 빌려 준다 (`'static`).
 //! 프로그램 플래시 1 MiB 는 보드가 복사해 가진다 (펌웨어가 지우고 쓰는 곳).
@@ -27,6 +27,8 @@ pub struct Sc8850Synth {
     steps: u32,
     /// 48 kHz 변환기 (2026-12-12 선형 보간 → 거르는 변환, [`crate::resample`])
     rs: crate::resample::Resampler,
+    /// 몰려 온 MIDI: 보드의 받는 자리가 빌 때마다 이어 넣는다 (자리가 없으면 보드가 말없이 버렸음)
+    wire: crate::wire::WireQueue,
     par: Option<&'static (dyn ParRun + Sync)>,
     /// 앞 단추 판 (값 다이얼 비트 [`ENC_DEC`]·[`ENC_INC`] 가 새로 눌린 때만 한 칸 돌리려고)
     btn: u32,
@@ -57,6 +59,7 @@ impl Sc8850Synth {
             cur: [0; 2],
             steps: 0,
             rs: crate::resample::Resampler::new(),
+            wire: crate::wire::WireQueue::new(),
             par: None,
             btn: 0,
         }
@@ -95,10 +98,20 @@ impl Sc8850Synth {
         self.cur = [0; 2];
         self.steps = 0;
         self.rs.design(SAMPLE_RATE);
+        self.wire.clear();
         true
     }
 
+    /// 기다리는 바이트를 보드에 자리가 있는 만큼
+    fn drain(&mut self) {
+        while self.wire.backlog() > 0 && self.board.midi_room() {
+            let Some(b) = self.wire.tick(0) else { break };
+            self.board.usb_midi_in0(&[b]);
+        }
+    }
+
     fn pull(&mut self) {
+        self.drain();
         let roms = BoardRoms::new(self.cpu, self.data, self.wave);
         let (l, r) = match self.par {
             Some(p) => self.board.render_sample_par(&roms, p),
@@ -123,8 +136,17 @@ impl GsSynth for Sc8850Synth {
 
     fn midi(&mut self, b: u8) {
         if self.ready {
-            self.board.usb_midi_in0(&[b]);
+            self.wire.push(b);
+            self.drain();
         }
+    }
+
+    fn midi_dropped(&self) -> u32 {
+        self.wire.dropped()
+    }
+
+    fn midi_backlog(&self) -> u32 {
+        self.wire.backlog()
     }
 
     fn reset(&mut self) {

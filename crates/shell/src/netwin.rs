@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-19
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! 네트워크 창 (3차 C) — 9.0.23 `kernel/fe_net.inc`(대화 창 18) 의 **유선** 부분과 인터넷 시간 맞춤(`ntp_step`·`ntp_apply`, `src/ntpc.inc`).
 //!
 //! 줄(9.0.23 `net_rows` 의 유선 창 차례): 유선 켜기 · 부팅시 기다리는 시간 · 시간 자동 맞춤 · 시간 서버 · 시간대 · 주소 설정(자동 DHCP/수동) · IP · 마스크 · 게이트웨이 · DNS,
@@ -102,6 +102,11 @@ impl NetCtl for io_boot::NetProxy {
     fn mac(&self) -> [u8; 6] {
         io_boot::NetProxy::mac(self)
     }
+}
+
+/// 입력한 주소를 받아도 되는가. `host` = IP·게이트웨이 칸: 한 대의 주소여야 함 (0.0.0.0 = 없음 은 됨)
+pub fn addr_ok(s: &str, host: bool) -> bool {
+    parse_ip(s).is_some_and(|a| !host || a == [0; 4] || net::one_host(a))
 }
 
 /// "a.b.c.d" → 주소 (9.0.23 `net_parse_ip`: 칸마다 숫자 1~3 자리·255 이하, 정확히 4 칸, 다른 글자 없음)
@@ -907,7 +912,7 @@ impl<'a> NetWin<'a> {
             K_ESC => self.edit = None,
             K_ENTER | 0x9C => {
                 let s = self.ebuf;
-                if !s.is_empty() && parse_ip(s.as_str()).is_none() {
+                if !s.is_empty() && !addr_ok(s.as_str(), matches!(r, Row::Ip | Row::Gw)) {
                     self.say(tr(S::NwBadAddr), true);
                     return;
                 }

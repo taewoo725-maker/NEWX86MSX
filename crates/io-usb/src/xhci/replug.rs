@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-21
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! USB 장치를 뺐다 다시 꽂기. IO 코어가 이따금(0.5 초) [`Xhci::watch_stick`]·[`Xhci::watch_new`] 와 빠짐 살피기
 //! ([`Xhci::watch_pad`]·[`Xhci::watch_kbd`]·[`Xhci::watch_mouse`])를 부른다. 펌웨어를 부르지 않고 메모리를 새로 잡지 않는다:
 //! 처음 열거 때(또는 넘겨받기 전에 빈 손잡이로) 잡은 버퍼·링을 그대로 써서 슬롯·주소·끝점을 다시 만든다.
@@ -26,6 +26,8 @@ pub enum Attach {
     Pad,
     /// USB 오디오(재생) — 빈 버퍼(`AudioSlot`)에 붙임
     Audio,
+    /// 허브 (그 뒤 장치는 다음 살피기부터 하나씩 붙는다)
+    Hub,
     /// 쓸 수 있는 장치인데 빈 손잡이가 없다
     NoSpare,
     /// 쓰지 않는 장치 (또는 저장장치 손잡이가 모두 차 있는 USB 메모리)
@@ -41,6 +43,7 @@ impl Attach {
             Self::KbdMouse => "kbd+mouse",
             Self::Pad => "pad",
             Self::Audio => "audio",
+            Self::Hub => "hub",
             Self::NoSpare => "out of spare handles",
             Self::Other => "other",
         }
@@ -48,7 +51,7 @@ impl Attach {
 
     /// 손잡이에 붙였나
     pub fn taken(self) -> bool {
-        matches!(self, Self::Kbd | Self::Mouse | Self::KbdMouse | Self::Pad | Self::Audio)
+        matches!(self, Self::Kbd | Self::Mouse | Self::KbdMouse | Self::Pad | Self::Audio | Self::Hub)
     }
 }
 
@@ -83,6 +86,17 @@ pub struct Gone {
     pub slot: u8,
 }
 
+/// 들고 있는 허브 하나의 켠 뒤 상태
+#[derive(Clone, Copy, Default)]
+pub(super) struct HubSt {
+    /// 허브째 빠졌다: 그 뒤 장치는 모두 빠진 것으로 본다
+    lost: bool,
+    /// 빠진 허브의 자리를 다시 꽂힌 자리로 한 번 알렸다
+    told: bool,
+    /// 새로 붙인 허브: 지켜보기가 그 포트들을 모두 빈 자리로 보고 시작해야 한다
+    fresh: bool,
+}
+
 /// 지켜보기 상태.
 #[derive(Default)]
 pub struct Replug {
@@ -90,8 +104,8 @@ pub struct Replug {
     empty: [u32; GROUPS],
     /// 지난번에 새 연결이 보인 포트(두 번 이어 보여야 잡는다)
     seen: [u32; GROUPS],
-    /// 이번에 빠진 뒤 다시 잡기에 실패한 횟수
-    failed: u8,
+    /// 자리마다 다시 잡기에 이어 실패한 횟수 (그 자리가 비면 0)
+    failed: [[u8; PORTS as usize]; GROUPS],
 }
 
 impl Gone {
@@ -183,6 +197,15 @@ impl Xhci {
             st.empty[at.0] |= 1 << (at.1 - 1);
             return Some(StickEvent::Removed);
         }
+        // 제자리 살리기가 실패해 빈 손잡이가 됐다: 빠진 것으로 알리고 그 자리를 다시 잡아 본다 (횟수 한도까지)
+        if let Some((g, p)) = m.lost_at.take() {
+            if m.revived < REVIVES && g < GROUPS {
+                m.revived += 1;
+                st.empty[g] |= 1 << (p - 1);
+                st.failed[g][usize::from(p) - 1] = 0;
+            }
+            return Some(StickEvent::Removed);
+        }
         // 비어 있던 자리에 새로 꽂힌 것이 있는지 본다
         let (g, p) = self.next_new(st, &[taken])?;
         let r = self.attach_stick(m, g, p, take);
@@ -229,6 +252,9 @@ impl Xhci {
     #[allow(clippy::needless_range_loop)] // 묶음 번호는 배열 자리이면서 포트를 읽는 곳
     fn next_new(&mut self, st: &mut Replug, skip: &[Option<(usize, u8)>]) -> Option<(usize, u8)> {
         for g in 0..GROUPS {
+            if g > 0 && core::mem::take(&mut self.hub_st[g - 1].fresh) {
+                (st.empty[g], st.seen[g], st.failed[g]) = (u32::MAX, 0, [0; PORTS as usize]);
+            }
             for p in 1..=self.group_ports(g) {
                 let bit = 1u32 << (p - 1);
                 if skip.contains(&Some((g, p))) {
@@ -238,11 +264,14 @@ impl Xhci {
                 if !l.connected {
                     st.empty[g] |= bit;
                     st.seen[g] &= !bit;
-                    st.failed = 0; // 자리가 비면 다음 장치는 처음부터 다시 해 본다
+                    st.failed[g][usize::from(p) - 1] = 0; // 자리가 비면 다음 장치는 처음부터 다시 해 본다
                     continue;
                 }
                 if st.empty[g] & bit == 0 {
-                    continue; // 원래부터 꽂혀 있던 장치
+                    if !self.hub_back(g, p) {
+                        continue; // 원래부터 꽂혀 있던 장치
+                    }
+                    st.empty[g] |= bit; // 허브를 아주 빨리 뺐다 꽂았다
                 }
                 if st.seen[g] & bit == 0 {
                     st.seen[g] |= bit; // 접점이 안정되게 다음 번까지 기다린다
@@ -258,8 +287,9 @@ impl Xhci {
 
     /// 잡기에 실패했을 때: 지원 안 하는 장치는 두고, 그 밖의 실패(막 꽂혀 준비 안 됨 등)는 몇 번 더 해 본다.
     fn retry_later(st: &mut Replug, g: usize, p: u8, e: Error) {
-        st.failed = st.failed.saturating_add(1);
-        if st.failed < TRIES && !matches!(e, Error::Unsupported(_)) {
+        let n = &mut st.failed[g][usize::from(p) - 1];
+        *n = n.saturating_add(1);
+        if *n < TRIES && !matches!(e, Error::Unsupported(_)) {
             st.empty[g] |= 1 << (p - 1);
         }
     }
@@ -349,7 +379,9 @@ impl Xhci {
         }
         let shift = 4 * u32::from(d.tier - 1);
         let (route, port) = (d.route & !(0xf << shift), ((d.route >> shift) & 0xf) as u8);
-        let i = self.devs.iter().position(|h| h.as_ref().is_some_and(|h| h.port == d.port && h.tier == d.tier - 1 && h.route == route))?;
+        let is = |h: &Option<Dev>| h.as_ref().is_some_and(|h| h.hub_ports != 0 && h.port == d.port && h.tier == d.tier - 1 && h.route == route);
+        // 같은 자리에 빠진 허브와 새 허브가 함께 있으면 새 것을
+        let i = (0..DEVS).find(|&i| !self.hub_st[i].lost && is(&self.devs[i])).or_else(|| (0..DEVS).find(|&i| is(&self.devs[i])))?;
         Some((i, port))
     }
 
@@ -363,6 +395,7 @@ impl Xhci {
             self.gone_ports[usize::from(p)] = false; // 연결이 보인다(다시 꽂음)
         }
         if changed {
+            self.root_chg[usize::from(p)] = true;
             self.set_portsc(p, (sc & PORTSC_KEEP) | PORTSC_CSC);
         }
         Some(Look { connected: sc & PORTSC_CCS != 0, changed })
@@ -370,11 +403,101 @@ impl Xhci {
 
     /// 칸 `i` 의 장치가 허브면 포트 수(아니면 0).
     fn hub_port_count(&self, i: usize) -> u8 {
+        if self.hub_st[i].lost {
+            return 0;
+        }
         self.devs[i].as_ref().map_or(0, |h| h.hub_ports.min(15))
     }
 
     /// 칸 `i` 허브의 포트 상태(허브가 답하지 않으면 `None`). 연결 바뀜 표시는 지운다.
     fn look_hub(&mut self, i: usize, port: u8) -> Option<Look> {
+        const GONE: Look = Look { connected: false, changed: true };
+        if self.hub_st[i].lost || self.hub_unplugged(i, false) {
+            return Some(GONE);
+        }
+        let r = self.ask_hub(i, port);
+        if r.is_none() && self.hub_unplugged(i, true) {
+            return Some(GONE);
+        }
+        r
+    }
+
+    /// 칸 `i` 의 허브가 빠졌는지 그 윗자리로 가려 표시한다. `silent` = 방금 허브가 답하지 않았다(그때는 "연결 바뀜"도 빠진 것으로 — 아주 빨리 뺐다 꽂음).
+    fn hub_unplugged(&mut self, i: usize, silent: bool) -> bool {
+        let Some((port, up)) = self.devs[i].as_ref().map(|h| (h.port, self.parent_of(h))) else { return false };
+        let sc = self.portsc(port);
+        let gone = match up {
+            _ if sc != u32::MAX && sc & PORTSC_CCS == 0 => true,
+            Some((u, _)) if self.hub_st[u].lost => true,
+            _ if !silent => false,
+            None => self.root_chg[usize::from(port)] || (sc != u32::MAX && sc & PORTSC_CSC != 0),
+            Some((u, p)) => self.look_hub(u, p).is_some_and(|l| !l.connected || l.changed),
+        };
+        if gone {
+            dnote!("hub removed p{port} i{i}");
+            self.hub_st[i] = HubSt { lost: true, told: false, fresh: false };
+        }
+        gone
+    }
+
+    /// 자리 (묶음, 포트)가 빠진 허브의 자리인가 (허브마다 한 번만 `true`)
+    fn hub_back(&mut self, g: usize, p: u8) -> bool {
+        for i in 0..DEVS {
+            if self.hub_st[i].lost && !self.hub_st[i].told && self.devs[i].as_ref().is_some_and(|h| self.place_of(h) == (g, p)) {
+                self.hub_st[i].told = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 켠 뒤에 꽂을 허브용 빈 버퍼 `n` 벌 (메인 코어, 넘겨받기 전에). USB3 허브 하나는 USB2 쪽까지 둘을 쓴다
+    pub fn spare_hubs(&mut self, t: &BspToken, n: usize) {
+        for _ in 0..n {
+            if !self.devs.iter().any(Option::is_none) {
+                return;
+            }
+            let Some(d) = self.spare_dev(t) else { return };
+            self.keep(d);
+        }
+    }
+
+    /// 주소를 준 허브 `d` 를 설정해 들고 있는 칸에 넣는다. `d` 에는 그 칸의 빈 버퍼가 남는다. 그 뒤 장치는 다음 살피기들이 붙인다.
+    fn adopt_hub(&mut self, d: &mut Dev, config_value: u8) -> Result<(), Error> {
+        if d.tier >= 4 {
+            return Err(Error::Unsupported("hub nesting too deep"));
+        }
+        // 같은 자리의 빠진 허브 → 빈 버퍼 → 다른 빠진 허브
+        let same = |h: &Dev| h.port == d.port && h.route == d.route && h.tier == d.tier;
+        let lost = |x: &Self, i: usize| x.hub_st[i].lost;
+        let i = (0..DEVS)
+            .find(|&i| lost(self, i) && self.devs[i].as_ref().is_some_and(same))
+            .or_else(|| (0..DEVS).find(|&i| self.devs[i].as_ref().is_some_and(|h| h.slot == 0 && h.port == 0)))
+            .or_else(|| (0..DEVS).find(|&i| lost(self, i)))
+            .ok_or(Error::Unsupported("no spare hub buffer"))?;
+        if d.speed.is_super() {
+            let (ports, _) = self.hub3_configure(d, config_value)?;
+            let _ = d.control_out(self, hub_mod::set_hub_depth(d.tier));
+            for p in 1..=ports {
+                let _ = d.control_out(self, hub_mod::set_port_feature(p, hub_mod::feature::PORT_POWER));
+            }
+        } else {
+            self.hub_configure(d, config_value)?;
+            self.hub_power(d);
+        }
+        if let Some(h) = self.devs[i].as_mut() {
+            core::mem::swap(h, d);
+        }
+        // 옛 허브의 슬롯은 이제야 돌려준다 (그 뒤 장치들은 앞선 살피기에서 이미 치웠다)
+        if d.slot != 0 {
+            self.disable_slot(d.slot);
+        }
+        (d.slot, d.port, d.hub_ports) = (0, 0, 0);
+        self.hub_st[i] = HubSt { lost: false, told: false, fresh: true };
+        Ok(())
+    }
+
+    fn ask_hub(&mut self, i: usize, port: u8) -> Option<Look> {
         let mut h = self.devs[i].take()?;
         let mut st = [0u8; 4];
         let r = h.control_in(self, hub_mod::get_port_status(port), &mut st);
@@ -415,6 +538,17 @@ impl Xhci {
     fn adopt_any(&mut self, d: &mut Dev, slot: u8, take: &mut Takers<'_, '_>) -> (Attach, u16, u16) {
         let (vid, pid) = (d.device.vendor, d.device.product);
         let cfg = d.cfg;
+        d.hub_ports = 0;
+        if let Some((cv, ..)) = desc::find_hub(&cfg[..d.cfg_len]) {
+            let r = self.adopt_hub(d, cv);
+            dnote!("usb new hub {vid:04X}:{pid:04X} {r:?}");
+            if r.is_err() {
+                self.disable_slot(slot);
+                self.purge_slot(slot);
+            }
+            d.slot = 0;
+            return (if r.is_ok() { Attach::Hub } else { Attach::Other }, vid, pid);
+        }
         let kind = hotplug::classify(&cfg[..d.cfg_len]);
         let what = match kind {
             hotplug::NewDev::KbdMouse { .. } | hotplug::NewDev::Kbd(_) | hotplug::NewDev::Mouse(_) => match self.adopt_input(d, &kind, take.kbds, take.mice) {
@@ -571,6 +705,7 @@ impl Xhci {
         }
         if !same {
             m.dead = true;
+            m.lost_at = Some(at);
         }
         same
     }

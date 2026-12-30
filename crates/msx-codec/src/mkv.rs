@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-22
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! MKV(Matroska) 풀기: 머리(Info·Tracks)만 읽어 열고, 블록 위치는 **재생하면서 조금씩** 걸어가며 얻는다 (MP4 같은 위치 표가 없어 통째로 훑으면 오래 걸림).
 //! 탐색은 Cues(찾아보기 표)가 있으면 그것으로, 없으면 Cluster 를 건너뛰며 찾는다. 해독은 안 한다.
 //! 영상은 H.264, 소리는 AAC 와 PCM 16비트만. 압축(ContentEncoding)된 트랙은 고르지 않는다.
@@ -361,7 +361,7 @@ impl Walker {
 
     fn laced(&mut self) -> Frame {
         let i = self.li;
-        let f = Frame { off: self.loff, size: self.lace[i], ms: self.lms.saturating_add((i as u64 * self.frame_ns / 1_000_000) as u32), key: self.lkey };
+        let f = Frame { off: self.loff, size: self.lace[i], ms: self.lms.saturating_add(((i as u64).saturating_mul(self.frame_ns) / 1_000_000) as u32), key: self.lkey };
         self.loff += f.size;
         self.li += 1;
         f

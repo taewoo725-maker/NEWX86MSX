@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-27
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! UEFI 경계 — 펌웨어 표·콘솔·대기·MP Services. 모든 공개 함수는 [`BspToken`]을 요구한다(메인 코어 전용).
 //!
 //! 구조체는 필요한 칸까지만 UEFI 규격 순서대로 정의한다.
@@ -1021,6 +1021,13 @@ pub fn heat_guard() -> u32 {
     let Some(temp) = read_core_temp_c() else { return cap };
     let mut top = CAP_TOP.load(Ordering::Relaxed);
     if top == 0 {
+        // 옛 Atom(27h·35h·36h)은 이 레지스터(1ADh)가 문서에 없다 — 없는 것을 읽으면 그 자리에서 멈춘다
+        #[allow(unused_unsafe)]
+        // SAFETY: CPUID 는 부작용이 없다.
+        let sig = unsafe { core::arch::x86_64::__cpuid(1).eax };
+        if matches!(crate::cpuinfo::family_model(sig).1, 0x27 | 0x35 | 0x36) {
+            return cap;
+        }
         // 터보 최고 배수 (1 코어). 말이 안 되는 값이면 막지 않는다
         top = (rdmsr(0x1AD) & 0xFF) as u32;
         if !(CAP_FLOOR..=80).contains(&top) {

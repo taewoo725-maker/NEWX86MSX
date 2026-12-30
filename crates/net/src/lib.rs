@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-08
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! 네트워크 접착 — smoltcp(IP 스택) 위에서 MSX 네트워크 카트리지의 호스트 쪽(`msx_core::netcard::NetHost`)을 구현한다.
 //!
 //! 9.0.23 의 `kernel/net/nethost_lwip.c`(lwIP → `NetHost`)에 해당한다: 같은 `NC_*` 코드, TCP 핸들 4 + UDP 핸들 4, 닫힌 연결의 남은 자료는 MSX 가 읽을 때까지 보관,
@@ -44,6 +44,9 @@ const ICMP_IDENT: u16 = 0x5845;
 const NSLOT: usize = NTCP + NUDP + 4;
 /// 연결이 이 시간 동안 아무 일이 없으면 깨진 것을 "시간 초과" 로 본다 (ms)
 const TCP_TIMEOUT_MS: u64 = 30_000;
+/// 연결된 뒤: 조용하면 이만큼마다 살아 있는지 묻고, 이만큼 대답이 없으면 끊음
+const TCP_KEEP_MS: u64 = 15_000;
+const TCP_DEAD_MS: u64 = 120_000;
 /// 닫는 중인 소켓을 놔두는 최대 시간 (ms)
 const LINGER_MS: u64 = 4_000;
 
@@ -465,6 +468,11 @@ pub struct Net<'a> {
     ours_seq: u16,
 }
 
+/// 한 대를 가리키는 주소인가 (0.0.0.0·방송·모둠 주소가 아님)
+pub fn one_host(ip: [u8; 4]) -> bool {
+    ip != [0; 4] && ip != [255; 4] && !(224..240).contains(&ip[0])
+}
+
 fn dhcp_socket<'a>() -> dhcpv4::Socket<'a> {
     let mut s = dhcpv4::Socket::new();
     retry_every(&mut s, DHCP_RETRY_S);
@@ -779,6 +787,11 @@ impl<'a> Net<'a> {
     }
 
     fn apply(&mut self, cidr: Ipv4Cidr, gw: Option<Ipv4Address>, dns: &[Ipv4Address]) {
+        // 한 대의 주소가 아닌 것(방송 255.255.255.255·모둠 224.x)을 넣으면 smoltcp 가 프로그램을 멈춘다: 그런 IP 는 안 받고, 그런 게이트웨이는 없는 것으로
+        if !one_host(cidr.address().octets()) && cidr.address().octets() != [0; 4] {
+            return;
+        }
+        let gw = gw.filter(|g| one_host(g.octets()));
         self.iface.update_ip_addrs(|a| {
             a.clear();
             let _ = a.push(IpCidr::Ipv4(cidr));
@@ -928,6 +941,10 @@ impl<'a> Net<'a> {
                     tcp::State::Established => {
                         cn.cs = CS_OPEN;
                         cn.act = self.now;
+                        // 접속할 때의 30 초 제한을 그대로 두면 서로 조용한 연결(텔넷·채팅)이 30 초 만에 끊긴다: 살아 있는지 물으며, 2 분 동안 대답이 없을 때만 끊음
+                        let s = self.sockets.get_mut::<tcp::Socket>(self.h_tcp[c.sock as usize]);
+                        s.set_keep_alive(Some(Duration::from_millis(TCP_KEEP_MS)));
+                        s.set_timeout(Some(Duration::from_millis(TCP_DEAD_MS)));
                         self.pending_ev = true;
                     }
                     tcp::State::Closed => {
@@ -1132,6 +1149,7 @@ impl NetHost for Net<'_> {
         let cx = self.iface.context();
         let s = self.sockets.get_mut::<tcp::Socket>(self.h_tcp[si]);
         s.set_timeout(Some(Duration::from_millis(TCP_TIMEOUT_MS)));
+        s.set_keep_alive(None);
         if s.connect(cx, (Ipv4Address::from(*rip), rport), lp).is_err() {
             return i32::from(E_HOST);
         }

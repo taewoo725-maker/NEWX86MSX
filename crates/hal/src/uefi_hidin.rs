@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-11-28
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! 펌웨어 길의 마우스·게임패드·펌웨어 포인터 — 9.0.23 `uefi/usbmouse.c`·`uefi/usbpad.c` 와 같은 길 (입력 장치 이식).
 //!
 //! 펌웨어 USB 스택(`EFI_USB_IO`, 허브 포함)은 그대로 두고:
@@ -301,7 +301,9 @@ fn add_pointer(k: usize, h: *mut c_void, sp: *mut SimplePointer, iface: u8) {
 }
 
 fn free_slot() -> Option<usize> {
-    SLOTS.iter().position(|s| !s.used.load(Ordering::Relaxed))
+    // 막 뽑혀 "뽑힘"을 아직 안 알린 자리는 쓰지 않는다: 쓰면 그 알림이 새 장치를 지운다
+    let gone = GONE.load(Ordering::Acquire);
+    SLOTS.iter().enumerate().position(|(i, s)| gone & (1 << i) == 0 && !s.used.load(Ordering::Relaxed))
 }
 
 /// 장치 경로에서 (USB 마디가 있는가, ACPI PNP0Fxx = 펌웨어 PS/2 마우스인가)

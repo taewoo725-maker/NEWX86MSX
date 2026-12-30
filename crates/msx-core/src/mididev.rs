@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-28
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! MIDI 기계 틀 (9.0.23 `src/mididev.c`·`mididev.h`, 5.2.50~5.3.49) — "MSX 의 MIDI OUT 단자에 실제 MIDI 기계를 꽂는다".
 //!
 //! 단자에 꽂힌 기계 목록(최대 [`MIDI_DEV_MAX`])이 있고, MSX 가 보낸 MIDI 바이트는 채널별로(기계마다 받는 채널 비트) 꽂힌 기계 모두에게 간다
@@ -85,6 +85,8 @@ pub struct MidiDev {
     pub pan: i8,
     /// 받는 채널 비트 (비트 n = 채널 n+1). 0xFFFF = 모두 (THRU)
     pub rx_mask: u16,
+    /// 지난 프레임의 `rx_mask` (끈 채널을 알아채려고 — [`MidiBus::closed`])
+    rx_was: u16,
     /// 소프트웨어 기계: 지금 음원 인스턴스를 움직이는 기계
     pub active: bool,
     /// 꽂힌 단자 `MDP_*` (`MDP_ANY` = 모든 단자)
@@ -126,6 +128,7 @@ impl MidiDev {
             mute: false,
             pan: 0,
             rx_mask: 0,
+            rx_was: 0,
             active: false,
             port: 0,
             lvl: 0,
@@ -594,6 +597,14 @@ impl MidiBus {
         }
         d.qn = 0;
         n
+    }
+
+    /// 기계 `i` 에서 지난번 뒤로 꺼진 받는 채널들. 프레임마다 한 번 부른다
+    pub fn closed(&mut self, i: usize) -> u16 {
+        let d = &mut self.dev[i];
+        let off = d.rx_was & !d.rx_mask;
+        d.rx_was = d.rx_mask;
+        off
     }
 
     /// 5.3.49 `midibus_replay`: 새로 켜진·롬을 다시 읽은 음원 i 에 곡이 보낸 설정(SysEx 먼저, 그다음 받는 채널마다 뱅크·음색·CC·벤드)을 다시 보냄

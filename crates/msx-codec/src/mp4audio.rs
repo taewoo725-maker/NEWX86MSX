@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-23
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! MP4·MOV 의 소리 재생 (9.0.23 `mp4play.c` 의 소리 쪽 — `mp4p_audio_open/next/seek`): MOV 의 PCM(sowt·twos·raw·in24·in32)·ALAC([`crate::alac`])·AAC(해독기는 [`AacDec`] 로 부름).
 //! 조각 표(위치·크기)를 만들고 패킷을 차례로 읽어 16비트 소리로 돌려준다. AVI 의 PCM 소리(9.0.23 `avi_audio_*`)와 AC3([`crate::ac3`])도 여기서 한다.
 
@@ -680,6 +680,10 @@ impl<'a, A: AacDec> Audio<'a, A> {
             self.b.size[n] = if pcm { f.size / self.bf * self.bf } else { f.size };
             self.b.cum[n] = f.ms;
             n += 1;
+            // 한 번에 0.5 초 어치만: 파일을 걷는 읽기는 기다리므로, 5 초 어치를 몰아 걸으면 그 프레임이 길어져 소리까지 끊겼음
+            if f.ms.saturating_sub(self.b.cum[0]) >= 500 {
+                break;
+            }
         }
         self.n = n as u32;
     }

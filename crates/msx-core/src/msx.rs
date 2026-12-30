@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-25
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! MSX 기계 (단계 2b + S1c + D1 + D2). 정답지: 9.0.23 `msx.c` 의 `msx_setup`(+ `regions.inc` 의 `rg_rom`·`rg_ram`·`rg_mapram`)·
 //! `msx_exp_layout`(카트리지 슬롯 배치)·`reset_common`·`msx_reset`·`mapper_map`, I/O `ior_*`/`iow_*`(VDP·RTC·시스템 ID·PSG·PPI·매퍼),
 //! `sync_int`, 줄 고리의 VDP 걸이, `msx_run_frame` 의 소리 섞기, 카트리지(`msx_insert_cart`·`memdev.inc` 의 SCC·쓰기 걸이),
@@ -705,6 +705,8 @@ pub struct Media<'a> {
     fdc_subslotted: bool,
     /// 디스크 롬이 기종 내장인가 (9.0.23 `msx_eject_cart` 의 `REGION_DISK_ROM` 검사 — 아니면 디스크 인터페이스 카트리지를 빼면 `fdc_kind` = 0)
     fdc_builtin: bool,
+    /// 디스크 인터페이스 카트리지를 꽂는 동안 치워 둔 기종 내장 디스크 (종류·슬롯·서브슬롯·나뉨) — 빼면 되돌린다
+    fdc_home: Option<(i32, usize, usize, bool)>,
     /// Sunrise IDE 호환(9.0.23 `ide_compat`): Sunrise·VHD 카트리지가 있으면 H.CHPU 훅(FDA4h) 동안 IX·IY 를 지킨다 — 한글 기종의 훅이 CALLF 로 한글 ROM 을 불러 IX·IY 가 바뀌면 드라이브 정보를 못 읽어 "Disk offline"
     ide_compat: bool,
     chput_n: usize,
@@ -834,6 +836,8 @@ pub struct MidiSynth<'a> {
     slow_win: u32,
     slow_under: u32,
     slow_told: bool,
+    /// 빨리 감는 중 (껍데기가 알려 줌): 건너뛰는 것이 정상이라 "너무 느림" 으로 세지 않는다
+    pub fast: bool,
     /// 쿠션을 바라는 깊이까지 처음 쌓았나 (그 뒤로는 프레임마다 튼다). 맡김 길을 떠나거나 깊이를 늘리면 다시 쌓는다
     primed: bool,
     /// 롬 음원 MIDI IN 줄이 버린 메시지 수를 지난번에 읽은 값 ([`Msx::midi_pipe_stat_take`] 가 늘어난 만큼만 센다)
@@ -1802,6 +1806,7 @@ impl MidiSynth<'_> {
             slow_win: 0,
             slow_under: 0,
             slow_told: false,
+            fast: false,
             primed: false,
             in_drop_seen: 0,
             dev_lvl: [crate::level::LEVEL_ONE; crate::mididev::MIDI_DEV_MAX],
@@ -1896,7 +1901,12 @@ pub struct MidiPipe<'a> {
     gs_par: bool,
     /// 바이트·단추 없이 넣은 입력 칸이 이어진 수 (줄에 남은 것이 모두 그런 칸인지 알려고)
     quiet_in: usize,
+    /// 맨 앞 소리 조각에서 이미 쓴 표본 수
+    off: usize,
 }
+
+/// 프레임과 조각의 길이가 이만큼까지 다르면 같은 것으로 본다 (800·801 표본)
+const CHUNK_SLACK: usize = 16;
 
 /// 맡김 길의 입력 줄·소리 줄 ([`MidiPipe::new`] 가 손잡이로 나눠 쥔다). 칸 하나가 커서 껍데기가 따로 잡는다
 pub struct MidiLink {
@@ -2055,6 +2065,7 @@ impl<'a> MidiPipe<'a> {
             gs_busy: false,
             gs_par: false,
             quiet_in: 0,
+            off: 0,
         }
     }
 }
@@ -2315,6 +2326,10 @@ impl<'a> MidiSynth<'a> {
     }
 
     fn slow_watch(&mut self, under: bool) {
+        if self.fast {
+            (self.slow_win, self.slow_under) = (0, 0);
+            return;
+        }
         self.slow_win += 1;
         self.slow_under += u32::from(under);
         if self.slow_win < SLOW_WIN {
@@ -2520,7 +2535,9 @@ impl<'a> MidiSynth<'a> {
             self.gw.take |= 2;
         }
         if self.primed || have > want {
-            if let Some(any) = self.chunk_out(whole, Some((n, o))) {
+            // 지연을 줄일 수 있을 때만 이번 조각의 크기를 본다
+            let quiet = Self::pipe_ready(whole) > want + 1 && !Self::chunk_sounds(whole);
+            if let Some(any) = self.play_out(whole, n, o) {
                 self.primed = true;
                 got = true;
                 self.gw.take |= if any { 1 } else { 1 | 8 };
@@ -2528,7 +2545,7 @@ impl<'a> MidiSynth<'a> {
                     self.pipe_stat.cushion = self.pipe_stat.cushion.saturating_add(1);
                 }
                 // 깊이보다 많이 남아 있는데(늦음이 쌓였을 때) 꺼낸 조각과 다음 조각이 둘 다 소리가 없으면 다음 것을 버려 지연을 줄인다
-                if !any && Self::pipe_ready(whole) > want && !Self::chunk_sounds(whole) {
+                if quiet && Self::pipe_ready(whole) > want && !Self::chunk_sounds(whole) {
                     self.chunk_out(whole, None);
                 }
             } else {
@@ -2547,21 +2564,43 @@ impl<'a> MidiSynth<'a> {
         got
     }
 
-    /// 맨 앞 조각에 소리가 있나
+    /// 맨 앞 조각에 들리는 소리가 있나 (GM 음원은 조용해도 늘 조각을 내므로 크기로 본다)
     fn chunk_sounds(whole: &mut MidiPipe<'a>) -> bool {
         let split = whole.split.is_some();
-        whole.out_a.front().is_some_and(|c| c.ok.contains(&true)) || (split && whole.out_b.front().is_some_and(|c| c.ok))
+        let loud = |n: usize, l: &[i32], r: &[i32]| l.iter().take(n).chain(r.iter().take(n)).any(|v| v.unsigned_abs() > 4);
+        whole.out_a.front().is_some_and(|c| c.ok.iter().enumerate().any(|(d, &ok)| ok && loud(c.n, &c.l[d][..], &c.r[d][..])))
+            || (split && whole.out_b.front().is_some_and(|c| c.ok && loud(c.n, &c.l[..], &c.r[..])))
+    }
+
+    /// 이번 프레임 `n` 표본을 조각들로 채운다. 프레임이 조각보다 많이 짧으면(MSX 가 디스크를 기다려 일찍 끝난 프레임) 남은 표본은 다음에 이어 쓰고,
+    /// 많이 길면 다음 조각까지 꺼낸다 — 한 표본도 건너뛰지 않는다. 한두 표본 차이는 예전처럼 [`MidiSynth::chunk_out`] 가 맞춘다
+    fn play_out(&mut self, whole: &mut MidiPipe<'a>, n: usize, o: &mut MidiOut) -> Option<bool> {
+        let n = n.min(FRAME_MAX);
+        let (mut at, mut any) = (0, None);
+        while at < n {
+            let left = whole.out_a.front().map_or(0, |c| c.n.min(FRAME_MAX).saturating_sub(whole.off));
+            // 이 조각으로 끝까지 채우나 (모자란 한두 표본은 마지막 값으로)
+            let last = left + CHUNK_SLACK >= n - at || Self::pipe_ready(whole) < 2;
+            let k = if last { n - at } else { left };
+            let Some(a) = self.chunk_out(whole, Some((at, k, o))) else { break };
+            any = Some(any.unwrap_or(false) | a);
+            at += k.max(1);
+        }
+        any
     }
 
     /// 조각 하나를 줄에서 꺼낸다: 전면창 사본·세는 값을 받고, `play` 면 기계 틀의 음량·좌우·끄기를 거쳐 `o` 에 섞는다
     /// ([`MidiSynth::render_frame_inner`] 의 합치기와 같은 계산). 이번 프레임이 조각보다 길면 모자란 꼬리는 마지막 값을 이어 채운다(0 으로 두면 딸깍).
     /// 돌려주는 값: 소리가 있었나, 꺼낼 조각이 없으면 `None`
-    fn chunk_out(&mut self, whole: &mut MidiPipe<'a>, play: Option<(usize, &mut MidiOut)>) -> Option<bool> {
+    fn chunk_out(&mut self, whole: &mut MidiPipe<'a>, play: Option<(usize, usize, &mut MidiOut)>) -> Option<bool> {
         let split = whole.split;
         let a = whole.out_a.front()?;
         let b = if split.is_some() { Some(whole.out_b.front()?) } else { None };
         let any = a.ok.contains(&true) || b.as_ref().is_some_and(|b| b.ok);
-        if let Some((n, o)) = play {
+        let off = whole.off;
+        let (mut keep, mut n_used) = (false, 0);
+        if let Some((at, n, o)) = play {
+            n_used = n;
             let nd = self.midibus.as_deref().map_or(0, |b| b.n).min(crate::mididev::MIDI_DEV_MAX);
             let mut gp = [(0i32, 0i32); crate::mididev::MIDI_DEV_MAX];
             if let Some(bus) = self.midibus.as_deref_mut() {
@@ -2571,14 +2610,14 @@ impl<'a> MidiSynth<'a> {
                     gp[d] = (if dv.mute { 0 } else { i32::from(dv.vol) }, i32::from(dv.pan));
                 }
             }
-            let k = a.n.min(FRAME_MAX);
-            let n = n.min(FRAME_MAX);
+            let k = a.n.min(FRAME_MAX).saturating_sub(off);
+            keep = k > n + CHUNK_SLACK;
             let (mut ml, mut mr) = ([0i32; FRAME_MAX], [0i32; FRAME_MAX]);
             let mut played = false;
             if k > 0 {
                 for d in 0..nd {
                     if a.ok[d] {
-                        self.mix_dev_to(d, k, gp[d], (&a.l[d][..k], &a.r[d][..k]), (&mut ml, &mut mr));
+                        self.mix_dev_to(d, k, gp[d], (&a.l[d][off..off + k], &a.r[d][off..off + k]), (&mut ml, &mut mr));
                         played = true;
                     }
                 }
@@ -2588,8 +2627,8 @@ impl<'a> MidiSynth<'a> {
                     && b.ok
                     && dg < nd
                 {
-                    let k = k.min(b.n);
-                    self.mix_dev_to(dg, k, gp[dg], (&b.l[..k], &b.r[..k]), (&mut ml, &mut mr));
+                    let k = k.min(b.n.saturating_sub(off));
+                    self.mix_dev_to(dg, k, gp[dg], (&b.l[off..off + k], &b.r[off..off + k]), (&mut ml, &mut mr));
                     played = true;
                 }
             }
@@ -2597,12 +2636,18 @@ impl<'a> MidiSynth<'a> {
             if m > 0 && played {
                 for i in 0..n {
                     let k = i.min(m - 1);
-                    o.ml[i] += ml[k];
-                    o.mr[i] += mr[k];
+                    o.ml[at + i] += ml[k];
+                    o.mr[at + i] += mr[k];
                 }
                 o.any = true;
             }
         }
+        if keep {
+            // 남은 표본은 다음 부름이 이어 쓴다
+            whole.off = off + n_used;
+            return Some(any);
+        }
+        whole.off = 0;
         // 사본·세는 값: 나눴으면 GS(또는 MT-32) 몫은 작은 판의 것
         let mut mirror = a.info.mirror;
         let (mut sc_quiet, mut gs_busy, mut busy) = (a.info.sc_quiet, a.info.gs_busy, a.info.busy);
@@ -3158,6 +3203,7 @@ impl<'a, O: IoObserver> Msx<'a, O> {
                 fdc_ss: 0,
                 fdc_subslotted: false,
                 fdc_builtin: false,
+                fdc_home: None,
                 ide_compat: false,
                 chput_n: 0,
                 chput_sp: [0; 4],
@@ -3238,6 +3284,7 @@ impl<'a, O: IoObserver> Msx<'a, O> {
             slow_win: 0,
             slow_under: 0,
             slow_told: false,
+            fast: false,
             primed: false,
             in_drop_seen: 0,
             dev_lvl: [crate::level::LEVEL_ONE; crate::mididev::MIDI_DEV_MAX],
@@ -4723,7 +4770,7 @@ impl<'a, O: IoObserver> Msx<'a, O> {
     }
 
     /// turbo R DOS 2.3 롬의 현재 뱅크를 4000h~7FFFh 칸에 연결 (9.0.23 `dos2_map`)
-    fn dos2_map(&self, mem: &mut MemoryMap<'_>) {
+    pub(crate) fn dos2_map(&self, mem: &mut MemoryMap<'_>) {
         let (first, nb) = self.sys.dos2;
         if nb == 0 {
             return;
@@ -5160,8 +5207,22 @@ impl<'a, O: IoObserver> Msx<'a, O> {
         s.audio_n = want;
     }
 
+    /// MIDI 믹서에서 방금 끈 채널의 울리던 음을 끈다: 꺼진 채널은 그 뒤의 "음 끄기"도 안 받으므로, 여기서 보내지 않으면 끝없이 울린다
+    fn midi_rx_closed(&mut self) {
+        let n = self.ext.synth.midibus.as_deref().map_or(0, |b| b.n);
+        for i in 0..n {
+            let off = self.ext.synth.midibus.as_deref_mut().map_or(0, |b| b.closed(i));
+            for ch in (0..16u8).filter(|c| off >> c & 1 != 0) {
+                let s = 0xB0 | ch;
+                // 페달 놓기 · 소리 끄기 · 음 모두 끄기
+                self.midi_dev_feed(i, &[(s, 0), (64, 0), (0, 0), (s, 0), (0x78, 0), (0, 0), (s, 0), (0x7B, 0), (0, 0)]);
+            }
+        }
+    }
+
     /// 섞기 본체. `only` = MIDI 만 (그 표본 수) — MSX 음원 섞기(`rest`)는 건너뛴다
     fn mix_sel(&mut self, now: Cycles, only: Option<usize>) {
+        self.midi_rx_closed();
         let n = only.unwrap_or(self.sound.psg.buf_n).min(FRAME_MAX);
         // 채널 입력판 두 장 — MSX 음원들은 `msx_in`, MIDI 기기들은 `midi_in`. 끝에서 믹서(`mixer::mix_down`)가 둘을 받아 더하고 자른다
         // (믹서는 MSX 와 따로 있는 기계, 마스터님 2026-12-12). 판마다 채널 좌우 이득(팬)과 채널별 최대 진폭을 가진다
@@ -7568,6 +7629,9 @@ pub fn insert_disk_interface<O: IoObserver>(m: &mut Machine<'_, Msx<'_, O>>, n: 
     }
     let Some(&Some((ps, ss))) = m.dev.slots.cart_at.get(n) else { return false };
     let d = &mut m.dev;
+    if d.media.fdc_builtin && d.media.fdc_home.is_none() {
+        d.media.fdc_home = Some((d.media.fdc_kind, d.media.fdc_ps, d.media.fdc_ss, d.media.fdc_subslotted));
+    }
     d.media.fdc_kind = kind;
     d.media.fdc_ps = ps;
     d.media.fdc_ss = ss;
@@ -8147,8 +8211,8 @@ pub fn eject_cart<O: IoObserver>(m: &mut Machine<'_, Msx<'_, O>>, n: usize) -> b
     }
     let Some(c) = m.dev.slots.carts[n].take() else { return false };
     let d = &mut m.dev;
-    if d.media.fdc_kind != 0 && !d.media.fdc_builtin && d.media.fdc_ps == c.slot && (!d.media.fdc_subslotted || d.media.fdc_ss == c.sub) {
-        d.media.fdc_kind = 0; // 디스크 인터페이스 카트리지를 뺌 (기종 내장 디스크 롬이면 그대로)
+    if d.media.fdc_kind != 0 && (!d.media.fdc_builtin || d.media.fdc_home.is_some()) && d.media.fdc_ps == c.slot && (!d.media.fdc_subslotted || d.media.fdc_ss == c.sub) {
+        (d.media.fdc_kind, d.media.fdc_ps, d.media.fdc_ss, d.media.fdc_subslotted) = d.media.fdc_home.take().unwrap_or((0, d.media.fdc_ps, d.media.fdc_ss, d.media.fdc_subslotted)); // 디스크 인터페이스 카트리지를 뺌 (기종 내장 디스크 롬이면 그대로)
     }
     for b in 0..8 {
         m.mem.slot_rd[c.slot][c.sub][b] = crate::mem::FF_BLOCK;
@@ -8380,6 +8444,11 @@ impl<O: IoObserver> Msx<'_, O> {
         v.chunk(*b"RTC ");
         self.io.rtc.st(v, "rtc");
         self.media.st_chunks(v);
+        // 테이프의 읽던 자리·모터 — 테이프가 끼워진 때만 덩이를 둠 (다른 때·옛 상태 파일은 그대로)
+        if self.io.tape.loaded() {
+            v.chunk(*b"TAPE");
+            self.io.tape.st(v, "tape");
+        }
         v.chunk(*b"CART");
         v.enter("carts");
         for (i, c) in self.slots.carts.iter_mut().enumerate() {

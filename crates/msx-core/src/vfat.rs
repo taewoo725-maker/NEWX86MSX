@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-22
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! 가상 하드 — USB 폴더를 FAT12·FAT16 하드 디스크(MBR + 파티션 하나)로 보이게 한다 (9.0.23 `kernel\vfat.c`·`vfat.h`, `msxfat.c` 의 `mf_make83`).
 //!
 //! 이미지 파일을 만들지 않는다. 마운트할 때 폴더를 훑어 부트 섹터·FAT·디렉터리를 메모리에 만들고, 파일 내용 섹터는 읽을 때마다
@@ -1687,6 +1687,9 @@ impl<'a> Vf<'a> {
                     lba = self.first_root + k;
                 } else {
                     if c < 2 || c >= self.nclus + 2 || guard > 65536 {
+                        if c != 0 || k == 0 {
+                            res.err = "chain"; // 폴더를 끝까지 못 봄: 못 본 파일을 "없어짐"으로 지우면 안 된다
+                        }
                         break;
                     }
                     guard += 1;
@@ -1696,8 +1699,16 @@ impl<'a> Vf<'a> {
                         c = if self.fat_eoc(nx) { 0 } else { nx };
                     }
                 }
-                if self.read(pool, host, lba, &mut sec).is_err() {
-                    break;
+                match self.read(pool, host, lba, &mut sec) {
+                    Ok(()) => {}
+                    Err(VfErr::Pending) => {
+                        res.partial = true;
+                        return self.sync_partial(pool, res);
+                    }
+                    Err(VfErr::Fail) => {
+                        res.err = "read"; // 못 본 항목이 있다: 아래에서 지우지 않는다
+                        break;
+                    }
                 }
                 let mut end = false;
                 for i in 0..16usize {
@@ -1803,13 +1814,21 @@ impl<'a> Vf<'a> {
                     f = nd as i32;
                     self.ndirs += 1;
                     self.dir_path(nd, &mut p);
-                    host.mkdir(p.as_bytes());
+                    if !host.mkdir(p.as_bytes()) {
+                        // 못 만든 폴더를 만든 것으로 치면 다시 만들지 않아 그 안의 파일이 끝까지 실패한다
+                        self.ndirs -= 1;
+                        res.err = "write";
+                        continue;
+                    }
                     res.written += 1;
                     if over(host) {
                         res.partial = true;
                         return self.sync_partial(pool, res);
                     }
                 }
+            }
+            if f < 0 {
+                res.err = "dirs"; // 자리가 없어 못 만든 폴더: 그 안의 파일도 못 쓴다
             }
             w.ne_host[i] = f as i16;
         }
@@ -1929,6 +1948,18 @@ impl<'a> Vf<'a> {
                 self.nfiles += 1;
             }
             let fu = f as usize;
+            // 이 USB 파일을 덮어쓰면 옛 내용이 사라진다: 다른 항목이 물려받아 쓰는 조각(이름을 바꾼 옛 파일 등)을 먼저 덮개로 옮겨 둔다
+            match self.save_inherited(pool, host, fu, w.ne[i].clus) {
+                Ok(()) => {}
+                Err(VfErr::Pending) => {
+                    res.partial = true;
+                    return self.sync_partial(pool, res);
+                }
+                Err(VfErr::Fail) => {
+                    res.err = "cover";
+                    continue;
+                }
+            }
             self.file_path(fu, &mut p);
             // 쓰기가 끝났다는 답을 받은 뒤에만 덮개를 비운다 (아직이면 여기서 멈추고 다음 되쓰기 때 같은 내용으로 다시 물음 — 실패해도 자료를 잃지 않음)
             match host.write_nb(p.as_bytes(), &tmp[..size]) {
@@ -1968,8 +1999,8 @@ impl<'a> Vf<'a> {
                 return self.sync_partial(pool, res); // 다음 프레임에 이어서
             }
         }
-        // 4. 없어진 파일은 호스트에서도 지움
-        for j in 0..self.nfiles {
+        // 4. 없어진 파일은 호스트에서도 지움. 이번에 하나라도 못 썼으면 지우지 않는다 — 이름을 바꾼 파일이면 옛 이름의 것이 하나뿐인 원본이다
+        for j in 0..if res.err.is_empty() { self.nfiles } else { 0 } {
             if !self.a.files[j].alive || self.a.files[j].seen {
                 continue;
             }
@@ -2006,8 +2037,51 @@ impl<'a> Vf<'a> {
         if pool.pdead > pool.pcap / 4 {
             pool.compact();
         }
-        self.dirty = false;
+        self.dirty = res.err == "write"; // USB 쓰기가 안 된 것은 다음에 다시 (자료는 덮개·원본에 남아 있음)
         res
+    }
+
+    /// USB 파일 `f` 의 내용 가운데, 새로 쓸 줄(첫 클러스터 `first`)의 같은 자리가 아닌 곳에서 아직 쓰이는 클러스터를 덮개에 옮긴다.
+    /// 답을 기다리느라 여러 번 불러도 된다 (덮개에 있는 것은 건너뜀)
+    fn save_inherited(&mut self, pool: &mut VfPool, host: &mut dyn VfHost, f: usize, first: u32) -> Result<(), VfErr> {
+        const KEEP: u16 = 0xFFFF; // 새 줄에서도 같은 자리인 클러스터 (파일 번호는 16384 까지라 겹치지 않음)
+        let me = f as u16 + 1;
+        let (mut c, mut k) = (first, 0u32);
+        while c >= 2 && c < self.nclus + 2 && k <= self.nclus {
+            if self.a.own[c as usize] == me && u32::from(self.a.cidx[c as usize]) == k {
+                self.a.own[c as usize] = KEEP;
+            }
+            let nx = self.fat_get(c);
+            c = if self.fat_eoc(nx) { 0 } else { nx };
+            k += 1;
+        }
+        let mut r = Ok(());
+        let mut sec = [0u8; 512];
+        'all: for c in 2..self.nclus + 2 {
+            if self.a.own[c as usize] != me || self.fat_get(c) == 0 {
+                continue; // 남의 것이거나 지금은 아무도 안 씀
+            }
+            for s in 0..self.spc {
+                let lba = self.first_data + (c - 2) * self.spc + s;
+                if pool.find(self.pkey(lba)) >= 0 {
+                    continue;
+                }
+                if let Err(e) = self.read(pool, host, lba, &mut sec) {
+                    r = Err(e);
+                    break 'all;
+                }
+                if !pool.put(self.pkey(lba), &sec) {
+                    r = Err(VfErr::Fail);
+                    break 'all;
+                }
+            }
+        }
+        for o in &mut self.a.own[..] {
+            if *o == KEEP {
+                *o = me;
+            }
+        }
+        r
     }
 
     fn sync_partial(&mut self, pool: &mut VfPool, res: VfSync) -> VfSync {

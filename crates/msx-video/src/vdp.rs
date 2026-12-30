@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-25
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! VDP — TMS9918A · V9938 · V9958 (단계 2b + D3). 정답지: 9.0.23 `src/vdp.c`(V9968 확장 — 256 KiB VRAM·확장 팔레트·
 //! 스프라이트 모드 3·LRMM/LFMM/LFMC·포트 9Ch — 은 뺌, 뒤 단계) + 커널 `vdpk.inc`.
 //!
@@ -2300,6 +2300,7 @@ impl<'a> Vdp<'a> {
                 self.job_run(t);
             }
         }
+        self.cmd = 0; // 새 명령이 앞 명령(CPU 전송)의 남은 받기를 물려받지 않게
         let cmd = self.reg[46] & 0xF0;
         let op = self.reg[46] & 15;
         // 확장 명령 = R#21 비트 0(V58) 이 0 (9.0.23 8.7.1)

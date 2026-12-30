@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-21
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! L2 멀티태스킹 런타임 (RT1).
 //!
 //! 설계 원칙(기획안 §2-1 ①, §2-2 결정 B·C·D, §8-4, §8-5 0-D-2):
@@ -414,10 +414,9 @@ static JOIN_TASKS: [Task<JoinIn, ()>; JOIN_SLOTS] = [const { Task::new(join_run,
 /// 도우미가 일꾼을 쥐어 리더가 못 잡히는 일을 막으려고 메인은 리더가 아직 시작 전이면 [`Self::rescue`] 로 도우미를 모두 놓아 준다.
 /// 리더가 `begin` 한 뒤로 `end` 까지는 메인이 닫지 않으므로(규약) 기다리는 도우미 수는 그 사이 줄지 않는다 — `try_par` 가 이것에 기댄다.
 pub struct Gang {
-    /// 닫힘: 도우미는 기다리던 중이면 나간다 (리더 끝·메인 구조·거두기)
-    closed: AtomicBool,
-    /// 리더가 이번 묶음을 시작했나 ([`Self::rescue`] 가 봄)
-    started: AtomicBool,
+    /// [`G_STARTED`]·[`G_CLOSED`] 비트. 한 값이라야 "아직 시작 안 했으면 닫는다"([`Self::rescue`])가 리더의 시작과 엇갈리지 않는다
+    /// (따로 두면 리더가 시작한 바로 뒤에 도우미가 나가, 두 칩이 서로 기다리는 일(XV-3080)이 끝나지 않을 수 있었음)
+    gate: AtomicU8,
     /// 도우미가 한 일 수 (진단, 누적)
     served: AtomicU32,
     seat: [Seat; GANG_MAX],
@@ -444,6 +443,11 @@ impl Seat {
 /// 예전 이름 (도우미 하나 — 자리 0)
 pub type Pair = Gang;
 
+/// 리더가 이번 묶음을 시작했다
+const G_STARTED: u8 = 1;
+/// 닫힘: 도우미는 기다리던 중이면 나간다 (리더 끝·메인 구조·거두기)
+const G_CLOSED: u8 = 2;
+
 const P_GONE: u8 = 0;
 const P_IDLE: u8 = 1;
 const P_POSTED: u8 = 2;
@@ -455,40 +459,35 @@ unsafe impl Sync for Gang {}
 
 impl Gang {
     pub const fn new() -> Self {
-        Self { closed: AtomicBool::new(true), started: AtomicBool::new(false), served: AtomicU32::new(0), seat: [const { Seat::new() }; GANG_MAX] }
+        Self { gate: AtomicU8::new(G_CLOSED), served: AtomicU32::new(0), seat: [const { Seat::new() }; GANG_MAX] }
     }
 
     /// 메인: 도우미를 맡기기 직전에. 앞 묶음의 리더와 도우미가 모두 끝났을 때만 부른다 (칸이 비었음을 확인한 뒤).
     pub fn arm(&self) {
-        self.started.store(false, Ordering::Relaxed);
         for s in &self.seat {
             s.state.store(P_GONE, Ordering::Relaxed);
         }
-        self.closed.store(false, Ordering::Release);
+        self.gate.store(0, Ordering::Release);
     }
 
     /// 리더: 묶음을 시작한다 (이 뒤로는 메인이 도우미를 구조하지 않는다)
     pub fn begin(&self) {
-        self.started.store(true, Ordering::Release);
+        self.gate.fetch_or(G_STARTED, Ordering::AcqRel);
     }
 
     /// 리더: 묶음이 끝났다 — 도우미를 놓아 준다
     pub fn end(&self) {
-        self.closed.store(true, Ordering::Release);
+        self.gate.fetch_or(G_CLOSED, Ordering::AcqRel);
     }
 
     /// 메인: 리더가 아직 시작도 못 했으면(도우미가 일꾼을 쥐고 있어 리더가 못 잡혔을 수 있음) 도우미를 놓아 준다. 놓아 줬으면 `true`.
     pub fn rescue(&self) -> bool {
-        if self.started.load(Ordering::Acquire) || self.closed.load(Ordering::Relaxed) {
-            return false;
-        }
-        self.closed.store(true, Ordering::Release);
-        true
+        self.gate.compare_exchange(0, G_CLOSED, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
 
     /// 메인: 닫는다 (거둘 때). 리더가 일을 건넨 중이면 도우미는 그 일을 마친 뒤 나간다.
     pub fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        self.gate.fetch_or(G_CLOSED, Ordering::AcqRel);
     }
 
     /// 도우미가 지금까지 한 일 수 (진단)
@@ -509,7 +508,7 @@ impl Gang {
     /// 도우미 코어: 자리 `seat` 에 앉아 닫힐 때까지 리더가 건네는 일을 한다. 이미 닫혔거나 자리가 차 있으면 바로 나간다.
     pub fn serve_seat(&self, seat: usize) {
         let Some(st) = self.seat.get(seat) else { return };
-        if self.closed.load(Ordering::Acquire) || st.state.compare_exchange(P_GONE, P_IDLE, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+        if self.gate.load(Ordering::Acquire) & G_CLOSED != 0 || st.state.compare_exchange(P_GONE, P_IDLE, Ordering::AcqRel, Ordering::Relaxed).is_err() {
             return;
         }
         let mut n = 0u32;
@@ -525,7 +524,7 @@ impl Gang {
                     st.state.store(P_DONE, Ordering::Release);
                 }
                 P_IDLE => {
-                    if self.closed.load(Ordering::Acquire) && st.state.compare_exchange(P_IDLE, P_GONE, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                    if self.gate.load(Ordering::Acquire) & G_CLOSED != 0 && st.state.compare_exchange(P_IDLE, P_GONE, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
                         self.served.fetch_add(n, Ordering::Relaxed);
                         return;
                     }

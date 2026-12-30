@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-21
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! 예약 코어 파일 서비스 (S1 의 바탕): **메인 코어는 요청만 링에 넣고, 파일 읽기·저장은 IO 코어가 한다.**
 //!
 //! - 요청 [`Req`]·완료 [`Done`]은 한쪽 쓰기 링([`SpscRing`])으로, 데이터(최대 [`Shared`]의 `CH` 바이트)는 버퍼 풀([`BufPool`])로
@@ -101,12 +101,12 @@ fn auto_dir(path: &str) -> bool {
 
 impl<D: BlockWrite> Store for Volume<D> {
     fn size(&mut self, path: &str) -> Result<u64, Error> {
-        let n = self.lookup(path)?;
+        let n = self.find(path)?; // exFAT 저장이 끊긴 흔적(.tmp)도
         if n.is_dir { Err(Error::WrongKind) } else { Ok(n.size) }
     }
 
     fn read(&mut self, path: &str, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
-        let n = self.lookup(path)?;
+        let n = self.find(path)?;
         if n.is_dir {
             return Err(Error::WrongKind);
         }

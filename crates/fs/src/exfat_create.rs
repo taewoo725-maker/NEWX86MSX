@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-03
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! exFAT 새 파일·폴더 만들기와 지우기 (IO1-6c).
 //!
 //! 안전 원칙은 FAT 쪽과 같다: **내용 → (비트맵·FAT) → 폴더 항목** 순서로 쓰고 사이마다 flush 한다. 파일이 "생기는 순간"은
@@ -524,20 +524,7 @@ impl<R: BlockWrite> ExFat<R> {
         if is_dir {
             self.zero_cluster(first)?;
         } else if !data.is_empty() {
-            let at0 = self.cluster_lba(first) * 512;
-            crate::fat_write::write_span(&mut self.r, at0, data)?;
-            // 마지막 클러스터의 남은 부분은 0 으로(읽히지 않지만 깔끔하게)
-            let tail_bytes = (u64::from(data_clusters) * csize - data.len() as u64) as usize;
-            if tail_bytes > 0 {
-                let zeros = [0u8; 512];
-                let at = self.cluster_lba(first) * 512 + data.len() as u64;
-                let mut done = 0usize;
-                while done < tail_bytes {
-                    let take = (512 - ((at + done as u64) % 512) as usize).min(tail_bytes - done);
-                    crate::fat_write::write_span(&mut self.r, at + done as u64, &zeros[..take])?;
-                    done += take;
-                }
-            }
+            self.write_content(first, data)?;
         }
         if need_ext {
             self.zero_cluster(ext)?;
@@ -568,6 +555,78 @@ impl<R: BlockWrite> ExFat<R> {
         // 중간에 끊기면 새어 나간 클러스터는 남지만 구조는 정상
         self.write_set(&pos[..n], &set[..n])?;
         Ok(())
+    }
+
+    /// 이어진 클러스터 `first`.. 에 내용을 쓰고 마지막 클러스터의 남은 부분은 0 으로
+    fn write_content(&mut self, first: u32, data: &[u8]) -> Result<(), Error> {
+        let csize = u64::from(self.spc) * 512;
+        let at0 = self.cluster_lba(first) * 512;
+        crate::fat_write::write_span(&mut self.r, at0, data)?;
+        let end = at0 + data.len() as u64;
+        let pad = ((data.len() as u64).next_multiple_of(csize) - data.len() as u64) as usize;
+        let zeros = [0u8; 512];
+        let mut done = 0usize;
+        while done < pad {
+            let take = (512 - ((end + done as u64) % 512) as usize).min(pad - done);
+            crate::fat_write::write_span(&mut self.r, end + done as u64, &zeros[..take])?;
+            done += take;
+        }
+        Ok(())
+    }
+
+    /// 있는 파일의 내용을 통째로 바꾼다: 새 자리에 다 쓴 뒤 **항목 묶음이 든 섹터 하나**를 바꿔 쓴다(어느 순간에 끊겨도 옛것 또는 새것, 자리도 한 벌만 더 듦).
+    /// 항목 묶음이 두 섹터에 걸쳐 있으면 한 번에 못 바꾸므로 아무것도 안 하고 `Ok(false)`.
+    pub(crate) fn replace_file(&mut self, path: &str, data: &[u8]) -> Result<bool, Error> {
+        self.chain.clear();
+        self.check_writable()?;
+        let (parent_path, leaf) = split_leaf(path);
+        let parent = self.lookup(parent_path)?;
+        let f = self.find_set(&parent, leaf)?.ok_or(Error::NotFound)?;
+        if f.attr & ATTR_DIR != 0 {
+            return Err(Error::WrongKind);
+        }
+        let lba = f.loc[0].0;
+        if f.loc[..f.n].iter().any(|p| p.0 != lba) {
+            return Ok(false);
+        }
+        self.ensure_bitmap()?;
+        // ① 새 내용 → 확정 → 비트맵
+        let n = (data.len() as u64).div_ceil(u64::from(self.spc) * 512) as u32;
+        let first = if n > 0 { self.alloc_run(n)? } else { 0 };
+        if n > 0 {
+            self.write_content(first, data)?;
+            self.r.flush()?;
+            self.bitmap_mark(first, n, true)?;
+        }
+        // ② 전환: 첫 클러스터·크기·날짜·검사합을 한 섹터 쓰기로. 여기서 오류가 나면 전환이 됐는지 모르므로 새 자리를 풀지 않는다
+        let mut sec = [0u8; 512];
+        self.r.read(lba, &mut sec)?;
+        let at = |i: usize| usize::from(f.loc[i].1);
+        let len = data.len() as u64;
+        let ts = crate::fat_create::stamp(self.time);
+        if ts >> 16 != 0x21 {
+            for o in [12usize, 16] {
+                sec[at(0) + o..at(0) + o + 4].copy_from_slice(&ts.to_le_bytes()); // 고친 때·본 때
+            }
+            sec[at(0) + 21] = 0; // 고친 때의 10 ms 자리
+        }
+        let s = at(1);
+        sec[s + 1] = if n == 0 { 1 } else { 3 };
+        sec[s + 8..s + 16].copy_from_slice(&len.to_le_bytes());
+        sec[s + 20..s + 24].copy_from_slice(&first.to_le_bytes());
+        sec[s + 24..s + 32].copy_from_slice(&len.to_le_bytes());
+        let mut sum = 0;
+        for i in 0..f.n {
+            let mut e = [0u8; 32];
+            e.copy_from_slice(&sec[at(i)..at(i) + 32]);
+            sum = set_checksum_step(sum, &e, i == 0);
+        }
+        sec[at(0) + 2..at(0) + 4].copy_from_slice(&sum.to_le_bytes());
+        self.r.write(lba, &sec)?;
+        self.r.flush()?;
+        // ③ 옛 자리 풀기 (실패해도 새는 자리만 — 저장은 됐다)
+        let _ = self.free_content(&f);
+        Ok(true)
     }
 
     /// 파일을 지운다(폴더는 못 지움). 항목 묶음에 지움 표시(**첫 섹터를 먼저 — 이 한 번에 사라짐**) → flush → 비트맵 풀기.
@@ -619,7 +678,11 @@ impl<R: BlockWrite> ExFat<R> {
             self.r.flush()?;
             i = j;
         }
-        // 클러스터 풀기
+        self.free_content(&f)
+    }
+
+    /// 항목 묶음이 쓰던 클러스터 풀기
+    fn free_content(&mut self, f: &Found) -> Result<(), Error> {
         if f.first >= 2 {
             let csize = u64::from(self.spc) * 512;
             if f.flags & 2 != 0 {

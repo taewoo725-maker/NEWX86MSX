@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-10
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! SC-8850 보조 MCU(M37640E8, USB 담당) 모형.
 //!
 //! 이식 원본: gearmulator `source/ronaldo/88emu/88lib/mcu/sc8850_submcu.{h,cpp}` (GPL-3.0).
@@ -646,6 +646,11 @@ impl Sc8850SubMcu {
         for &b in data {
             self.consume_midi_byte(cable, b);
         }
+    }
+
+    /// 바이트 하나가 만드는 꾸러미(많아야 둘)를 버리지 않고 받을 자리가 있나
+    pub fn midi_room(&self) -> bool {
+        if self.boot_state != BootState::Runtime || !self.ready { self.pending_len + 4 <= PENDING_CAP } else { TO_HOST_CAP - self.to_host_len >= 32 }
     }
 
     fn enqueue_usb_packet(&mut self, packet: [u8; 4]) {

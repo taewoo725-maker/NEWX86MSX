@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-23
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! X86 Multimedia 의 영상 쪽 (9.0.23 `src/mmvid.c`·`mmvid.h`) — I/O 24h~27h. 규격: 쓰기 24h 명령 · 25h 글자 줄 자료 · 26h 인자(차례로), 읽기 24h 상태 · 25h 결과 바이트(차례로) · 26h/27h 위치(1/15초).
 //!   명령 01 IDENT('X','V','D',01h + 능력) 10 LIST 11 OPEN 03 PLAY 04 PAUSE 05 STOP 06 SEEK 07 VOL 08 INFO 09 POS 0D OVL 0E OVLON 30 TEXT, 02 EXTCAP 31 THUMB 32 THUMBGET 33 THUMBABORT([`crate::mmthumb`]), 그리고 USB 직접 접근 20h~29h([`crate::mmusb`]).
 //!
@@ -219,6 +219,8 @@ pub struct MmVid {
     mp_stall: u32,
     /// V9990 으로 내보내는 중이면 그 화면 번호(13·14), 첫 프레임을 이미 냈는가, 앞 프레임 오차 확산 결과 상태
     v9m: i32,
+    /// 이 영상을 연 V9990 화면 (13·14, 0 = 아님) — 끝난 뒤 다시 PLAY 하면 `v9m` 을 되살림
+    v9_scr: i32,
     v9_first: bool,
     v9prev: V9Prev,
     /// 카트리지 자체 화면 (P4 = 15) 상태: 켜짐·크기·`seq` — 그림 점은 `VidDev.cart` 버퍼에
@@ -750,6 +752,7 @@ impl MmVid {
             open_err: 0,
             mp_stall: 0,
             v9m: 0,
+            v9_scr: 0,
             v9_first: false,
             v9prev: V9Prev::default(),
             cart: CartScreen::new(),
@@ -1366,12 +1369,16 @@ impl MmVid {
 
     fn eng_seek(&mut self, dev: &mut VidDev<'_, '_>, t: u32) -> u32 {
         let Some(eng) = dev.mp4.as_deref_mut() else { return 0 };
-        eng.seek(&mut FileRd { host: &mut *dev.host, path: &self.path }, t)
+        let r = eng.seek(&mut FileRd { host: &mut *dev.host, path: &self.path }, t);
+        eng.fps_restart();
+        r
     }
 
     fn eng_seek_ahead(&mut self, dev: &mut VidDev<'_, '_>, now: u32, t: u32) -> u32 {
         let Some(eng) = dev.mp4.as_deref_mut() else { return 0 };
-        eng.seek_ahead(&mut FileRd { host: &mut *dev.host, path: &self.path }, now, t)
+        let r = eng.seek_ahead(&mut FileRd { host: &mut *dev.host, path: &self.path }, now, t);
+        eng.fps_restart();
+        r
     }
 
     /// 넘기기를 일꾼에 맡길 수 있으면 걸어 두고 `true` (바로 돌아감). 원본은 첫 그림과 소리 0.9 초를 그 자리에서 풀어, 큰 영상은 넘길 때마다
@@ -1837,6 +1844,7 @@ impl MmVid {
             }
             self.note_out(dev, scr, if cart { 4 } else { u8::from(v9o) });
             self.mp4 = true;
+            self.v9_scr = 0;
             self.superimpose = superimpose;
             self.mp_us = 0;
             self.seek = None;
@@ -1870,6 +1878,7 @@ impl MmVid {
                     e.set_v9(scr, if scr == mmv9::B2_16 { 384 } else { 768 });
                 }
                 self.v9m = scr;
+                self.v9_scr = scr;
                 if let Some(o) = dev.v9.as_mut() {
                     mmv9::start(o.v, &mut self.v9prev, scr);
                 }
@@ -2015,6 +2024,21 @@ impl MmVid {
         match c {
             // 인자 없는 명령은 바로 실행
             0x03 => {
+                let old = false;
+                if !old
+                    && self.opened
+                    && self.mp4
+                    && self.v9_scr != 0
+                    && self.v9m == 0
+                    && let Some(o) = dev.v9.as_mut()
+                {
+                    // V9990 으로 보던 영상이 끝난 뒤 다시 재생: V9990 화면을 다시 켬 (안 켜면 VDP 화면에 그려 MSX 화면이 깨짐)
+                    self.v9m = self.v9_scr;
+                    mmv9::start(o.v, &mut self.v9prev, self.v9_scr);
+                    if let Some(e) = dev.mp4.as_deref_mut() {
+                        e.set_raw(true);
+                    }
+                }
                 if self.opened && self.mp4 && self.cart_mode && !self.cart.active {
                     // 자체 화면용 영상이 끝난(또는 찾기만 한) 뒤 다시 재생: 자체 화면을 다시 켬
                     let (w, h) = (self.cart.w as usize, self.cart.h as usize);
@@ -2077,6 +2101,7 @@ impl MmVid {
                         }
                         self.mp4 = false;
                         self.screen_end(dev);
+                        self.v9_scr = 0;
                         self.cart_mode = false; // STOP: 자체 화면용 영상도 닫힘
                     } else {
                         Self::snd_cmd(dev, 0x04, 0);

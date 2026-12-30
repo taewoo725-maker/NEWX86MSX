@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-23
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! AVI(RIFF) 분리기: 머리(hdrl)·색인(idx1)을 읽어 영상(MJPEG·MPEG-4)·소리(PCM·AC3) 조각의 위치 표를 만든다 (9.0.23 `avi.c`·`avi.h`).
 //! 색인이 없거나 안 맞으면 movi 를 차례로 훑는다. 해독은 안 한다.
 
@@ -144,7 +144,7 @@ impl Ctx<'_> {
         }
     }
 
-    fn parse_hdrl(&mut self, mut p: u32, end: u32) {
+    fn parse_hdrl(&mut self, mut p: u32, end: u32, depth: u32) {
         while p.wrapping_add(8) <= end {
             let mut h = [0u8; 12];
             if !self.rd_(p, &mut h) {
@@ -172,7 +172,9 @@ impl Ctx<'_> {
                     self.parse_strl(body + 4, body + sz);
                     self.cur += 1;
                 } else {
-                    self.parse_hdrl(body + 4, body + sz);
+                    if depth < 8 {
+                        self.parse_hdrl(body + 4, body + sz, depth + 1);
+                    }
                 }
             }
             p = body.wrapping_add(sz).wrapping_add(sz & 1);
@@ -249,7 +251,7 @@ pub fn parse(rd: &mut dyn Mp4Read, size: u32, out: &mut AviInfo, mut tabs: Optio
         }
         if id == fcc(b"LIST") && sz >= 4 {
             if &h[8..12] == b"hdrl" {
-                c.parse_hdrl(body + 4, body + sz);
+                c.parse_hdrl(body + 4, body + sz, 0);
             } else if &h[8..12] == b"movi" {
                 movi = body; // movi = 'movi' 4글자 위치
                 movi_end = body + sz;
@@ -336,6 +338,9 @@ pub fn parse(rd: &mut dyn Mp4Read, size: u32, out: &mut AviInfo, mut tabs: Optio
             let mut hh = [0u8; 12];
             if !c.rd_(q, &mut hh[..8]) {
                 break;
+            }
+            if hh[..8] == [0; 8] {
+                break; // 뒤가 0 으로 찬 (받다 만) 파일: 8 바이트씩 끝까지 걷지 않음
             }
             let sz = le32(&hh[4..]);
             let body = q + 8;

@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-11
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! SC-8850 보드 — SH7016 CPU · 프로그램/데이터 플래시 · XP 둘 · LSP · 게이트 어레이 · 서브 MCU(USB) · SED1335 화면을 묶는다.
 //! gearmulator `88emu` 의 `boards/sc8850.cpp` · `sc8850.h` 이식 (GPL-3.0). 부품(`sh2` · `submcu` · `lcd` · `sc88::xp` · `sc88::lsp`)은 이미 옮겨 둔 것을 쓴다.
 //!
@@ -1231,6 +1231,11 @@ impl Sc8850 {
     /// 케이블 0 으로
     pub fn usb_midi_in0(&mut self, data: &[u8]) {
         self.usb_midi_in(0, data);
+    }
+
+    /// MIDI 바이트를 더 받을 자리가 있나 (없으면 버려짐)
+    pub fn midi_room(&self) -> bool {
+        self.usb.midi_room()
     }
 
     /// SH 가 아직 안 읽어 간 USB 입력 양

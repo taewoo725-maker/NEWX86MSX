@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-29
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! 들여다보기 창과 `App` 잇기 (bin). 메모리는 창을 처음 열 때 잡는다.
 
 use super::*;
@@ -9,8 +9,8 @@ use shell::inspwin::{self, Flow, Inspect, Note};
 /// 되감기 고리 크기 (차이만 담아 몇 분 ~ 몇십 분)
 const REW_RING: usize = 24 << 20;
 
-/// 지금 게임을 가리키는 값 (바뀌면 찾던 것·조건을 비우고 치트 파일을 다시 고름)
-fn game_key(name: &str, cs: &Cart<'_>) -> u32 {
+/// 지금 게임을 가리키는 값 (바뀌면 찾던 것·조건을 비우고 치트 파일을 다시 고름). `disk` = 디스크 이름까지
+fn game_key(name: &str, cs: &Cart<'_>, disk: bool) -> u32 {
     let mut h = 0x811C_9DC5u32;
     let mut add = |b: &[u8]| {
         for &c in b {
@@ -22,8 +22,10 @@ fn game_key(name: &str, cs: &Cart<'_>) -> u32 {
     for (path, n) in &cs.sram_rom {
         add(&path[..(*n).min(path.len())]);
     }
-    let disk = &cs.pick_name;
-    add(&disk[..disk.iter().position(|&c| c == 0).unwrap_or(disk.len())]);
+    if disk {
+        let disk = &cs.pick_name;
+        add(&disk[..disk.iter().position(|&c| c == 0).unwrap_or(disk.len())]);
+    }
     h
 }
 
@@ -61,6 +63,10 @@ pub(crate) fn machine_frame(t: &BspToken, m: &mut inspwin::Mc<'_>, insp: Option<
         return false;
     };
     if ins.debugging() {
+        // 되감기 누르기도 조금씩 (안 하면 디버거를 쓰는 동안 되감기가 한 장에서 멈춤)
+        if let Some((rew, snap)) = ins.rewind_job() {
+            rew.step(snap, 64 << 10);
+        }
         ins.run_frame(m);
     } else if let Some((rew, snap)) = ins.rewind_job() {
         // 되감기 누르기: 남는 일꾼이 있으면 그 코어에서, 없으면 조금씩
@@ -83,6 +89,26 @@ pub(crate) fn machine_frame(t: &BspToken, m: &mut inspwin::Mc<'_>, insp: Option<
 }
 
 impl App<'_> {
+    /// 기종·카트리지가 바뀌었거나, 디스크를 바꾸고 다시 켰으면 = 다른 게임: 고정한 값·멈춤 표시를 비운다 (앞 게임의 것이 새 게임의 메모리를 고치지 않게).
+    /// 다시 켜지 않고 디스크만 바꾼 것(여러 장짜리 게임)은 같은 게임
+    pub(crate) fn inspect_check(&mut self, name: &str) {
+        if self.insp_key == 0 {
+            return;
+        }
+        let cart = game_key(name, &self.cs, false);
+        let ons = self.m.dev.power_ons;
+        let reset = ons != self.insp_seen.1;
+        self.insp_seen.1 = ons;
+        if cart == self.insp_seen.0 && !(reset && game_key(name, &self.cs, true) != self.insp_key) {
+            return;
+        }
+        self.insp_key = 0;
+        // 큰 카트리지를 꽂으면 상태의 크기가 달라진다: 창을 다시 열 때 되감기 메모리를 새로 잡게
+        if let Some(i) = self.insp.as_deref_mut() {
+            i.forget();
+        }
+    }
+
     /// 창을 열 준비: 메모리를 잡고, 게임이 바뀌었으면 비우고 치트 파일을 읽음. 못 하면 `false`
     pub(crate) fn inspect_prepare(
         &mut self,
@@ -97,12 +123,21 @@ impl App<'_> {
             self.insp = new_inspect(t, size);
             self.insp_key = 0;
         }
-        let key = game_key(name, &self.cs);
+        self.inspect_check(name);
+        let size = msx_core::state::machine_size(&mut self.m);
+        let key = game_key(name, &self.cs, true);
         let Some(ins) = self.insp.as_deref_mut() else {
             return false;
         };
-        if self.insp_key != key {
+        // 상태가 메모리보다 커졌으면(큰 카트리지를 꽂음) 되감기·한 줄 뒤로가 조용히 안 되던 것: 다시 잡는다
+        if !ins.fits(size)
+            && let Some(snap) = hal::uefi::alloc_pages(t, size + (1 << 20), false)
+        {
+            ins.set_snap(snap);
+        }
+        if self.insp_key == 0 {
             self.insp_key = key;
+            self.insp_seen = (game_key(name, &self.cs, false), self.m.dev.power_ons);
             ins.forget();
             if let (Some(st), Some(scratch)) = (usb, scratch)
                 && let Some(n) = st.read(tsc_hz, 3, cheat_path(key).as_str(), 0, 2048, scratch)

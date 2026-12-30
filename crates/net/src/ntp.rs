@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-11-28
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! SNTP 시계 맞춤 — 9.0.23 `src/ntpc.inc`(8.0.49) 의 Rust 이식. 네트워크 호스트(`NetHost`: DNS·UDP)로 인터넷 시간을 받아 온다.
 //!
 //! 상태 기계라서 [`NtpC::poll`] 을 틱마다 부르면 된다:
@@ -123,6 +123,9 @@ impl NtpC {
     }
 
     fn next_server(&mut self, h: &mut dyn NetHost, now: u32) {
+        if self.stage == 0 && self.tries != 0 {
+            h.dns_cancel(); // 대답을 못 받은 이름 찾기를 거두지 않으면 다음 서버의 이름 찾기가 모두 바로 실패한다
+        }
         self.close(h);
         self.srv += 1;
         if self.srv >= self.nname {

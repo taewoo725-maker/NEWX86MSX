@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-07
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! 파일 관리자 (UI-2, 9.0.23 `fe_sys.inc` 의 `open_disk_copy`·`dc_*` · `msxfat.c` — 빠진기능표 U-5).
 //!
 //! 두 창을 나란히 둔다. 각 창은 **USB 폴더** 또는 **디스크 이미지 안**(.dsk .di1 .di2 .360 .720 — FAT12 플로피)이다. 이미지는 통째로 메모리에 올려
@@ -188,6 +188,10 @@ pub struct FileMan<'a> {
     msg: Msg,
     mode: Mode,
     del_armed: bool,
+    /// 복사할 곳에 같은 이름이 있어 묻는 중 (그 수와 첫 이름 — 9.0.23 `dc_ask` 2)
+    cp_ask: Option<(u32, Txt<NAME_N>)>,
+    /// 드라이브 A·B 에 넣어 둔 디스크 이미지의 경로 (빈 글 = 없음)
+    mounted: [Txt<{ menu::PATH_MAX }>; 2],
     date: u16,
     time: u16,
     /// 마지막으로 그린 칸의 줄 자리 (마우스 맞춤용)
@@ -256,6 +260,8 @@ impl<'a> FileMan<'a> {
             },
             mode: Mode::Normal,
             del_armed: false,
+            cp_ask: None,
+            mounted: [Txt::new(); 2],
             date: (46 << 9) | (1 << 5) | 1,
             time: 0,
             geo: [Geo::default(); 2],
@@ -293,6 +299,45 @@ impl<'a> FileMan<'a> {
     /// 창 `p` 가 보는 볼륨으로 길을 맞춘다 (`Vol` 의 "지금 고른 볼륨" 은 하나뿐이라 일 하기 전에 고른다)
     fn sv(&self, p: usize, h: &mut dyn ToolHost) {
         h.vol_select(self.pane[p].vol);
+    }
+
+    /// 드라이브에 넣어 둔 디스크 이미지: MSX 도 쓰고 있으므로 여기서 열어 고치거나 덮거나 지우면 서로의 내용을 망친다 → 막는다
+    pub fn set_mounted(&mut self, a: &str, b: &str) {
+        self.mounted = [Txt::from(a), Txt::from(b)];
+    }
+
+    fn is_mounted(&self, path: &str) -> bool {
+        self.mounted.iter().any(|m| !m.is_empty() && m.as_str().eq_ignore_ascii_case(path))
+    }
+
+    /// 지금 복사하면 덮어쓰게 될 것의 수와 첫 이름 (고른 줄만 — 폴더는 합쳐지므로 폴더 하나를 하나로)
+    fn clashes(&self) -> Option<(u32, Txt<NAME_N>)> {
+        let (p, q) = (self.cur, self.cur ^ 1);
+        let any = self.pane[p].marked_count() > 0;
+        let mut hit: Option<(u32, Txt<NAME_N>)> = None;
+        for row in 0..self.pane[p].rows() {
+            let take = if any { self.pane[p].is_marked(row) } else { row == self.pane[p].sel };
+            if !take || self.pane[p].item(row).is_none() {
+                continue;
+            }
+            let name = self.pane[p].name(row);
+            let mut raw = [0u8; 11];
+            mf_make83(name.as_bytes(), &mut raw);
+            let has = (0..self.pane[q].rows()).filter(|&r| self.pane[q].item(r).is_some()).any(|r| {
+                let n = self.pane[q].name(r);
+                if self.pane[q].img.is_some() {
+                    let mut o = [0u8; 11];
+                    mf_make83(n.as_bytes(), &mut o);
+                    o == raw
+                } else {
+                    n.eq_ignore_ascii_case(name)
+                }
+            });
+            if has {
+                hit.get_or_insert((0, Txt::from(name))).0 += 1;
+            }
+        }
+        hit
     }
 
     /// 새 파일에 찍을 DOS 날짜·시각(시계가 있으면 셸이 넣는다)
@@ -416,6 +461,20 @@ impl<'a> FileMan<'a> {
             self.say(S::DcReadfail, "", true);
             return;
         };
+        let other = self.pane[p ^ 1].img.is_some_and(|s| s.vol == self.pane[p].vol && s.path.as_str().eq_ignore_ascii_case(path.as_str()));
+        if other || self.is_mounted(path.as_str()) {
+            // 같은 이미지를 두 곳에서 고치면 나중에 저장한 쪽이 앞의 것을 지운다
+            let t = match (other, lang::get()) {
+                (true, 0) => "반대쪽 창에 열려 있는 이미지입니다",
+                (true, 2) => "反対側で開いているイメージです",
+                (true, _) => "This image is open in the other pane",
+                (false, 0) => "드라이브에 넣어 둔 디스크입니다. 먼저 꺼내세요",
+                (false, 2) => "ドライブに入っているディスクです。先に取り出してください",
+                (false, _) => "This disk is in a drive. Eject it first",
+            };
+            self.msg = Msg { s: None, extra: Txt::from(t), err: true };
+            return;
+        }
         let Some(size) = h.size(path.as_str()) else {
             self.say(S::DcReadfail, name, true);
             return;
@@ -557,6 +616,9 @@ impl<'a> FileMan<'a> {
                 return Err(S::FmReadonly);
             }
             let path = self.usb_join(q, name).ok_or(S::DcWritefail)?;
+            if self.is_mounted(path.as_str()) {
+                return Err(S::DcWritefail);
+            }
             match h.write_all(path.as_str(), &self.tmp[..n]) {
                 HostRes::Ok => Ok(()),
                 r => Err(host_msg(r)),
@@ -911,6 +973,9 @@ impl<'a> FileMan<'a> {
                 return Err(S::FmReadonly);
             }
             let path = self.usb_join(p, name).ok_or(S::DcDelFail)?;
+            if self.is_mounted(path.as_str()) {
+                return Err(S::DcDelFail); // MSX 가 쓰고 있는 디스크
+            }
             match h.remove(path.as_str()) {
                 HostRes::Ok => Ok(()),
                 HostRes::ReadOnly => Err(S::FmReadonly),
@@ -1008,7 +1073,8 @@ impl<'a> FileMan<'a> {
             }
         } else {
             // USB: 새 이름으로 복사한 뒤 옛것을 지운다 (이 길로 쓰고 지울 수 있을 때만, 파일만)
-            if self.pane[p].is_dir(row) || !h.can_write() || !h.can_remove() {
+            let used = self.usb_join(p, old.as_str()).is_some_and(|o| self.is_mounted(o.as_str()));
+            if used || self.pane[p].is_dir(row) || !h.can_write() || !h.can_remove() {
                 self.say(
                     if h.can_write() {
                         S::DcRenFail
@@ -1437,6 +1503,30 @@ impl FileMan<'_> {
             Mode::Rename(ti) => popup(c, k, ACC, tr(S::DcRenTitle), Some(ti.as_str())),
             Mode::NewDir(ti) => popup(c, k, ACC, tr(S::DirNewdir), Some(ti.as_str())),
             Mode::Normal if self.del_armed => popup(c, k, RED, tr(S::DcDelAsk), None),
+            Mode::Normal if self.cp_ask.is_some() => {
+                let (n, name) = self.cp_ask.unwrap_or((0, Txt::new()));
+                let mut t = Txt::<NAME_N>::new();
+                if n == 1 {
+                    t.push(name.as_str());
+                } else {
+                    t.num(u64::from(n)).push(match lang::get() {
+                        0 => "개 항목이 이미 있습니다",
+                        2 => "件がすでにあります",
+                        _ => " items already exist",
+                    });
+                }
+                popup(
+                    c,
+                    k,
+                    RED,
+                    match lang::get() {
+                        0 => "덮어쓸까요?  Enter 덮어쓰기   Esc 취소",
+                        2 => "上書きしますか？  Enter 上書き   Esc 取消",
+                        _ => "Overwrite?  Enter Overwrite   Esc Cancel",
+                    },
+                    Some(t.as_str()),
+                );
+            }
             Mode::Normal => {}
         }
     }
@@ -1802,7 +1892,7 @@ impl ToolWin for FileMan<'_> {
     /// 9.0.23 마우스 (`hc_dc` + 공통): 가리키면 그 칸·줄을 고름, 고른 줄을 다시 누르면 Enter, 표시 칸(그림 앞)을 누르면 Space,
     /// 오른쪽 단추 = Esc, 휠 = ↑/↓. 이름 바꾸기·새 폴더 글 입력 중이나 지우기 확인 중에는 줄을 가리키거나 눌러도 아무 일 없음 (9.0.23 `dc_ask`·`dc_ren`)
     fn mouse(&mut self, m: &Ptr, h: &mut dyn ToolHost) -> Flow {
-        let typing = !matches!(self.mode, Mode::Normal) || self.del_armed;
+        let typing = !matches!(self.mode, Mode::Normal) || self.del_armed || self.cp_ask.is_some();
         let (x, y) = (m.x.max(0) as u32, m.y.max(0) as u32);
         // 풀다운이 열려 있으면 그것만: 가리키면 고름, 누르면 적용, 밖을 누르거나 오른쪽 단추 = 닫기 (9.0.23 `hc_ddsel`·`hc_ddclose`)
         if self.dd.is_some() {
@@ -1909,6 +1999,13 @@ impl ToolWin for FileMan<'_> {
         if code != K_DEL {
             self.del_armed = false;
         }
+        if self.cp_ask.take().is_some() {
+            // 덮어쓸까요?: Enter 만 복사, 나머지는 그만둠
+            if code == K_ENTER {
+                self.copy(h);
+            }
+            return Flow::Stay;
+        }
         let p = self.cur;
         let rows = self.pane[p].rows();
         if let Some(sel) = self.dd {
@@ -1981,6 +2078,9 @@ impl ToolWin for FileMan<'_> {
                     err: false,
                 };
                 if rows > 0 {
+                    self.cp_ask = self.clashes();
+                }
+                if rows > 0 && self.cp_ask.is_none() {
                     self.copy(h);
                 }
             }

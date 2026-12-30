@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-19
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! 입력 장치 모음 (껍데기 본체용) — 마우스·터치패드·게임패드·키보드 조이스틱을 한 곳에서 받아 MSX 포트 값으로 바꾼다.
 //!
 //! 9.0.23 `uefi/main.c`(`plat_mouse_read`·`ptr_drv`)·`usbmouse.c`·`usbpad.c`·`kernel/fe.c`(`mouse_frame`·`update_joystick`)에 해당한다.
@@ -40,6 +40,8 @@ pub struct InputDevs {
     own_face: [u8; 2],
     ps2: Ps2Mouse,
     ps2_on: bool,
+    /// PS/2 마우스 바이트를 마지막으로 받은 시각 ms (오래 쉬면 묶음을 처음부터)
+    ps2_last: u32,
     /// I2C 터치패드를 찾았나 (장치는 `hal::uefi::i2ctp` 의 넘김 칸 — IO 코어가 돌면 IO 코어가 읽음)
     i2c: bool,
     /// 시험판 기록: 마지막으로 적은 "읽는 쪽" (0 아직, 1 메인, 2 IO 코어)
@@ -90,6 +92,7 @@ impl InputDevs {
             own_face: [0; 2],
             ps2: Ps2Mouse::default(),
             ps2_on: false,
+            ps2_last: 0,
             i2c: false,
             i2c_side: 0,
             hold: false,
@@ -414,12 +417,20 @@ impl InputDevs {
             let ps2 = &mut self.ps2;
             let set = &mut self.st.set;
             let ev = &mut self.mouse_events;
-            hal::uefi::ps2::take_aux(|b| {
+            let last = &mut self.ps2_last;
+            let lost = hal::uefi::ps2::take_aux(|b| {
+                *last = now_ms;
                 if let Some(m) = ps2.byte(b) {
                     set.feed(DevKind::Ps2, 0, m.dx, m.dy, m.dz, m.buttons);
                     *ev += 1;
                 }
             });
+            if lost != 0 {
+                ps2.lost(lost); // 묶음 자리를 다시 맞춤 (어긋나면 안 누른 단추가 눌림)
+                set.feed(DevKind::Ps2, 0, 0, 0, 0, 0); // 잃은 것 가운데 단추 뗌이 있었을 수 있음 — 누르고 있으면 다음 묶음이 다시 알린다
+            } else if now_ms.wrapping_sub(*last) > 500 && hal::uefi::ps2::idle() {
+                ps2.reset(); // 0.5 초 넘게 쉼(리눅스 psmouse 와 같음): 남은 반쪽 묶음을 버림
+            }
         }
         self.log_counts(now_ms);
     }

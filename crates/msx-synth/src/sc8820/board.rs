@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-12
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! SC-8820 보드 — SH7016 CPU · 프로그램 롬 · XP 하나 · LSP · 서브 MCU(USB)를 묶는다. 화면(LCD)은 없다.
 //! gearmulator `88emu` 의 `boards/sc8820.cpp` · `sc8820.h` 이식 (GPL-3.0). 부품은 이미 옮겨 둔 것을 쓴다
 //! (`sc8850::sh2` · `sc8850::submcu` · `sc88::xp` · `sc88::lsp`).
@@ -646,6 +646,11 @@ impl Sc8820 {
     /// 케이블 0 으로
     pub fn usb_midi_in0(&mut self, data: &[u8]) {
         self.usb_midi_in(0, data);
+    }
+
+    /// MIDI 바이트를 더 받을 자리가 있나 (없으면 버려짐)
+    pub fn midi_room(&self) -> bool {
+        self.usb.midi_room()
     }
 
     /// SH 가 아직 안 읽어 간 USB 입력 양

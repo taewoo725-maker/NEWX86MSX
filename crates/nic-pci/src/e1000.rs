@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-07
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! Intel e1000(8254x: 82540EM·82545EM)·e1000e(82574L·82583V) 드라이버 — 레거시 16바이트 서술자 링, 폴링. 3차 W3b.
 //!
 //! 근거(사실만): Intel 82574 GbE 데이터시트(공개, 레지스터·서술자·초기화 순서 §4·§10), Intel PCIe GbE 공개 소프트웨어 개발자 매뉴얼(8254x 계열),
@@ -466,7 +466,9 @@ impl<H: Hw, M: Mem> E1000<H, M> {
         }
         for _ in 0..desc::RX_N {
             let o = desc::rx_desc(self.rx_i);
-            let (w2, w3) = (self.mem.r32(o + 8), self.mem.r32(o + 12));
+            // 완료 표시(w3)를 먼저: 길이를 먼저 읽으면 그 사이 끝난 프레임이 길이 0 으로 보여 버려진다
+            let w3 = self.mem.r32(o + 12);
+            let w2 = self.mem.r32(o + 8);
             match classify_rx(w2, w3) {
                 RxVerdict::Pending => return 0,
                 RxVerdict::Bad => {

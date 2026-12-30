@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-29
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! "들여다보기" 창: 치트 찾기 · 되감기 · 화면 · 메모리 · 디버거 · 장면 시간표.
 //! 여기는 상태와 키·마우스, 그림은 [`draw`]. MSX 를 돌리는 것은 껍데기가 부르는 [`Inspect::run_frame`] · [`Inspect::after_frame`].
 //! 아무것도 안 켰으면 껍데기는 평소 길로만 돌고, 장면마다 "켜진 것이 있나" 한 번만 본다.
@@ -207,6 +207,8 @@ pub enum Flow {
 /// 되감기 탭 아래 알림 글
 pub type Note = crate::toolwin::Txt<64>;
 
+type Pal = [[u8; 3]; 16];
+
 pub struct Inspect {
     pub tab: usize,
     // ---- 치트
@@ -247,7 +249,8 @@ pub struct Inspect {
     // ---- 화면
     pub(crate) spr: usize,
     pub(crate) pal: usize,
-    pal_saved: Option<[[u8; 3]; 16]>,
+    /// (원래 색, 바꿔 본 색)
+    pal_saved: Option<(Pal, Pal)>,
     // ---- 되감기
     pub rew: Option<Rew>,
     pub(crate) rsel: usize,
@@ -305,6 +308,19 @@ impl Inspect {
             hits: [Hit::default(); HIT_MAX],
             nhits: 0,
         }
+    }
+
+    /// 한 장면 그림 자리가 `size` 바이트의 상태를 담을 수 있는가
+    pub fn fits(&self, size: usize) -> bool {
+        size + 64 <= self.frame_snap.len()
+    }
+
+    /// 더 큰 자리로 바꿈. 되감기 메모리도 놓아 다음에 켤 때 새 크기로 잡는다
+    pub fn set_snap(&mut self, snap: &'static mut [u8]) {
+        self.frame_snap = snap;
+        self.frame_snap_len = 0;
+        self.rew = None;
+        self.rew_on = false;
     }
 
     /// 다른 게임·기종으로 바뀜: 찾던 것과 조건을 비움
@@ -422,8 +438,13 @@ impl Inspect {
     }
 
     fn restore_screen(&mut self, m: &mut Mc<'_>) {
-        if let Some(p) = self.pal_saved.take() {
-            m.dev.video.vdp.palette = p;
+        if let Some((p, seen)) = self.pal_saved.take() {
+            // 바꿔 본 색만 되돌린다. 그 사이 게임이 새로 정한 색은 그대로
+            for (k, c) in m.dev.video.vdp.palette.iter_mut().enumerate() {
+                if *c == seen[k] {
+                    *c = p[k];
+                }
+            }
         }
         m.dev.video.vdp.spr_hide = false;
         m.dev.video.vdp.spr_mask = 0;
@@ -433,7 +454,7 @@ impl Inspect {
         if self.tab == TAB_SCREEN && t != TAB_SCREEN {
             self.restore_screen(m);
         }
-        if self.tab == TAB_REWIND && t != TAB_REWIND {
+        if self.tab == TAB_REWIND && t != TAB_REWIND && self.rsel != 0 {
             self.stopped = false;
         }
         self.tab = t;
@@ -724,7 +745,11 @@ impl Inspect {
             scan::ENTER => {
                 if self.rsel != 0
                     && let Some(r) = self.rew.as_mut()
-                    && !r.store.busy()
+                    && {
+                        // 누르던 한 장을 마저 끝낸다 (멈춘 동안은 아무도 안 이어 해서 Enter 가 영영 안 먹었음)
+                        r.store.step(&r.snap[..r.snap_len], usize::MAX);
+                        !r.store.busy()
+                    }
                     && let Some(n) = r.store.rewind_to(self.rsel, r.snap)
                     && state::load_machine(m, &r.snap[..n]).is_ok()
                 {
@@ -778,13 +803,18 @@ impl Inspect {
             scan::ENTER => vdp.spr_mask ^= 1 << self.spr,
             scan::LBRACKET | scan::RBRACKET | scan::V => {
                 // 팔레트 바꿔 보기: [ ] 밝기, V 색 돌리기. 창을 닫거나 Home 이면 원래대로
-                self.pal_saved.get_or_insert(vdp.palette);
+                let old = vdp.palette;
+                let saved = self.pal_saved.get_or_insert((old, old));
                 let c = &mut vdp.palette[self.pal];
                 match k {
                     scan::V => *c = [c[2], c[0], c[1]],
                     scan::RBRACKET => *c = c.map(|v| v.saturating_add(36)),
                     _ => *c = c.map(|v| v.saturating_sub(36)),
                 }
+                if saved.1[self.pal] != old[self.pal] {
+                    saved.0[self.pal] = old[self.pal]; // 게임이 그 사이 바꾼 색이 이제 원래 색
+                }
+                saved.1[self.pal] = *c;
             }
             scan::HOME => self.restore_screen(m),
             scan::SPACE => self.stopped = !self.stopped,

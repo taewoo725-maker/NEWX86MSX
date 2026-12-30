@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-23
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! X86 Multimedia 의 USB 직접 접근(`msx_core::mmusb`)과 USB MP3 직접 재생(`mvsnd` 0Ch)이 쓰는 실제 USB: 넘겨받은 부팅 USB 의 **IO 코어 파일 서비스**(`io_svc`)로
 //! 폴더 목록과 파일 읽기를 한다. 부팅 USB **한 개**를 한 드라이브("USB (boot)", 키 `0:`)로 보이고, 루트 = USB 루트, 경로 구분은 `/`.
 //!
@@ -19,7 +19,7 @@ use shell::doneroute::{direct_tag, route, wait_done};
 
 /// 가로챈 플로피 저장 동기화 완료 수 (드라이브 칸별), 오류 수, 저장한 바이트 — `usbmenu::DiskSync::apply_stolen` 이 가져가 0 으로 되돌림
 pub static STOLEN_DONE: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
-pub static STOLEN_ERR: AtomicU32 = AtomicU32::new(0);
+pub static STOLEN_ERR: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 pub static STOLEN_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// 요청 하나를 기다리는 최대 시간 (초)

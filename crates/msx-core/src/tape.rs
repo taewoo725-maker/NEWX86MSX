@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-11-29
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! 카세트 테이프 (9.0.23 `msx.c` 의 `tape_trap`): BIOS 테이프 루틴(00E1h~00F3h)을 대신 처리하고 RET 한다.
 //! 테이프는 `.cas` 바이트 덩이 — 8바이트 경계에 머리표(`1F A6 DE BA CC 13 7D 74`)가 붙은 블록들.
 //! 소리(아날로그 신호)는 만들지 않는다 — BIOS 루틴을 가로채 파일을 바로 읽고 쓴다.
@@ -39,6 +39,19 @@ pub struct Tape<'a> {
 impl core::fmt::Debug for Tape<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Tape").field("loaded", &self.buf.is_some()).field("size", &self.size).field("pos", &self.pos).field("motor", &self.motor).field("dirty", &self.dirty).finish()
+    }
+}
+
+impl crate::state::Field for Tape<'_> {
+    /// 자리와 모터만 (내용은 셸이 끼운 것 그대로)
+    fn st(&mut self, v: &mut dyn crate::state::Visit, name: &str) {
+        v.enter(name);
+        crate::st_fields!(v, self; pos, motor);
+        v.leave();
+        if v.loading() {
+            self.pos = self.pos.min(self.size); // 다른 테이프를 끼운 채 불러와도 끝을 넘지 않게
+            self.last_frame = self.frame;
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-07
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! 펌웨어 파일 시스템(`EFI_SIMPLE_FILE_SYSTEM`) 볼륨 여러 개 — 목록·범위 읽기·크기·볼륨 이름 (A묶음 G4, 설계 문서 권장 순서 3).
 //!
 //! 9.0.23 C 판은 USB 를 펌웨어 스택(UsbIo·SimpleFS·BlockIo)으로만 다뤄서 EHCI·OHCI·UHCI·xHCI 어디서든 롬·디스크를 고르고 읽었다. 이 모듈은 같은 길:
@@ -378,6 +378,21 @@ impl Vol {
     /// 이 볼륨이 쓰기 보호인가 (읽을 수 없으면 거짓 — 써 보면 알 수 있다)
     pub fn read_only(&self) -> bool {
         writes_locked() || self.fs_info().is_some_and(|i| i.0)
+    }
+
+    /// `path` 를 `len` 바이트로 쓸 빈 자리가 있나 (나눠 쓰기의 첫 조각을 쓰기 전에 — 모자란 채 시작하면 옛 파일만 망가진다). 알 수 없으면 참
+    pub fn room_for(&self, path: &str, len: u64) -> bool {
+        let Some((_, _, free)) = self.fs_info() else { return true };
+        if len <= free {
+            return true;
+        }
+        let old = self.open_mode(trim_path(path), MODE_READ, 0).map_or(0, |f| {
+            let n = Self::file_size_of(f).map_or(0, |x| x.0);
+            // SAFETY: 연 것 닫기.
+            unsafe { ((*f).close)(f) };
+            n
+        });
+        len <= old.saturating_add(free)
     }
 
     /// 열어 둔 읽기용 파일을 닫는다 (쓰기 앞뒤로 낡은 손잡이를 안 남기게)

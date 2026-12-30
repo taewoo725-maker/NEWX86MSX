@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-11-28
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! PC 마우스 보고 해석 — 9.0.23 `kernel/hidmouse.c` 와 같음 (입력 장치 이식).
 //!
 //! USB HID 보고 서술자에서 마우스(Generic Desktop / Mouse 또는 Pointer) 응용 모음을 찾아 단추·X·Y·휠의 비트 자리를 잡아 두고,
@@ -276,28 +276,44 @@ impl HidMouse {
 pub struct Ps2Mouse {
     b: [u8; 4],
     n: usize,
+    /// 다음 묶음 첫 바이트까지 버릴 바이트 수 ([`Ps2Mouse::lost`])
+    skip: usize,
     /// 묶음 크기 3(기본) · 4(휠 있음)
     pub size: usize,
 }
 
 impl Default for Ps2Mouse {
     fn default() -> Self {
-        Self { b: [0; 4], n: 0, size: 3 }
+        Self { b: [0; 4], n: 0, skip: 0, size: 3 }
     }
 }
 
 impl Ps2Mouse {
     pub const fn new(size: usize) -> Self {
-        Self { b: [0; 4], n: 0, size }
+        Self { b: [0; 4], n: 0, skip: 0, size }
     }
 
     /// 묶음 모으기를 처음부터 (9.0.23 에서 `ps2m.n = 0`)
     pub fn reset(&mut self) {
         self.n = 0;
+        self.skip = 0;
+    }
+
+    /// 여기서 바이트 `k` 개를 잃었다: 묶음 중간에 이어 붙이면 이동량이 단추로 읽히므로(안 누른 단추가 눌림) 다음 묶음의 첫 바이트까지 버린다
+    pub fn lost(&mut self, k: u32) {
+        let size = if self.size == 4 { 4 } else { 3 };
+        // 이미 건너뛰던 중이면 그만큼 묶음 끝에서 앞이다
+        let at = (size + self.n - self.skip + k as usize % size) % size;
+        self.n = 0;
+        self.skip = (size - at) % size;
     }
 
     /// 바이트 하나 (9.0.23 `ps2mouse_byte`). 묶음이 끝나면 이동량(오른쪽·아래 +)·휠·단추.
     pub fn byte(&mut self, v: u8) -> Option<MouseMove> {
+        if self.skip > 0 {
+            self.skip -= 1;
+            return None;
+        }
         if self.n == 0 && v & 0x08 == 0 {
             return None; // 첫 바이트는 비트 3 이 늘 1: 아니면 맞춰 버림
         }

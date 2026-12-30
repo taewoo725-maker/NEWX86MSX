@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-28
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! 소프트웨어 MIDI 음원(MT-32/CM-32L·SC-55 롬, SoundFont)을 읽어 켜는 일을 **여러 프레임에 나눠** 하는 진행자.
 //!
 //! 예전에는 실행 중에 롬을 새로 읽으면(MIDI 탭에서 기계를 꽂을 때 등) USB 에서 읽고 SC-55 롬 부팅·GS 리셋을 돌리는 몇 초 동안 에뮬레이션과 소리가 멈췄다.
@@ -929,6 +929,29 @@ impl MidiLoad {
                 }
             } else {
                 return !self.active();
+            }
+        }
+        // 켜는 도중에 다른 기종을 고르면 맡겨 둔 판이 끝난 채 일꾼 칸을 잡고 있어, 새 기종을 이 코어에서 켜게 됐다: 끝났으면 거둔다
+        if let Some(f) = bg
+            && (self.xv_job_on || self.p50_bg.on || self.p20_bg.on)
+            && !matches!(self.st, Some(St::BootXv { .. } | St::BootP50(_) | St::BootP20(_)))
+            && self.held.as_ref().is_none_or(|h| h.0 != self.sc55_set) // 같은 기종을 다시 고른 것이면 하던 데서 잇는다 (맡긴 판도 그쪽이 거둠)
+            && f.poll(BOOT_SLOT)
+        {
+            if core::mem::take(&mut self.xv_job_on)
+                && let Some(o) = self.xv_job.as_deref_mut().and_then(|j| {
+                    j.failed = false;
+                    j.s.take()
+                })
+            {
+                o.close();
+                self.xv_obj.get_or_insert(o);
+            }
+            if core::mem::take(&mut self.p50_bg.on) {
+                self.p50_obj = self.p50_obj.take().or(self.p50_job.as_deref_mut().and_then(|j| j.s.take()));
+            }
+            if core::mem::take(&mut self.p20_bg.on) {
+                self.p20_obj = self.p20_obj.take().or(self.p20_job.as_deref_mut().and_then(|j| j.s.take()));
             }
         }
         if self.scratch.is_none() && self.active() {

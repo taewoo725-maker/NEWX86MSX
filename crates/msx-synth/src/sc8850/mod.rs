@@ -1,8 +1,8 @@
-// made in Kim.T.W. 수정일 : 2026-12-11
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! SC-8850 이식 (gearmulator `88emu` 의 `boards/sc8850.cpp`, GPL-3.0). SH-2(SH7016) CPU · 서브 MCU · SED1335 LCD · XP·LSP 와 이를 묶는 보드.
 #[cfg(feature = "sc8850")]
 pub mod board;
-#[cfg(feature = "sc8850")]
+// 게이트 어레이는 XV-3080 도 쓰므로 SC-8850 을 뺀 판에도 들어간다
 pub mod lcd;
 pub mod par;
 pub mod sh2;

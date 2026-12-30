@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-07
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! 9.0.23 `.sta` 가져오기 (S-4) — C 판이 저장한 상태 파일(`X86MSXS2` 머리)을 읽어 같은 기종으로 만든 Rust 기계에 덮는다.
 //!
 //! 9.0.23 파일 = 머리 8 바이트 + 덩이들(`msxstate.c`): 장치마다 **C 구조체 메모리 통째**(`CPU `·`VDP `·`PSG0` …)와 CORE 필드 표 `COR2`
@@ -274,6 +274,11 @@ pub fn import<O: IoObserver>(m: &mut Machine<'_, Msx<'_, O>>, file: &[u8], tmp: 
     }
     // 슬롯·매퍼 레지스터가 바뀌었으니 칸 표를 다시
     m.dev.sys.mapper.map(&mut m.mem);
+    // 카트리지의 뱅크와 DOS2 롬 뱅크도 불러온 값으로 (안 하면 불러온 뒤 첫 뱅크 쓰기 전까지 처음 뱅크를 읽는다)
+    for c in m.dev.slots.carts.iter().flatten() {
+        c.map(&mut m.mem);
+    }
+    m.dev.dos2_map(&mut m.mem);
     m.remap();
     m.dev.state_fixup();
     crate::msx::net_reapply(m);

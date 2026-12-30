@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-12
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! SC-8820 을 GS 음원 자리([`GsSynth`])에 꽂는 껍데기: 32 kHz 로 도는 보드를 48 kHz 로 바꿔 주고(거르는 변환, [`crate::resample`]) 24비트 소리를 16비트로 줄인다.
 //! gearmulator `88emu` 의 `boards/sc8820.cpp` 이식(GPL-3.0)을 감싼다.
 //! 롬(CPU 64 KiB · 프로그램 2 MiB · 웨이브 16 MiB + 8 MiB)은 호출 쪽이 끝까지 들고 있다가 빌려 준다 (`'static`).
@@ -25,6 +25,8 @@ pub struct Sc8820Synth {
     steps: u32,
     /// 48 kHz 변환기 (2026-12-12 선형 보간 → 거르는 변환, [`crate::resample`])
     rs: crate::resample::Resampler,
+    /// 몰려 온 MIDI: 보드의 받는 자리가 빌 때마다 이어 넣는다 (자리가 없으면 보드가 말없이 버렸음)
+    wire: crate::wire::WireQueue,
     /// 앞 단추 판 (바뀐 단추만 핀에 넣으려고)
     btn: u32,
     /// 앞 표본의 LSP 와 이번 표본의 XP 목소리 준비를 두 코어에 나눌 길 (`None` 이면 혼자 차례로 — 소리는 같다)
@@ -57,6 +59,7 @@ impl Sc8820Synth {
             cur: [0; 2],
             steps: 0,
             rs: crate::resample::Resampler::new(),
+            wire: crate::wire::WireQueue::new(),
             btn: 0,
             par: None,
         }
@@ -92,10 +95,20 @@ impl Sc8820Synth {
         self.cur = [0; 2];
         self.steps = 0;
         self.rs.design(SAMPLE_RATE);
+        self.wire.clear();
         true
     }
 
+    /// 기다리는 바이트를 보드에 자리가 있는 만큼
+    fn drain(&mut self) {
+        while self.wire.backlog() > 0 && self.board.midi_room() {
+            let Some(b) = self.wire.tick(0) else { break };
+            self.board.usb_midi_in0(&[b]);
+        }
+    }
+
     fn pull(&mut self) {
+        self.drain();
         let roms = BoardRoms::new(self.cpu, self.program, self.wave0, self.wave1);
         let (l, r) = match self.par {
             Some(p) => self.board.render_sample_par(&roms, p),
@@ -120,8 +133,17 @@ impl GsSynth for Sc8820Synth {
 
     fn midi(&mut self, b: u8) {
         if self.ready {
-            self.board.usb_midi_in0(&[b]);
+            self.wire.push(b);
+            self.drain();
         }
+    }
+
+    fn midi_dropped(&self) -> u32 {
+        self.wire.dropped()
+    }
+
+    fn midi_backlog(&self) -> u32 {
+        self.wire.backlog()
     }
 
     fn reset(&mut self) {

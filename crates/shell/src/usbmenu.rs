@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-21
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! 파일 고르기 창 (9.0.23 `open_browser`) 의 UEFI 쪽: 넘겨받은 USB 서비스(또는 펌웨어 볼륨)로 폴더를 읽고 창(`shell::browse`)을 띄워 롬·디스크·카세트·하드·가상 하드 폴더를 고른다.
 //! 창이 떠 있는 동안에도 기계는 계속 돈다(`tick`). 저장소 길(`Vol`)과 설정·진단 저장, 플로피·하드 되쓰기도 여기.
 #![allow(unsafe_code)] // 메인 코어 전용 칸(`MainOnly`): 기다림 우편함·훅(`SYNC`·`HOOK` — 파일 서비스 트레이트 너머로 칸과 `tick` 을 날 포인터로 건넴)과 하드 캐시 둘(`HD`·`HD2`) — `HardDisk` 가 'static 참조로 쥐고 여러 곳에서 버려져 되돌려 받을 길이 필요함(P5 `BlockDev` 와 함께)
@@ -494,11 +494,12 @@ impl Vol for Storage {
         let from = hal::time::tsc();
         // 가상 하드가 읽기 버퍼를 쓰는 동안은 "바쁨" 이 올 수 있다 — 실패가 아니라 조금 뒤 다시 건다 (최대 0.5 초)
         let d = loop {
-            if self.client().list(sync_tag(1), path, skip).is_err() {
+            let tag = fresh_tag(1);
+            if self.client().list(tag, path, skip).is_err() {
                 read_failed("folder request", path, None, self.stick_present());
                 return None;
             }
-            let Some(d) = wait_done(self, tsc_hz, sync_tag(1), out) else {
+            let Some(d) = wait_done(self, tsc_hz, tag, out) else {
                 read_failed("folder read", path, None, self.stick_present());
                 return None;
             };
@@ -522,8 +523,9 @@ impl Vol for Storage {
         }
         let from = hal::time::tsc();
         let d = loop {
-            self.client().ask_size(sync_tag(3), path).ok()?;
-            let d = wait_done(self, tsc_hz, sync_tag(3), out)?;
+            let tag = fresh_tag(3);
+            self.client().ask_size(tag, path).ok()?;
+            let d = wait_done(self, tsc_hz, tag, out)?;
             if d.status != io_svc::status::BUSY || hal::time::tsc() > from + tsc_hz / 2 {
                 break d;
             }
@@ -544,9 +546,10 @@ impl Vol for Storage {
         if !readable(self, path) {
             return None; // USB 가 빠짐: 기다리지 않고 바로
         }
-        let tag = sync_tag(tag);
+        let what = tag;
         let from = hal::time::tsc();
         let d = loop {
+            let tag = fresh_tag(what);
             let mut tries = 0u32;
             while self.client().read(tag, path, off, len).is_err() {
                 tries += 1;
@@ -583,13 +586,14 @@ impl Vol for Storage {
         if data.len() > CH {
             return self.save_big(tsc_hz, path, data, out);
         }
-        match self.client().save(sync_tag(7), path, data) {
+        let tag = fresh_tag(7);
+        match self.client().save(tag, path, data) {
             Ok(()) => {}
             Err(PostError::TooBig) => return SaveRes::Path, // 경로가 서비스 한도(PATH_MAX)보다 김
             Err(PostError::Busy) => return SaveRes::Busy,
         }
         let from = hal::time::tsc();
-        let d = wait_done(self, tsc_hz, sync_tag(7), out);
+        let d = wait_done(self, tsc_hz, tag, out);
         note_slow("save", path, from, tsc_hz);
         match d {
             Some(d) => SaveRes::of_status(d.status),
@@ -602,12 +606,13 @@ impl Vol for Storage {
             return SaveRes::Usb; // USB 가 빠짐: 기다리지 않고 바로
         }
         io_boot::allow_writes();
-        match self.client().mkdir(sync_tag(8), path) {
+        let tag = fresh_tag(8);
+        match self.client().mkdir(tag, path) {
             Ok(()) => {}
             Err(PostError::TooBig) => return SaveRes::Path,
             Err(PostError::Busy) => return SaveRes::Busy,
         }
-        match wait_done(self, tsc_hz, sync_tag(8), out) {
+        match wait_done(self, tsc_hz, tag, out) {
             Some(d) => SaveRes::of_status(d.status),
             None => SaveRes::Timeout,
         }
@@ -618,12 +623,13 @@ impl Vol for Storage {
             return SaveRes::Usb; // USB 가 빠짐: 기다리지 않고 바로
         }
         io_boot::allow_writes();
-        match self.client().remove(sync_tag(9), path) {
+        let tag = fresh_tag(9);
+        match self.client().remove(tag, path) {
             Ok(()) => {}
             Err(PostError::TooBig) => return SaveRes::Path,
             Err(PostError::Busy) => return SaveRes::Busy,
         }
-        match wait_done(self, tsc_hz, sync_tag(9), out) {
+        match wait_done(self, tsc_hz, tag, out) {
             Some(d) => SaveRes::of_status(d.status),
             None => SaveRes::Timeout,
         }
@@ -638,13 +644,14 @@ impl Vol for Storage {
         if let Err(e) = stage_fill(self, tsc_hz, data, scratch) {
             return e;
         }
-        match self.client().commit(sync_tag(399), path, data.len() as u64) {
+        let tag = fresh_tag(399);
+        match self.client().commit(tag, path, data.len() as u64) {
             Ok(()) => {}
             Err(PostError::TooBig) => return SaveRes::Path,
             Err(PostError::Busy) => return SaveRes::Busy,
         }
         // 수 MB 를 USB 에 쓰므로 넉넉히 기다린다
-        match wait_secs(self, tsc_hz, sync_tag(399), scratch, 120) {
+        match wait_secs(self, tsc_hz, tag, scratch, 120) {
             Some(d) => SaveRes::of_status(d.status),
             None => SaveRes::Timeout,
         }
@@ -721,7 +728,7 @@ fn stage_fill(
 ) -> Result<(), SaveRes> {
     io_boot::allow_writes();
     for (k, part) in data.chunks(CH).enumerate() {
-        let tag = sync_tag(400 + (k as u32 & 0xFF));
+        let tag = fresh_tag(400 + (k as u32 & 0xFF));
         let mut tries = 0u32;
         while let Err(e) = st.client().append(tag, (k * CH) as u64, part) {
             tries += 1;
@@ -940,7 +947,14 @@ fn lay(back: &mut [u32], layer: &[u32], w: u32, r: (u32, u32, u32, u32)) {
     shell::damage::touched(back);
 }
 
-/// 서비스 요청 `tag`([`sync_tag`]) 하나가 끝나길 기다린다. 시간 초과(약 5 초)면 `None`.
+/// 부를 때마다 다른 꼬리표 (아래 12비트 = 무슨 일인지, 위 = 번호). 번호가 늘 같으면 포기한 요청의 늦은 답을 다음 요청의 답으로 받아
+/// 다른 파일의 크기·내용이 들어오거나 못 한 저장이 "됨"으로 보였다 (2026-12-30 점검)
+fn fresh_tag(what: u32) -> u32 {
+    static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    sync_tag(N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) << 12 | what & 0xFFF)
+}
+
+/// 서비스 요청 `tag`([`fresh_tag`]) 하나가 끝나길 기다린다. 시간 초과(약 5 초)면 `None`.
 /// 시험판 기록: 한 프레임보다 오래 기다린 부탁이 무엇이었는지 (`usb slow` 줄에는 번호만 남음)
 fn note_slow(what: &str, path: &str, from: u64, tsc_hz: u64) {
     let ms = (hal::time::tsc() - from) / (tsc_hz / 1000).max(1);
@@ -5018,7 +5032,7 @@ pub fn scsi_write_back(
         }
         if ok {
             let mut tries = 0u32;
-            let tag = sync_tag(0x0500_0000 + c as u32);
+            let tag = fresh_tag(0x500);
             while st
                 .client()
                 .write_at(tag, path, c as u64 * CH as u64, &chunk[..n * 512])
@@ -5047,7 +5061,8 @@ pub fn scsi_write_back(
 
 /// 디스크 이미지의 바뀐 곳을 USB 로 되돌려 저장한다(**옵트인** — `X86MSX-R\\DISKWRITE.TXT` 가 있을 때만 쓰며, 이미지 크기는 안 바꾸는 제자리 쓰기).
 /// 드라이브 A·B 둘을 한 개체가 맡는다(서비스의 완료 알림이 하나로 섞여 오므로 태그의 비트 20 으로 드라이브를 가린다).
-/// 프레임 고리 안에서 기다리지 않는다: 바뀐 범위를 한 번 찍어(스냅샷) 64 KiB 조각씩 요청을 넣고, 다 끝나면 그 사이 더 안 바뀐 경우에만 `dirty` 를 지운다.
+/// 프레임 고리 안에서 기다리지 않는다: 바뀐 범위를 찍는 **순간** `dirty` 를 내리고 64 KiB 조각씩 요청을 넣는다. 그 뒤에 또 쓴 것은 범위 안쪽이라도
+/// 다시 `dirty` 가 되어 다음 번에 저장된다. 실패한 범위는 `dirty` 로 되돌려 다시 한다(USB 가 빠졌으면 돌아온 뒤에).
 pub struct DiskSync {
     slot: [Slot; 2],
     tag: u32,
@@ -5055,6 +5070,8 @@ pub struct DiskSync {
     pub errors: u32,
     /// 저장한 바이트 수
     pub bytes: u64,
+    /// 새 실패를 알려야 함
+    tell: bool,
 }
 
 struct Slot {
@@ -5066,6 +5083,10 @@ struct Slot {
     active: bool,
     inflight: u32,
     next_at: u64,
+    /// 이번 되쓰기에 실패한 조각이 있다
+    failed: bool,
+    /// 앞의 되쓰기가 실패했고 아직 성공하지 못했다 (알림을 되풀이하지 않게)
+    failing: bool,
 }
 
 impl Slot {
@@ -5084,6 +5105,8 @@ impl Slot {
             active: false,
             inflight: 0,
             next_at: 0,
+            failed: false,
+            failing: false,
         }
     }
 }
@@ -5100,6 +5123,7 @@ impl DiskSync {
             tag: 0,
             errors: 0,
             bytes: 0,
+            tell: false,
         }
     }
 
@@ -5110,7 +5134,9 @@ impl DiskSync {
             s.inflight = s.inflight.saturating_sub(d.swap(0, Relaxed));
         }
         self.bytes += crate::usbdirect::STOLEN_BYTES.swap(0, Relaxed);
-        self.errors += crate::usbdirect::STOLEN_ERR.swap(0, Relaxed);
+        for (s, e) in self.slot.iter_mut().zip(&crate::usbdirect::STOLEN_ERR) {
+            s.failed |= e.swap(0, Relaxed) != 0;
+        }
     }
 
     /// 서비스 완료 통지 하나(이 저장 동기화의 태그 — 비트 30)를 반영한다. 큐는 [`pump`] 가 한 곳에서 비워 태그로 갈라 준다.
@@ -5120,8 +5146,13 @@ impl DiskSync {
         if d.status == io_svc::status::OK {
             self.bytes += d.value;
         } else {
-            self.errors += 1;
+            s.failed = true;
         }
+    }
+
+    /// 저장에 실패해 다시 하기로 한 일이 새로 생겼나 (알림 한 번 — 꺼내면 지워짐, 성공할 때까지 되풀이해 알리지 않음)
+    pub fn take_fail(&mut self) -> bool {
+        core::mem::take(&mut self.tell)
     }
 
     /// 드라이브 하나의 한 걸음. 저장할 것이 없고 다 끝났으면 `true`.
@@ -5138,8 +5169,10 @@ impl DiskSync {
             return true;
         }
         if !s.active {
-            if drv.dirty && now >= s.next_at {
+            if drv.dirty && now >= s.next_at && s.inflight == 0 && st.stick_present() {
                 s.snap = (drv.dlo, drv.dhi);
+                drv.dirty = false; // 지금부터 쓰는 것은 새로 바뀐 것
+                s.failed = false;
                 s.cursor = drv.dlo;
                 s.active = true;
             } else {
@@ -5176,9 +5209,11 @@ impl DiskSync {
             s.cursor = s.snap.1; // 그 사이 이미지를 뺐다
         }
         if s.active && s.cursor >= s.snap.1 && s.inflight == 0 {
-            if (drv.dlo, drv.dhi) == s.snap {
-                drv.dirty = false; // 그 사이 더 바뀌지 않았다 — 다 저장됨
+            if s.failed && drv.data.is_some() {
+                drv.mark_changed(s.snap.0, s.snap.1 - s.snap.0); // 못 쓴 범위: 다시 저장할 것으로 되돌린다
+                self.tell |= !s.failing;
             }
+            s.failing = s.failed;
             s.active = false;
             s.next_at = now + 2 * tsc_hz; // 자주 쓰지 않게 2 초 쉼
         }
@@ -5234,7 +5269,7 @@ impl Sinks for StaticSinks {
         if d.status == io_svc::status::OK {
             STOLEN_BYTES.fetch_add(d.value, Ordering::Relaxed);
         } else {
-            STOLEN_ERR.fetch_add(1, Ordering::Relaxed);
+            STOLEN_ERR[usize::from(drive & 1)].fetch_add(1, Ordering::Relaxed);
         }
     }
     fn hard(&mut self, unit: u8, d: &io_svc::Done, data: &[u8]) {
@@ -5401,6 +5436,8 @@ pub struct HardDisk {
     pub errors: u32,
     /// 마지막으로 읽고 쓰기 일이 들어온 시각 (tsc, 0 = 아직 없음)
     pub act: u64,
+    /// 읽어 둔 것이 어느 때의 USB 것인가 (`Storage::media_gen`)
+    gen_seen: u32,
     /// 방금(약 0.17 초 안) 읽고 썼다 — 상태 단추·상태판의 "읽고 쓰는 중" 불. 프레임 고리가 `act` 로 정한다
     pub busy: bool,
 }
@@ -5426,6 +5463,7 @@ impl HardDisk {
             write_ok,
             errors: 0,
             act: 0,
+            gen_seen: 0,
             busy: false,
         }
     }
@@ -5452,6 +5490,13 @@ impl HardDisk {
 
     /// 프레임마다: IDE 가 맡긴 일을 처리한다(완료 큐는 [`pump`] 가 이미 비웠다). 장치 0 = 마스터 캐시, 장치 1 = 슬레이브 캐시.
     pub fn service(&mut self, st: &mut Storage, ide: &mut Ide) {
+        let g = st.media_gen();
+        if core::mem::replace(&mut self.gen_seen, g) != g {
+            self.cache.forget();
+            if let Some(c2) = self.cache2.as_deref_mut() {
+                c2.forget();
+            }
+        }
         let c = st.client();
         while let Some((d, req)) = ide.pending() {
             self.act = hal::time::tsc().max(1);

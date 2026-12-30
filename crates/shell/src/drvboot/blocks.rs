@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-19
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! 소리·터치패드·기종·유선랜 블록이 같이 쓰는 부팅 쪽 일 (메인 코어, USB 를 넘겨받기 전 `BootVol` 로 — 무선랜 `wifi_block` 과 같은 길).
 //!
 //! - [`dirs`]·[`read_ini`] — `DRV\<종류>\` 아래 블록 폴더와 그 `BLOCK.INI` 만 읽는다 (다른 종류 폴더는 보지 않는다).
@@ -290,6 +290,13 @@ pub(super) fn memo_new(t: &BspToken, v: &BootVol, class: u32, p: &Prep, file: Na
     let l = memtext.len().min(m.text.len());
     m.text[..l].copy_from_slice(&memtext[..l]);
     m.len = l;
+    // 같은 블록의 앞 후보가 남겼으나 아직 USB 에 안 쓴 기록("안 되는 파일")을 이어받는다 — 버리면 다음 부팅에도 안 되는 것부터 해 봄
+    // SAFETY: `leak` 이 놓은 'static 값(풀지 않음), 메인 코어 부팅 중에만
+    #[allow(unsafe_code)]
+    let old = MEMOS.get(class as usize).and_then(|s| unsafe { s.load(Ordering::Acquire).as_ref() });
+    if let Some(o) = old.filter(|o| o.dirty && o.block == p.block) {
+        (m.text, m.len, m.dirty) = (o.text, o.len, true);
+    }
     leak(t, m).map(|r| core::ptr::from_mut(r).cast::<()>())
 }
 

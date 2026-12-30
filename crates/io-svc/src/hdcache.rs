@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-12
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! 하드 이미지 블록 캐시: 메인 코어가 **기다리지 않고** 큰 파일(하드 디스크 이미지)을 읽고 쓰게 한다 (9.0.23 `hdcache` 의 비동기판).
 //!
 //! - 파일을 `CH` 바이트 블록으로 나눠 `N` 칸에 기억한다. 있는 블록은 바로 복사(`Ready`), 없으면 IO 코어에 읽기를 요청하고 `Pending` 을 돌려준다
@@ -143,6 +143,16 @@ impl<const CH: usize, const N: usize> HdCache<CH, N> {
         self.path = if path.is_empty() { None } else { Some(path) };
         for s in &mut self.slots {
             s.clear();
+        }
+    }
+
+    /// USB 가 빠졌다 다시 꽂혔다: 읽어 둔 것을 버린다 (그 사이 다른 PC 에서 이미지가 바뀌었을 수 있음). 읽는 중인 것도 도착하면 버린다
+    pub fn forget(&mut self) {
+        for s in &mut self.slots {
+            match s.st {
+                St::Loading(_) => s.stale = true,
+                _ => s.clear(),
+            }
         }
     }
 

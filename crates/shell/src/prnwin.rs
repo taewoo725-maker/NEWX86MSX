@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-04
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! 프린터 창 (UI-2, 9.0.23 `fe_prn.inc`·`fe_prnview.inc`·`fe_basic.inc` — 빠진기능표 U-12).
 //!
 //! - [`to_text`]: 인쇄 바이트 → 텍스트(.txt): ESC + 한 바이트(글꼴·줄 간격 명령)와 CR 은 버리고, LF·FF 는 CR LF, TAB·0x20 이상은 그대로 (9.0.23 `prn_flush`).
@@ -45,19 +45,19 @@ pub fn to_text(raw: &[u8], out: &mut [u8]) -> usize {
 }
 
 /// `dir/PREFIX0001.ext` … 중 없는 첫 이름에 `data` 를 쓴다. 부팅 볼륨(0 번)에 쓴다. 돌려주는 것 = 쓴 이름
-fn save_next(
-    h: &mut dyn ToolHost,
-    dir: &str,
-    prefix: &str,
-    ext: &str,
-    data: &[u8],
-) -> Result<Txt<64>, HostRes> {
+fn save_next(h: &mut dyn ToolHost, dir: &str, prefix: &str, ext: &str, data: &[u8]) -> Result<Txt<64>, HostRes> {
+    save_free(h, dir, prefix, ext, "", data)
+}
+
+/// [`save_next`], 단 같은 번호의 `twin` 확장자 파일도 없는 번호를 고른다 (짝으로 쓰는 파일이 남의 것을 덮지 않게)
+fn save_free(h: &mut dyn ToolHost, dir: &str, prefix: &str, ext: &str, twin: &str, data: &[u8]) -> Result<Txt<64>, HostRes> {
     h.vol_select(0);
     if !h.can_write() {
         return Err(HostRes::ReadOnly);
     }
     for k in 1..10000u32 {
         let mut name = Txt::<40>::new();
+        let mut other = Txt::<40>::new();
         name.push(prefix);
         let mut d = [b'0'; 4];
         let mut v = k;
@@ -65,9 +65,16 @@ fn save_next(
             *slot = b'0' + (v % 10) as u8;
             v /= 10;
         }
-        name.push(core::str::from_utf8(&d).unwrap_or("0000"))
-            .push(ext);
+        name.push(core::str::from_utf8(&d).unwrap_or("0000"));
+        other.push(name.as_str()).push(twin);
+        name.push(ext);
         let mut buf = [0u8; io_svc::PATH_MAX];
+        if !twin.is_empty()
+            && let Some(n) = crate::menu::join(dir, other.as_str(), &mut buf)
+            && core::str::from_utf8(&buf[..n]).is_ok_and(|p| h.size(p).is_some())
+        {
+            continue;
+        }
         let Some(n) = crate::menu::join(dir, name.as_str(), &mut buf) else {
             return Err(HostRes::Fail);
         };
@@ -93,7 +100,7 @@ pub fn save_job(
 ) -> Result<Txt<64>, HostRes> {
     if text {
         let n = to_text(raw, work);
-        let name = save_next(h, "Printer", "PRN_", ".txt", &work[..n])?;
+        let name = save_free(h, "Printer", "PRN_", ".txt", ".prn", &work[..n])?;
         // 그림·꾸밈 명령은 글 파일에 남지 않으므로 원본도 같은 번호로 (보관함에서 다시 볼 때)
         if raw.contains(&0x1B)
             && let Some((num, _)) = parse_name(name.as_str())
@@ -102,7 +109,7 @@ pub fn save_job(
         }
         Ok(name)
     } else {
-        save_next(h, "Printer", "PRN_", ".prn", raw)
+        save_free(h, "Printer", "PRN_", ".prn", ".txt", raw)
     }
 }
 
@@ -755,8 +762,22 @@ impl<'a> PrnView<'a> {
         };
         self.msg = result_text(S::PrnSaved, S::PrnFail, &r);
         if r.is_ok() {
-            self.scan(h);
+            self.rescan(h);
         }
+    }
+
+    /// 보관함을 다시 읽고, 열어 둔 용지·고른 칸이 같은 번호를 가리키게 맞춘다 (새 파일이 끼면 칸이 밀려 다른 용지를 지우거나 저장할 수 있었음)
+    fn rescan(&mut self, h: &mut dyn ToolHost) {
+        let num = |s: &Self, k: usize| (k > 0 && k <= s.ns).then(|| s.saved[k - 1].num);
+        let (open, sel) = (num(self, self.open), num(self, self.sel));
+        self.scan(h);
+        let at = |s: &Self, n: Option<u16>| n.and_then(|n| s.saved[..s.ns].iter().position(|v| v.num == n)).map_or(0, |i| i + 1);
+        let to = at(self, open);
+        if to == 0 && self.open != 0 {
+            self.open_job(0, h);
+        }
+        self.open = to;
+        self.sel = if sel.is_some() { at(self, sel) } else { self.sel.min(self.ns) };
     }
 
     /// 버리기: 고른 용지를 지움 (지금 용지면 인쇄 모음을 비움). 두 번 눌러야 함
@@ -789,11 +810,10 @@ impl<'a> PrnView<'a> {
         }
         if self.open == k {
             self.open_job(0, h);
-        } else if self.open > k {
-            self.open -= 1;
         }
-        self.scan(h);
-        self.sel = self.sel.min(self.ns);
+        let sel = self.sel;
+        self.rescan(h);
+        self.sel = sel.min(self.ns);
     }
 
     fn cur_len(&self) -> usize {

@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-23
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! MP4 재생 엔진 — `mmvid` 가 9.0.23 의 `mp4p_*` 함수들(`mp4play.c`)을 부르던 자리. 영상 해독기(`Player`)와 소리(`Audio`)를 한 상자로 묶어 `Mp4Engine` 으로 빌려 준다.
 //! 파일은 호출마다 `Mp4Read` 로 받는다(USB 호스트가 틱마다 따로 오기 때문).
 
@@ -179,6 +179,8 @@ pub trait Mp4Engine: core::fmt::Debug {
         let _ = now_ms;
         self.seek(rd, t_ms)
     }
+    /// 넘긴 바로 뒤: 최대 fps 제한의 기준 시각을 새로 ([`Player::fps_restart`](crate::mp4play::Player::fps_restart))
+    fn fps_restart(&mut self) {}
     /// 1 = 새 그림, 0 = 아직, -1 = 끝
     /// `budget_ms` = 한 번에 해독에 쓸 시간 한도(0 = 없음, `rd` 에 시계가 있을 때만)
     fn frame(&mut self, rd: &mut dyn Mp4Read, t_ms: u32, budget_ms: u32) -> i32;
@@ -285,6 +287,8 @@ pub struct Mp4Play<'a, D: H264Dec, A: AacDec> {
     /// 일꾼이 쥔 동안에도 물을 수 있게 따로 적어 두는 값
     len: u32,
     end: bool,
+    /// 미리 읽기가 이어서 실패한 수 (한 번의 실패로 영상을 끝내지 않으려고)
+    bad: u8,
     mi_copy: Mp4Info,
     fsize: u32,
     opened: bool,
@@ -327,13 +331,13 @@ impl<'a, D: H264Dec, A: AacDec> Mp4Play<'a, D, A> {
     }
 
     pub fn new(p: Player<'a, D>, au: Audio<'a, A>) -> Self {
-        Self { v: Video::Own(p), au, len: 0, end: false, mi_copy: Mp4Info::default(), fsize: 0, opened: false, front: None, ov_want: (0, 0, 0), full_want: (0, 0), enh: false, cache: None, scr: None, v9: 0 }
+        Self { v: Video::Own(p), au, len: 0, end: false, bad: 0, mi_copy: Mp4Info::default(), fsize: 0, opened: false, front: None, ov_want: (0, 0, 0), full_want: (0, 0), enh: false, cache: None, scr: None, v9: 0 }
     }
 
     /// 일꾼 코어에서 해독하는 엔진
     pub fn new_bg(job: &'a mut VideoJob<'a, D>, au: Audio<'a, A>) -> Self {
         let state = job.state;
-        Self { v: Video::Bg(job, state), au, len: 0, end: false, mi_copy: Mp4Info::default(), fsize: 0, opened: false, front: None, ov_want: (0, 0, 0), full_want: (0, 0), enh: false, cache: None, scr: None, v9: 0 }
+        Self { v: Video::Bg(job, state), au, len: 0, end: false, bad: 0, mi_copy: Mp4Info::default(), fsize: 0, opened: false, front: None, ov_want: (0, 0, 0), full_want: (0, 0), enh: false, cache: None, scr: None, v9: 0 }
     }
 
     fn busy(&self) -> bool {
@@ -489,6 +493,9 @@ impl<D: H264Dec + Send, A: AacDec> Mp4Engine for Mp4Play<'_, D, A> {
         self.note();
         r
     }
+    fn fps_restart(&mut self) {
+        self.p().fps_restart();
+    }
     fn seek_ahead(&mut self, rd: &mut dyn Mp4Read, now_ms: u32, t_ms: u32) -> u32 {
         self.sync();
         self.drop_front();
@@ -537,8 +544,18 @@ impl<D: H264Dec + Send, A: AacDec> Mp4Engine for Mp4Play<'_, D, A> {
         for k in 0..want {
             let (off, len) = j.items[k];
             match rd.read_nb(off, &mut j.stage[at..at + len as usize]) {
-                Some(true) => at += len as usize,
+                Some(true) => {
+                    self.bad = 0;
+                    at += len as usize;
+                }
+                Some(false) if self.bad < 8 => {
+                    // USB 가 한 번 늦었을 수 있음: 받은 데까지만 풀고 다음 프레임에 다시 읽는다
+                    self.bad += 1;
+                    (n, end) = (k, index[k]);
+                    break;
+                }
                 Some(false) => {
+                    self.bad = 0;
                     j.p.fail_end();
                     self.end = true;
                     return None;

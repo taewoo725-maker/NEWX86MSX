@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-13
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! XV-3080 MIDI 입력 늦춤 — gearmulator `synthLib/midiRateLimiter.cpp` 를 이 보드(`miig5.cpp`)가 쓰는 설정대로 옮긴 것:
 //! 3125 바이트/초, 사건 순서 지킴, GM·GS 리셋이 다 나간 뒤 0.05 초 쉼.
 //!

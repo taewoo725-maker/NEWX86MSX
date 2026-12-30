@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-04
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! 펌웨어 길 파일 읽기 (A묶음 G4·G5): 부팅 USB 를 넘겨받지 않고(`UsbIo=0`), 펌웨어가 이미 붙여 둔 저장장치로 롬·디스크를 고르고 읽는다.
 //!
 //! 9.0.23 C 판과 같은 방식 — 펌웨어 USB 스택(UsbIo)과 파일 시스템(SimpleFS)·BlockIo 만 쓰므로 EHCI·OHCI·UHCI·xHCI 어느 컨트롤러든 된다.
@@ -629,6 +629,9 @@ impl Vol for FwVols {
         let n = (data.len() - *off).min(SAVE_STEP);
         let part = &data[*off..*off + n];
         let r = if *off == 0 {
+            if n < data.len() && !s.0.room_for(path, data.len() as u64) {
+                return Some(SaveRes::NoSpace);
+            }
             s.0.write_file(path, part, true)
         } else {
             s.0.write_at(path, *off as u64, part)

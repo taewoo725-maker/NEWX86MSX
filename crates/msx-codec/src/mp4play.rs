@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-23
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! MP4 재생기 (9.0.23 `mp4play.c` 의 영상 쪽): 표 읽기(샘플 크기·위치·시각·키프레임) → H.264 해독([`H264Dec`] 로 부름) → MSX 비트맵([`crate::mp4conv`]).
 //! 열기·찾기·프레임 고르기(1초 넘게 뒤처지면 키프레임으로 건너뜀, 최대 fps 제한)를 9.0.23 과 같은 규칙으로 옮겼다.
 //! H.264 해독기는 이 모듈이 모른다: Baseline 은 `h264bsd` 이식([`H264Dec`] 구현), Main/High 는 OpenH264 이식([`crate::oh264`])을 [`H264Dec`] 의 `open_oh` 계열 메서드로 부른다
@@ -1038,9 +1038,11 @@ impl<D: H264Dec> Player<'_, D> {
                 DecStatus::ParamSetError | DecStatus::MemAllocError => return -1,
                 _ => {}
             }
-            if used == 0 && r != DecStatus::HdrsRdy {
+            // 앞 그림을 마무리해 내놓고 0 을 돌려준 때(`PicRdy`)는 같은 NAL 을 한 번 더 주어야 한다 — 그만두면 다음 NAL 이 이 NAL 의 길이로 읽혀 멈췄음
+            if used == 0 && r != DecStatus::HdrsRdy && r != DecStatus::PicRdy {
                 break;
             }
+            let used = used.min(left);
             p += used;
             left -= used;
         }
@@ -1053,6 +1055,9 @@ impl<D: H264Dec> Player<'_, D> {
             return;
         }
         let (wm, hm) = self.dec.mb_size();
+        if wm == 0 || hm == 0 {
+            return; // 그림이 나온 뒤 크기 정보가 바뀌어 사라짐 (깨진 파일)
+        }
         self.mbw = wm * 16;
         self.mbh = hm * 16;
         match self.dec.cropping() {
@@ -1152,9 +1157,10 @@ impl<D: H264Dec> Player<'_, D> {
                 } else if r == DecStatus::MemAllocError {
                     return -1;
                 }
-                if used == 0 && r != DecStatus::HdrsRdy {
+                if used == 0 && r != DecStatus::HdrsRdy && r != DecStatus::PicRdy {
                     break;
                 }
+                let used = used.min(left);
                 q += used;
                 left -= used;
             }
@@ -1384,7 +1390,8 @@ impl<D: H264Dec> Player<'_, D> {
         } else if usize::from(self.mi.width) > MAXW || usize::from(self.mi.height) > MAXH {
             return MP4E_PROFILE;
         }
-        if !m4 && (self.b.nal.len() < OUT_BYTES || self.b.jpg.len() < PLANES_BYTES) {
+        // 썸네일로 열 때(`light_open`)는 `nal` 을 읽기 기억에 빌려 줘 비어 있다 — 해독할 때는 돌아와 있음
+        if !m4 && ((!self.light_open && self.b.nal.len() < OUT_BYTES) || self.b.jpg.len() < PLANES_BYTES) {
             return MP4E_PROFILE; // (9.0.23: 그림 자리를 못 잡음)
         }
         let cap = self.b.off.len();
@@ -1484,6 +1491,11 @@ impl<D: H264Dec> Player<'_, D> {
         self.dur_ms = 0;
         self.dropped = 0;
         self.ended = false;
+        self.shown_ms = 0;
+    }
+
+    /// 최대 fps 제한이 넘기기 전 시각을 기다리지 않게 (뒤로 넘기면 그 시각이 될 때까지 그림이 섰음 — 9.0.23 도 같았음). 넘긴 뒤 부른다
+    pub fn fps_restart(&mut self) {
         self.shown_ms = 0;
     }
 

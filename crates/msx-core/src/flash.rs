@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-11-28
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! AMD 형 플래시 칩 (D4). 정답지: 9.0.23 `src/flash.c`·`flash.h` (칩 표 — 크기·섹터·명령 주소·자동 선택 ID·CFI).
 //!
 //! 매퍼는 "칩 안 주소"로 [`FlashChip::write`] 를 부르고, 읽기 모드(자동 선택·CFI)면 [`id_page`] 를 창에 놓는다.
@@ -310,17 +310,18 @@ impl FlashChip {
                 self.step = 0;
                 return was != self.mode;
             }
-        } else if v == 0xF0 {
+        } else if v == 0xF0 && self.step != 3 {
+            // (쓰기 명령 바로 뒤의 F0h 는 "되돌리기"가 아니라 쓸 값이다)
             self.step = 0;
             self.mode = 0;
             return was != self.mode;
         }
-        if v == 0xF0 {
-            st = 0;
-        } else if st == 3 {
+        if st == 3 {
             data[(fa % size) as usize] &= v; // 바이트 쓰기 (1 → 0 만)
             self.touch_off = fa % size;
             self.touch_len = 1;
+            st = 0;
+        } else if v == 0xF0 {
             st = 0;
         } else if st == 0 && at(t.a1) && v == 0xAA {
             st = 1;

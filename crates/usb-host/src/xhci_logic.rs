@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-21
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! xHCI 오류 복구·포트 열거 규칙 — 레지스터·메모리를 만지지 않는 **판단 부분**(실기 넘겨받기 개선, `docs\베어메탈_xHCI_USB_심층_20261127.md` §9-5).
 //!
 //! `io-usb` 의 컨트롤러 코드는 UEFI 에서만 빌드되므로, 거기서 쓰는 순서·판단을 여기에 두고 가짜 컨트롤러로 호스트에서 시험한다.
@@ -9,6 +9,11 @@
 //! - 시간 상수와 컨트롤러 예외(Soft Retry 금지 목록, Intel 포트 전환 조건).
 
 use crate::trb::code;
+
+/// 보관함이 가득 찼을 때 버릴 자리: 같은 끝점의 것이 여럿이면 그 가장 오래된 것(계속 흐르는 소리 같은 것), 없으면 맨 앞.
+pub fn stash_victim<T, K: PartialEq>(q: &[T], key: impl Fn(&T) -> K) -> usize {
+    (0..q.len()).find(|&i| q[i + 1..].iter().any(|e| key(e) == key(&q[i]))).unwrap_or(0)
+}
 
 /// 평소 명령 하나를 기다리는 한도(Linux 5 s, EDK2 10 s — 사양엔 수치가 없다). 넘으면 Command Abort.
 pub const CMD_TIMEOUT_US: u64 = 5_000_000;

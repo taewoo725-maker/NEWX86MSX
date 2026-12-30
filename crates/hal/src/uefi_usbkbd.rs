@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-11-24
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! USB 키보드 — 펌웨어 USB 스택(`EFI_USB_IO`) 위에서 부트 보고를 직접 받기. 9.0.23 `uefi/usbkbd.c` 와 같은 길 (S1b).
 //!
 //! 펌웨어 USB 스택(컨트롤러·허브·저장장치)은 그대로 두고, 키보드 인터페이스(HID 부트 키보드 3/1/1)에서만
@@ -57,6 +57,8 @@ static SLOTS: [Slot; MAX_KBD] = [const {
         error: AtomicBool::new(false),
     }
 }; MAX_KBD];
+/// 뽑힌 칸 (비트 = 칸 번호) — 다음 [`poll`] 이 "모두 뗌" 보고로 알림
+static GONE: AtomicU32 = AtomicU32::new(0);
 static LAST_N: AtomicUsize = AtomicUsize::new(usize::MAX);
 static LAST_SIG: AtomicUsize = AtomicUsize::new(0);
 
@@ -69,6 +71,10 @@ extern "efiapi" fn callback(data: *mut c_void, len: usize, ctx: *mut c_void, sta
     }
     if data.is_null() || len < 3 {
         return SUCCESS;
+    }
+    // SAFETY: 위에서 3 바이트 이상임을 봤다.
+    if unsafe { *(data as *const u8).add(2) } == 1 {
+        return SUCCESS; // 키가 너무 많이 눌림(롤오버 오류): 키 정보가 없는 보고 — 넘기면 다음 보고에서 누르고 있던 키가 새로 눌린 것이 된다
     }
     let mut r = [0u8; 8];
     for (i, b) in r.iter_mut().enumerate() {
@@ -156,9 +162,10 @@ pub fn scan(t: &BspToken) -> usize {
     LAST_N.store(n, Ordering::Relaxed);
     LAST_SIG.store(sig, Ordering::Relaxed);
     // 뽑힌 키보드 정리
-    for s in &SLOTS {
+    for (i, s) in SLOTS.iter().enumerate() {
         if s.used.load(Ordering::Relaxed) && !hs[..n].iter().any(|&h| h as usize == s.handle.load(Ordering::Relaxed)) {
             s.used.store(false, Ordering::Release);
+            GONE.fetch_or(1 << i, Ordering::AcqRel); // 누른 채 뽑은 키가 남지 않게
         }
     }
     for &h in &hs[..n] {
@@ -188,7 +195,11 @@ pub fn count() -> usize {
 
 /// 받은 보고를 꺼내 `out(키보드 번호, 보고)` 로 (9.0.23 `kbd_usb_poll`). 전송 오류면 "모두 뗌"을 넣고 다시 시작.
 pub fn poll(_t: &BspToken, mut out: impl FnMut(usize, &[u8; 8])) {
+    let gone = GONE.swap(0, Ordering::AcqRel);
     for (i, s) in SLOTS.iter().enumerate() {
+        if gone & (1 << i) != 0 {
+            out(i, &[0; 8]);
+        }
         if !s.used.load(Ordering::Acquire) {
             continue;
         }

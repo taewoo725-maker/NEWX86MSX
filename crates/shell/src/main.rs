@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-27
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! X86MSX R 새 껍데기 — UEFI 앱 `x86msx-r` (S1a: 화면).
 //!
 //! 9.0.23 `uefi/main.c` `efi_main` 과 같은 순서: 감시 타이머 끔 → TSC 보정 → 기종 롬 읽기(부팅 볼륨
@@ -1320,6 +1320,8 @@ struct App<'a> {
     /// 들여다보기 창 (처음 열 때 메모리를 잡음, `insp_app`) · 지금 게임을 가리키는 값
     insp: Option<&'static mut shell::inspwin::Inspect>,
     insp_key: u32,
+    /// 그때의 (기종·카트리지 값, 켠 횟수)
+    insp_seen: (u32, u32),
     /// 만들고 있는 화면 저장 ([`App::shot_step`])
     shot: Option<ShotJob>,
     /// 저장이 끝나길 기다리는 상태 저장·불러오기 단축키
@@ -2165,6 +2167,7 @@ impl<'a> App<'a> {
             stsave: None,
             insp: None,
             insp_key: 0,
+            insp_seen: (0, 0),
             shot: None,
             st_queued: None,
             st_load: None,
@@ -4615,8 +4618,12 @@ impl App<'_> {
         mut usb: Option<&mut io_boot::Storage>,
         ext_back: Option<&mut [u32]>,
     ) {
+        self.m.dev.ext.synth.fast = self.pace.speed_max || self.pace.turbo_hold || self.pace.speed_pct != 100;
         self.midi_log_frame(); // 쿠션 깊이와 지난 프레임의 MIDI 합성 세는 값 (어느 고리든 — 전면창·창·일시 정지도)
         self.file_play_frame(); // 전면창 파일 연주: 이번 프레임 몫을 그 기기에 (프레임을 돌리기 전에)
+        if self.insp.is_some() {
+            self.inspect_check(env.name);
+        }
         let back: &mut [u32] = match ext_back {
             Some(b) => b,
             None => &mut *self.disp.back,
@@ -4650,7 +4657,8 @@ impl App<'_> {
             // MIDI 기기·믹서는 MSX 와 따로 도는 기계 (마스터님 2026-12-12): MSX 가 멈춰도 MIDI 는 제 박자로 — 울리던 음이 이어지고 스피커로 나간다.
             // MSX 음원·CPU 는 그대로 멈춰 있다. 꽂힌 MIDI 기계가 없으면 예전처럼 소리 없음
             self.midi.held_frames += 1;
-            if self.m.dev.ext.synth.midibus.as_deref().is_some_and(|b| b.n > 0) && self.audio.last_n > 0 {
+            // MIDI 기계가 없어도 같은 길로 무음 표본을 낸다 (9.0.23 `play_audio`): 빈 조각을 쓰면 출력이 "모자람"으로 세어 푼 뒤 소리가 0.1 초 늦었음
+            if self.audio.last_n > 0 {
                 self.m.dev.midi_only_frame(self.audio.last_n);
                 self.m.dev.sound.mix_down();
             } else {
@@ -5100,16 +5108,19 @@ impl App<'_> {
                     si.carts[i] = c.is_some();
                 }
                 // 일반 롬 카트리지 게임 실행 중이면 아무것도 안 보임 (9.0.23 `status_rom_game`: 특수 카트리지가 아닌 것이 꽂힘)
-                si.rom_game = (self.m.dev.slots.carts[0].is_some() && !special_a)
-                    || (self.m.dev.slots.carts[1].is_some() && !gfx9000);
+                // 실행 중에 꽂고 뺀 것은 부팅 때 값(`special_a`)이 모르므로 지금 꽂힌 특수 카트리지 표를 함께 본다
+                let sp = self.cs.specials.present_kinds(&self.m);
+                let boot = |i: usize, b: bool| b && self.cs.sram_rom.get(i).is_none_or(|r| r.1 == 0);
+                si.rom_game = (self.m.dev.slots.carts[0].is_some() && sp[0] < 0 && !boot(0, special_a))
+                    || (self.m.dev.slots.carts[1].is_some() && sp[1] < 0 && !boot(1, gfx9000));
                 for (i, c) in Ch::ALL.iter().enumerate() {
                     si.lvl[i] = self.m.dev.sound.lvl.0[i];
                     si.present[i] = shell::sndsw::present(&self.m.dev, *c);
                     si.mute[i] = self.audio.mixer.mute[i];
                 }
                 si.v9 = self.disp.scr.v9_on || self.disp.scr.vcomp == 3;
-                si.rec = rec_wav_f.map(|f| ((self.m.frame - f) / 60) as u32);
-                si.vrec = rec_vid_f.map(|f| ((self.m.frame - f) / 60) as u32);
+                si.rec = rec_wav_f.map(|f| (self.m.frame.saturating_sub(f) / 60) as u32);
+                si.vrec = rec_vid_f.map(|f| (self.m.frame.saturating_sub(f) / 60) as u32);
                 si.r800 = self.m.cpu.r800; // CPU·인터넷 칩 (D 묶음, 9.0.23 cpu_tick·fe_net.inc)
                 si.turbo_r = turbo_r;
                 si.net_on = msx::net_on_slot(&self.m.dev).is_some()
@@ -5750,6 +5761,9 @@ impl App<'_> {
             }
             if let Some(ds) = self.link.disk_sync.as_mut() {
                 ds.tick(st, &mut self.m.dev.media.fdc.drv, hal::time::tsc(), tsc_hz);
+                if ds.take_fail() {
+                    shell::wnote::post(shell::wnote::What::Disk, shell::wnote::Fail::Usb);
+                }
             }
             if !shell::doneroute::bg_busy() // 상태를 쓰는 중에는 SRAM 쓰기(끝을 기다림)를 미룬다
                 && !usbmenu::sync_waiting() // 파일 답을 기다리며 돌리는 프레임에서도 미룬다 (기다림 속에서 또 기다리지 않게)
@@ -7596,6 +7610,10 @@ impl App<'_> {
                     (len_a, len_b),
                     |h| shell::fileman::FileMan::new(il, ir, tmp, h),
                 );
+                fm.set_mounted(
+                    core::str::from_utf8(&self.cs.pick_name[..len_a.min(io_svc::PATH_MAX)]).unwrap_or(""),
+                    core::str::from_utf8(&self.cs.pick_name_b[..len_b.min(io_svc::PATH_MAX)]).unwrap_or(""),
+                );
                 &mut fm
             }
             Act::ImageMake => {
@@ -8481,7 +8499,14 @@ impl App<'_> {
     }
 
     /// 끝내기·재부팅 확인에서 예 한 뒤: USB MIDI 기계가 있으면 울리던 음이 남지 않게 16 채널 소리 끄기 (9.0.23 `A_EXIT_NOW` 의 `silence_all`)
-    fn exit_silence(&mut self, usbio: &mut Option<io_boot::Storage>) {
+    fn exit_silence(&mut self, t: &BspToken, tsc_hz: u64, usbio: &mut Option<io_boot::Storage>) {
+        // 녹음·녹화 중이었으면 멈추고 저장한다 (전에는 그대로 버려졌음)
+        if self.rec.wav.is_some() {
+            self.rec_audio_toggle(t, tsc_hz, usbio);
+        }
+        if self.rec.vid.is_some() {
+            self.rec_video_toggle(t, tsc_hz, usbio);
+        }
         self.m.dev.midi_home(); // 일꾼에 맡긴 MIDI 합성이 끝나기를 기다려 거둔 뒤에야 나간다 (일꾼이 지워질 메모리를 쓰지 않게)
         if self
             .m
@@ -8593,7 +8618,7 @@ impl App<'_> {
             );
             if self.reset.hd_ins && self.menu.hard_back.is_none() {
                 // 하드 디스크 창에서 넣은 일(`hard_back` 가 남아 있음)은 다시 시작하지 않음 — 창에서 F5 로 직접
-                msx::reset(&mut self.m); // 9.0.23 `hd_reset_insert`(기본 켜짐): 삽입 뒤 다시 시작(power_on) — 새 카트리지·디스크를 BIOS 가 찾도록
+                power_on(&mut self.m, &mut self.misc.mode); // 9.0.23 `hd_reset_insert`(기본 켜짐): 삽입 뒤 다시 시작(power_on) — 새 카트리지·디스크를 BIOS 가 찾도록
             }
         }
     }
@@ -8630,7 +8655,7 @@ impl App<'_> {
                         format_args!("{name}"),
                     );
                     if self.reset.hd_ins && self.m.dev.has_ide() && self.menu.hard_back.is_none() {
-                        msx::reset(&mut self.m); // 9.0.23 `hd_reset_insert && ide_cart_slot() >= 0`: 삽입 뒤 다시 시작(power_on)
+                        power_on(&mut self.m, &mut self.misc.mode); // 9.0.23 `hd_reset_insert && ide_cart_slot() >= 0`: 삽입 뒤 다시 시작(power_on)
                     }
                 }
                 _ => self.disp.toast.f(S::MbHdFail, format_args!("{name}")), // 9.0.23 `!hd_secs` → S_HD_FAIL (마스터가 있어야 함)
@@ -8720,7 +8745,7 @@ impl App<'_> {
     fn vhd_connect_apply(&mut self, l: &mut VhdLoc<'_>, t: &BspToken, tsc_hz: u64, i: usize) {
         let bad = self.vhd_remount_now(l, t, tsc_hz);
         if self.reset.vhd_ins && self.menu.hard_back.is_none() {
-            msx::reset(&mut self.m); // 하드 디스크 창에서 연결한 일은 다시 시작하지 않음 (창에서 F5)
+            power_on(&mut self.m, &mut self.misc.mode); // 하드 디스크 창에서 연결한 일은 다시 시작하지 않음 (창에서 F5)
         }
         self.hid
             .kb
@@ -8825,7 +8850,7 @@ impl App<'_> {
                 }
             }
             if self.reset.vhd_ins && !quiet {
-                msx::reset(&mut self.m);
+                power_on(&mut self.m, &mut self.misc.mode);
             }
             self.hid
                 .kb
@@ -9120,7 +9145,7 @@ impl App<'_> {
         self.cur.slot_expand = Some(applied);
         *ui.slot_exp = applied;
         *ui.slot_expanded = msx::expand_state(&ui.spec.prof) != 0;
-        msx::reset(&mut self.m);
+        power_on(&mut self.m, &mut self.misc.mode);
         self.hid
             .kb
             .release_all(&self.hid.remap, &mut self.hid.kbd16);
@@ -10215,6 +10240,12 @@ fn state_head(file: &[u8]) -> Option<shell::stfile::Media> {
 
 /// 상태 불러오기: 같은 기종·매체일 때만(기계 상태는 롬·디스크 내용을 담지 않음 — 다른 카트리지·디스크·테이프는 부르기 전에 [`reinsert_media`] 가 다시 꽂음).
 /// 결과 글과, 불러왔으면 파일 머리(속도를 되살릴 것 — 9.0.23 `state_load_from` 끝).
+/// 다시 켜기 (9.0.23 `power_on`): RAM 까지 지우고, 일시 정지였으면 푼다 — 풀지 않으면 "다시 시작했는데 화면이 안 나오는" 상태가 됐다
+fn power_on(m: &mut msx_core::machine::Machine<'_, msx::Msx<'_, ()>>, mode: &mut Mode) {
+    msx::reset(m);
+    *mode = mode.with_paused(false);
+}
+
 fn load_state<'a>(
     m: &mut msx_core::machine::Machine<'a, msx::Msx<'a, ()>>,
     media: &shell::stfile::Media,
@@ -10771,9 +10802,9 @@ fn usb_new_press(prev: &[u8; 8], r: &[u8; 8]) -> Option<u8> {
     }
 }
 
-/// 이번에 온 PS/2 바이트들 (64 개까지)
-fn ps2_bytes(t: &BspToken) -> ([u8; 64], usize) {
-    let mut b = [0u8; 64];
+/// 이번에 온 PS/2 바이트들 (받는 고리 전체 — 창이 잠깐 멈춘 사이 쌓인 것도 버리지 않음)
+fn ps2_bytes(t: &BspToken) -> ([u8; 512], usize) {
+    let mut b = [0u8; 512];
     let mut n = 0;
     hal::uefi::ps2::poll(t, |x| {
         if n < b.len() {
@@ -10784,15 +10815,13 @@ fn ps2_bytes(t: &BspToken) -> ([u8; 64], usize) {
     (b, n)
 }
 
-/// 이번에 온 펌웨어 USB 키보드 보고들 (키보드 번호, 보고) — 8 개까지
-fn usb_reports(t: &BspToken) -> ([(usize, [u8; 8]); 8], usize) {
-    let mut v = [(0usize, [0u8; 8]); 8];
+/// 이번에 온 펌웨어 USB 키보드 보고들 (키보드 번호, 보고) — 받는 고리 하나 몫(64 개)까지, 넘치면 마지막 칸을 새것으로 (끝의 "뗌"을 잃지 않게)
+fn usb_reports(t: &BspToken) -> ([(usize, [u8; 8]); 65], usize) {
+    let mut v = [(0usize, [0u8; 8]); 65];
     let mut n = 0;
     hal::uefi::usbkbd::poll(t, |i, r| {
-        if n < v.len() {
-            v[n] = (i & 7, *r);
-            n += 1;
-        }
+        n = (n + 1).min(v.len());
+        v[n - 1] = (i & 7, *r);
     });
     (v, n)
 }
@@ -10904,6 +10933,9 @@ impl MenuKeys {
             }
             let ext = core::mem::take(&mut self.raw_e0);
             let k = b & 0x7F | if ext { 0x80 } else { 0 };
+            if matches!(b, 0x00 | 0xFF | 0xFA | 0xFE | 0xEE) || k == 0xAA || k == 0xB6 {
+                continue; // 답·넘침 바이트, 가짜 Shift(E0 2A·E0 36 — NumLock 이 켜진 화살표 앞에 붙어 와서 화살표를 밀어냄)
+            }
             if self.hot_key(usize::from(k), b & 0x80 == 0) {
                 continue;
             }
@@ -10947,13 +10979,14 @@ impl MenuKeys {
         &mut self,
         t: &BspToken,
         usbio: Option<&mut io_boot::Storage>,
-    ) -> ([(u8, bool); 16], usize) {
-        let mut ev = [(0u8, false); 16];
+    ) -> ([(u8, bool); 128], usize) {
+        let mut ev = [(0u8, false); 128];
         let mut n = 0;
-        let mut all = [(0usize, false); 48];
+        let mut all = [(0usize, false); 128];
         let mut na = 0;
+        // 끝의 32 칸은 뗌만 받는다: 많이 쌓여도 뗌을 먼저 지킨다
         let mut push = |k: usize, p: bool| {
-            if na < all.len() {
+            if na < if p { all.len() - 32 } else { all.len() } {
                 all[na] = (k, p);
                 na += 1;
             }
@@ -14352,6 +14385,9 @@ impl App<'_> {
                         &mut ke,
                         kname,
                     );
+                    if ke.dirty {
+                        self.cur.key_remap = Some(self.hid.remap); // 다른 단축키로 창을 나가도 바꾼 키가 설정에 남게
+                    }
                     self.live_wait_mk(&mut ui.live, &mut ur.mk);
                 }
             }
@@ -14390,15 +14426,19 @@ impl App<'_> {
             }
             Some(Win::Inspect) => {
                 ur.mk.topic = shell::scrhelp::INSPECT;
-                let was_paused = self.misc.mode.paused();
+                // 멈춤 표시에 닿아 멈춘 것은 창의 것: 닫으면 다시 돔 (게임이 바뀌어 준비에서 비워져도)
+                let by_stop = self.insp.as_deref().is_some_and(|i| i.stopped);
+                let was_paused = self.misc.mode.paused() && !by_stop;
                 let ok = self.inspect_prepare(t, tsc_hz, ui.live.env.name, ui.live.usbio.as_mut(), ui.live.set_scratch.as_deref_mut());
                 if ok {
                     self.win_open(t);
                     // F5~F8·F12 같은 글쇠를 창이 받게: 메뉴(F10)와 바로 하는 단축키만 먼저
                     ur.mk.hot_mode(shell::keys::HotMode::MenuOnly);
-                    let (mut full, mut tick, mut paused) = (true, 0u32, was_paused);
-                    // 멈춤 표시에 닿아 열렸으면 그 멈춤은 창의 것: 닫으면 다시 돔
-                    let was_paused = was_paused && !self.insp.as_deref().is_some_and(|i| i.stopped);
+                    let (mut full, mut tick, mut paused) = (true, 0u32, self.misc.mode.paused());
+                    // 일시 정지한 채 열었으면 창에서도 멈춘 채로
+                    if was_paused && let Some(i) = self.insp.as_deref_mut() {
+                        i.stopped = true;
+                    }
                     let mut done = false;
                     while !done && ur.mk.hot_act.is_none() {
                         let (close, changed, save) = self.inspect_input(t, &mut ur.mk, ui.live.usbio.as_mut());
@@ -16217,6 +16257,11 @@ impl App<'_> {
             next,
             done,
         } = run;
+        // 창이 떠 있는 동안 단축키로 바꾼 음량: 창의 값도 따라간다 (안 따라가면 다른 옵션을 바꿀 때 옛 음량으로 되돌아감)
+        if pv.volume != self.audio.mixer.master {
+            pv.volume = self.audio.mixer.master;
+            *redraw = true;
+        }
         // 소리 출력 목록: USB 소리 장치가 꽂히고 빠지면 곧바로 목록·소리 나는 곳이 바뀐다 (창이 떠 있는 동안에도, 바뀐 때만 다시 그림)
         snd_follow(&mut self.sd, &mut self.audio.snd, self.cur.audio_out.unwrap_or(0));
         let (has, now) = (self.sd.present.bits(), self.snd_now());
@@ -16778,6 +16823,11 @@ impl App<'_> {
                 shell::propwin::PropEvent::MidiFx => {
                     self.cur.set_midi_fx(pv.fx);
                     self.m.dev.set_midi_fx(pv.fx);
+                    // "품질" 줄은 FM 엔진도 함께 바꾼다
+                    if pv.engine != [self.cur.opll_engine.unwrap_or(0), self.cur.audio_engine.unwrap_or(0)] {
+                        (self.cur.opll_engine, self.cur.audio_engine) = (Some(pv.engine[0]), Some(pv.engine[1]));
+                        shell::sndsw::apply_engines(&mut self.m, &self.cur);
+                    }
                     *status = tr(S::PrFxChanged);
                 }
                 // MIDI 입력 장치 (9.0.23 `mt_dd_apply` 5104): 설정에 남기면 다음 프레임부터 그 단자로 받음
@@ -17938,7 +17988,7 @@ fn boot_sound<'a>(
 
 /// 부팅 입력 묶음 — `boot_input` 이 돌려준다 (`own_kbd`·`usb` 는 프레임 고리가 받고, `ps2`·`n_usb`·`mkbd`·`b2c` 는 시스템 보기 글에 쓰임)
 struct BootInput {
-    own_kbd: UsbKbd,
+    own_kbd: [UsbKbd; 2],
     usb: [UsbKbd; 8],
     hid: Ui,
     ps2: hal::uefi::ps2::Ps2Info,
@@ -17967,7 +18017,7 @@ fn boot_input<'a>(
     }
     // (USB 넘겨받기는 위 카트리지 고르기 앞에서 이미 했다 — 이 컨트롤러의 키보드는 입력 링으로 받는다)
     bootlog::diag_stage("kbd.own");
-    let own_kbd = UsbKbd::default();
+    let own_kbd = <[UsbKbd; 2]>::default();
     bootlog::diag_stage("kbd.mouse");
     // USB 마우스가 있으면 MSX 마우스를 포트 1 에 꽂는다. 마우스 프로그램이 8번 핀을 건드릴 때만 마우스로 보이고
     // 그렇지 않으면 조이스틱으로 읽히므로(9.0.23 4.0.2) 조이스틱 게임에는 영향이 없다.
@@ -19886,6 +19936,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
         };
     }
     if specials.kind(1).is_none() && m.dev.slots.carts[1].is_some() && m.dev.video.v9.is_some() {
+        specials.set(1, Some(settings::GFX9000_KIND));
         boot_sp[1] = GFX9000_KIND; // 시작 때 `v9_cart_insert` 로 슬롯 B 에 꽂은 Gfx9000
     }
     let mut slot_exp = cur.slot_expand.unwrap_or(0); // 9.0.23 `slot_expand`(기종 기본값과 다른 비트) — 상태 머리에 적음
@@ -20612,7 +20663,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
         hal::uefi::usbkbd::poll(t, |i, r| usb[i].report(r, &mut app.hid.kb));
         if let Some(st) = usbio.as_mut() {
             while let Some(r) = st.poll_key_report() {
-                own_kbd.report(&r, &mut app.hid.kb);
+                own_kbd[usize::from(r[1]) & 1].report(&r, &mut app.hid.kb); // r[1] = 몇째 키보드 (io-boot)
             }
             // 넘겨받은 컨트롤러의 USB 마우스·패드 (펌웨어 길 마우스·패드·PS/2·터치패드는 아래 `inp.poll` 이 함께 받는다)
             while let Some(e) = st.poll_mouse() {
@@ -20750,6 +20801,9 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
             if let Some(ds) = app.link.disk_sync.as_mut() {
                 bootlog::run_beat(4);
                 ds.tick(st, &mut app.m.dev.media.fdc.drv, f0, tsc_hz); // 바뀐 디스크 섹터를 USB 로 (기다리지 않음)
+                if ds.take_fail() {
+                    shell::wnote::post(shell::wnote::What::Disk, shell::wnote::Fail::Usb);
+                }
             }
             if !shell::doneroute::bg_busy() // 상태를 쓰는 중에는 SRAM 쓰기(끝을 기다림)를 미룬다
                 && let Some(sc) = app.misc.sram_ctl.as_mut()
@@ -20894,12 +20948,11 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                         head = h;
                         r
                     });
-                    if reinserted {
-                        if head.is_some() {
-                            app.misc.mode = app.misc.mode.with_paused(false); // 9.0.23 state_load_from: run_state = RUN_ON
-                        } else {
-                            msx::reset(&mut app.m); // 카트리지를 바꿨는데 상태를 못 덮음: 바뀐 매체로 새로 켬
-                        }
+                    if head.is_some() {
+                        app.misc.mode = app.misc.mode.with_paused(false); // 9.0.23 state_load_from: run_state = RUN_ON
+                    }
+                    if reinserted && head.is_none() {
+                        power_on(&mut app.m, &mut app.misc.mode); // 카트리지를 바꿨는데 상태를 못 덮음: 바뀐 매체로 새로 켬
                     }
                     speed_from!(head);
                     app.disp.toast.state_loaded(r, path.name());
@@ -21238,7 +21291,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
         if app.cur.vdp_kind.unwrap_or(0).min(2) != app.vdp_boot
             && !matches!(run, Some(Act::Exit | Act::Reboot))
         {
-            app.exit_silence(&mut usbio);
+            app.exit_silence(t, tsc_hz, &mut usbio);
             if app.audio.midi_out.rec_pending() {
                 midi_rec_save!();
             }
@@ -21266,6 +21319,15 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                     })
                 })
             };
+        }
+        // 치트 목록: 창을 닫을 때 다른 저장이 돌고 있어 못 적었으면 여기서 다시
+        if app.insp.as_ref().is_some_and(|i| i.dirty)
+            && !app.stsave.as_ref().is_some_and(stsave::StSave::busy)
+            && app.m.frame.is_multiple_of(64)
+            && let Some((_, scratch)) = st_buf.as_mut()
+            && let Some(v) = usbio.as_mut()
+        {
+            app.inspect_save(t, tsc_hz, v, scratch);
         }
         // 프린터 자동 저장 (9.0.23 `prn_frame`): 5 초 동안 새 바이트가 없거나 버퍼가 가득 차면 저절로 저장 (`prn_flush(0)`).
         // PrnPreview: 0 팝업 없음, 1 쪽이 2 이상일 때만 팝업, 2 늘 팝업. 저장에 실패하면 9.0.23 처럼 버린다.
@@ -21331,7 +21393,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                         app.cs.sram_rom = [([0u8; io_svc::PATH_MAX], 0); msx::CART_SLOTS]; // 9.0.23 cart_path[n][0] = 0
                         app.cs.sram_special = [false; msx::CART_SLOTS];
                     }
-                    msx::reset(&mut app.m); // 9.0.23 `power_on` → `msx_reset`: RAM 도 지움
+                    power_on(&mut app.m, &mut app.misc.mode); // 9.0.23 `power_on` → `msx_reset`: RAM 도 지움
                     app.misc.mode = app.misc.mode.with_paused(false);
                     app.hid.kb.release_all(&app.hid.remap, &mut app.hid.kbd16);
                     app.m.dev.io.kbd.copy_from_slice(&app.hid.kbd16[..11]);
@@ -21428,7 +21490,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                             Event::Special(_) => pending_act = picked,
                             // F5: 창을 닫고 MSX 를 다시 시작해 실행
                             Event::Run(_) => {
-                                msx::reset(&mut app.m);
+                                power_on(&mut app.m, &mut app.misc.mode);
                                 app.misc.mode = app.misc.mode.with_paused(false);
                                 (app.menu.slot_back, app.menu.slot_menu) = (None, None);
                             }
@@ -21436,7 +21498,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                         }
                     } else if app.menu.slot_base != core::array::from_fn(|i| app.slot_sig(i)) {
                         // Esc: 꽂은 것이 달라졌으면 MSX 를 다시 시작
-                        msx::reset(&mut app.m);
+                        power_on(&mut app.m, &mut app.misc.mode);
                         app.misc.mode = app.misc.mode.with_paused(false);
                         app.menu.slot_menu = None;
                         f0 = hal::time::tsc();
@@ -21484,7 +21546,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                             }
                             // F5: 창을 닫고 MSX 를 다시 시작해 넣은 디스크로 부팅
                             Event::Run(_) => {
-                                msx::reset(&mut app.m);
+                                power_on(&mut app.m, &mut app.misc.mode);
                                 app.misc.mode = app.misc.mode.with_paused(false);
                                 (app.menu.disk_back, app.menu.disk_menu) = (None, None);
                             }
@@ -21539,7 +21601,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                             }
                             // F5: 창을 닫고 MSX 를 다시 시작해 넣은 하드로 부팅
                             Event::Run | Event::RunDisk => {
-                                msx::reset(&mut app.m);
+                                power_on(&mut app.m, &mut app.misc.mode);
                                 app.misc.mode = app.misc.mode.with_paused(false);
                                 (app.menu.hard_back, app.menu.hard_menu, app.menu.hard_sig0) =
                                     (None, None, None);
@@ -21551,7 +21613,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                         }
                     } else if app.menu.hard_sig0.take().is_some_and(|s0| s0 != st.sig()) {
                         // Esc: 창에서 하드를 넣거나 빼거나 연결·끊었으면 MSX 를 다시 시작해 바뀐 하드로 부팅하고 메뉴도 닫는다
-                        msx::reset(&mut app.m);
+                        power_on(&mut app.m, &mut app.misc.mode);
                         app.misc.mode = app.misc.mode.with_paused(false);
                         app.menu.hard_menu = None;
                     } else {
@@ -21760,7 +21822,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                     if hd_eject0!() {
                         app.disp.toast.f(S::MbHdOut, format_args!(""));
                         if app.reset.hd_eject && !quiet {
-                            msx::reset(&mut app.m); // 9.0.23 A_HD_EJECT: `hd_reset_eject`(기본 꺼짐)이면 뺀 뒤 다시 시작(power_on)
+                            power_on(&mut app.m, &mut app.misc.mode); // 9.0.23 A_HD_EJECT: `hd_reset_eject`(기본 꺼짐)이면 뺀 뒤 다시 시작(power_on)
                         }
                     }
                 }
@@ -21781,7 +21843,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                     if hd_eject1!() {
                         app.disp.toast.f(S::MbHdOut, format_args!(""));
                         if app.reset.hd_eject && !quiet {
-                            msx::reset(&mut app.m); // 9.0.23 A_HD2_EJECT: `hd_reset_eject`(기본 꺼짐)이면 뺀 뒤 다시 시작(power_on)
+                            power_on(&mut app.m, &mut app.misc.mode); // 9.0.23 A_HD2_EJECT: `hd_reset_eject`(기본 꺼짐)이면 뺀 뒤 다시 시작(power_on)
                         }
                     }
                 }
@@ -21799,7 +21861,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                         // 9.0.23 A_CARTn_EJECT: '삽입 후 리셋'일 때만 다시 켬 (슬롯 2 강제 리셋은 꽂을 때만 — after_cart_insert)
                         // 슬롯 창에서 뺀 것은 리셋하지 않음 (창의 F5 로 직접)
                         if app.menu.slot_back.is_none() && app.reset.after_cart {
-                            msx::reset(&mut app.m);
+                            power_on(&mut app.m, &mut app.misc.mode);
                             app.hid.kb.release_all(&app.hid.remap, &mut app.hid.kbd16);
                             app.m.dev.io.kbd.copy_from_slice(&app.hid.kbd16[..11]);
                         }
@@ -21881,7 +21943,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                             rs |= hd_eject0!() && app.reset.hd_eject;
                         }
                         if rs {
-                            msx::reset(&mut app.m);
+                            power_on(&mut app.m, &mut app.misc.mode);
                         }
                     }
                     app.hid.kb.release_all(&app.hid.remap, &mut app.hid.kbd16);
@@ -22125,7 +22187,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                                     {
                                         // 슬롯 창·하드 디스크 창: 리셋하지 않고 계속 (창의 F5 로 직접)
                                     } else if (n == 1 && !slot_expanded) || app.reset.after_cart {
-                                        msx::reset(&mut app.m);
+                                        power_on(&mut app.m, &mut app.misc.mode);
                                     } else {
                                         app.misc.mode = app.misc.mode.with_paused(true); // 9.0.23: 삽입 후 리셋이 꺼져 있으면 멈춘 채 두고 사용자가 실행·리셋
                                     }
@@ -22232,7 +22294,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                     let yes = app.exit_ask(&mut live_loc!(), reboot);
                     f0 = hal::time::tsc();
                     if yes {
-                        app.exit_silence(&mut usbio); // 9.0.23 `A_EXIT_NOW`: 먼저 `silence_all`
+                        app.exit_silence(t, tsc_hz, &mut usbio); // 9.0.23 `A_EXIT_NOW`: 먼저 `silence_all`
                         if app.audio.midi_out.rec_pending() {
                             midi_rec_save!(); // .mid 녹음기에 남은 것도 (9.0.23: 끝낼 때)
                         }
@@ -22289,7 +22351,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                         .and_then(|n| static_str(t, n));
                         f0 = hal::time::tsc();
                         if let Some(n) = picked {
-                            app.exit_silence(&mut usbio);
+                            app.exit_silence(t, tsc_hz, &mut usbio);
                             if app.audio.midi_out.rec_pending() {
                                 midi_rec_save!();
                             }
@@ -22351,7 +22413,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                     }
                     // USB 늘리기를 마치고 Enter: 끝낼 때와 같은 정리(쓰기는 이미 막힘) 뒤 PC 를 다시 시작
                     if core::mem::take(&mut app.grow_reboot) {
-                        app.exit_silence(&mut usbio);
+                        app.exit_silence(t, tsc_hz, &mut usbio);
                         reboot_after = true;
                         app.misc.mode = Mode::Quit;
                         continue;
@@ -22363,7 +22425,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                         static_str(t, run.as_str())
                     };
                     if let Some(n) = picked {
-                        app.exit_silence(&mut usbio);
+                        app.exit_silence(t, tsc_hz, &mut usbio);
                         if app.audio.midi_out.rec_pending() {
                             midi_rec_save!();
                         }
@@ -22385,6 +22447,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                             app.disp.toast.s(t.as_str());
                         }
                         app.prn.mode = new;
+                        app.cur.prn_mode = Some(new); // 설정 파일에도 (다음에 켤 때 그대로)
                         msx::set_printer(&mut app.m, new != 0);
                     }
                     app.disp.toast.s(match new {
@@ -22870,6 +22933,12 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                     buf,
                 }) if app.m.dev.media.fdc_kind != 0 && app.want.vhd.is_none() && !app.want.hd2 => {
                     new_disk = buf.get(..size).map(msx_core::romdb::sha1_hex);
+                    if let Some(s) = st.storage() {
+                        // 새 디스크로 바뀌기 전에, 지금 디스크의 아직 저장 안 한 곳을 다 쓴다 (안 하면 그 내용을 잃음)
+                        blocking(&mut app.sd.dev, &mut app.pace, &mut app.perf, || {
+                            usbmenu::finish_all(s, &mut app.m.dev.media.fdc.drv, app.link.hard.as_mut(), app.link.disk_sync.as_mut(), tsc_hz)
+                        });
+                    }
                     app.m.dev.media.fdc.insert(
                         0,
                         buf,
@@ -23041,7 +23110,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                                 // 슬롯 창·하드 디스크 창: 리셋하지 않고 계속 (창의 F5 로 직접)
                             } else if (n == 1 && !slot_expanded) || app.reset.after_cart {
                                 // 9.0.23 after_cart_insert: forced = n == 1 && !M->expand
-                                msx::reset(&mut app.m);
+                                power_on(&mut app.m, &mut app.misc.mode);
                             } else {
                                 app.misc.mode = app.misc.mode.with_paused(true);
                             }
@@ -23255,6 +23324,12 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
             }
             let mut new_disk_b = None;
             if let Some(db) = nex.disk_b.take() {
+                    if let Some(s) = usbio.as_mut() {
+                        // 새 디스크로 바뀌기 전에, 지금 디스크의 아직 저장 안 한 곳을 다 쓴다 (안 하면 그 내용을 잃음)
+                        blocking(&mut app.sd.dev, &mut app.pace, &mut app.perf, || {
+                            usbmenu::finish_all(s, &mut app.m.dev.media.fdc.drv, app.link.hard.as_mut(), app.link.disk_sync.as_mut(), tsc_hz)
+                        });
+                    }
                 new_disk_b = db
                     .buf
                     .get(..db.size)
@@ -23285,7 +23360,11 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
             } else {
                 ""
             });
-            if swapped.take().is_some() && disk_write {
+            let disk_in = swapped.take().is_some();
+            if disk_in && app.reset.after_disk && app.menu.disk_back.is_none() && app.menu.hard_back.is_none() {
+                power_on(&mut app.m, &mut app.misc.mode); // "디스크 삽입 후 리셋" (기본 꺼짐, 9.0.23 fe.c:4901). 디스크 창·하드 창에서 넣은 것은 그 창의 F5 로
+            }
+            if disk_in && disk_write {
                 let a = (len_a > 0)
                     .then(|| core::str::from_utf8(&app.cs.pick_name[..len_a]).unwrap_or("?"));
                 let b = (len_b > 0)
@@ -23534,7 +23613,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                 app.m.mem_read(pc.wrapping_add(2)),
             ];
             if auto_ctrl.frame(pc, code, &app.m.dev.video.vdp.vram[..]) {
-                msx::reset(&mut app.m);
+                power_on(&mut app.m, &mut app.misc.mode);
                 ctrl_hold = CTRL_HOLD; // 다음 바퀴의 `power_ons` 확인은 이 값을 줄이지 않는다
                 app.disp.toast.f(S::AutoCtrlToast, format_args!(""));
             }
@@ -23546,7 +23625,7 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
             hal::uefi::usbkbd::poll(t, |i, r| usb[i].report(r, &mut app.hid.kb));
             if let Some(st) = usbio.as_mut() {
                 while let Some(r) = st.poll_key_report() {
-                    own_kbd.report(&r, &mut app.hid.kb);
+                    own_kbd[usize::from(r[1]) & 1].report(&r, &mut app.hid.kb); // r[1] = 몇째 키보드 (io-boot)
                 }
             }
             // 헛돌면 열이 나므로 최대 1 ms 씩 재운다 (9.0.23 `ps_mwx_wait` 과 같음, 남은 시간보다 길게 자지 않음). 못 재우는 CPU 는 전처럼 돌며 기다림
@@ -23828,16 +23907,9 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
             );
         }
     }
-    // 프린터 출력 저장 (끝낼 때, 옵트인 없이 기본 — 넘겨받은 USB 든 펌웨어 길이든)
-    if app.prn.len > 0 || app.m.dev.io.printer.on {
-        let path = if app.prn.mode == 2 {
-            "Printer/PRINTER.PRN"
-        } else {
-            "Printer/PRINTER.TXT"
-        };
-        let res = if app.prn.len == 0 {
-            None
-        } else if let Some(st) = usbio.as_mut() {
+    // 프린터 출력 저장 (끝낼 때): 실행 중과 같은 이름 규칙 (`Printer/PRN_####`) — 전에는 늘 같은 이름이라 지난번 인쇄를 덮었고 보관함 창에도 안 보였음
+    if app.prn.len > 0 {
+        if let Some(st) = usbio.as_mut() {
             usbmenu::finish_all(
                 st,
                 &mut app.m.dev.media.fdc.drv,
@@ -23845,40 +23917,20 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                 app.link.disk_sync.as_mut(),
                 tsc_hz,
             );
-            Some(match hal::uefi::alloc_pages(t, io_boot::CH, false) {
-                Some(scratch) => {
-                    usbmenu::Vol::save(st, tsc_hz, path, &app.prn.buf[..app.prn.len], scratch)
-                }
-                None => usbmenu::SaveRes::Fail,
-            })
-        } else {
-            app.link
-                .fwv
-                .as_deref_mut()
-                .map(|f| usbmenu::Vol::save(f, tsc_hz, path, &app.prn.buf[..app.prn.len], &mut []))
-        };
-        match res {
-            Some(r) => {
-                r.report(shell::wnote::What::Print, path);
-                say(
-                    t,
-                    format_args!(
-                        "printer: {} bytes -> {path}: {} ({} lost)
-",
-                        app.prn.len,
-                        r.text(),
-                        app.prn.lost
-                    ),
-                );
-            }
-            None => say(
-                t,
-                format_args!(
-                    "printer: {} bytes printed, nothing to save to
-",
-                    app.prn.len
-                ),
-            ),
+        }
+        let (n, lost) = (app.prn.len, app.prn.lost);
+        let r = app.prn.flush(t, &mut st_buf, |raw, text, stage, scratch| {
+            with_tool_host(
+                vol_of(&mut usbio, &mut app.link.fwv),
+                tsc_hz,
+                scratch,
+                false,
+                &mut app.link.usb_ejected,
+                |ph| shell::prnwin::save_job(ph, raw, text, stage),
+            )
+        });
+        if let Some(r) = r {
+            say(t, format_args!("printer: {n} bytes at exit: {} ({lost} lost)\n", r.as_str()));
         }
     }
     if let Some(hp) = fw_host_p {

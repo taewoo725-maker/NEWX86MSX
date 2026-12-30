@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-19
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! 소리 백엔드 고르기 — HDA → USB audio → virtio-snd 차례로 열어 보고, 앞이 안 되면 다음으로, 전부 안 되면 "지원 안 함".
 //! 펌웨어를 모르는 부분만 여기(호스트에서 시험): 차례·사용자 안내 줄·세 백엔드를 하나로 묶는 [`Multi`](`AudioOut` 위임).
 //! 하드웨어 어댑터(HDA·USB·virtio-snd 를 `AudioOut` 으로)와 실제로 여는 일은 `main.rs`. 설계: `docs\사운드_백엔드_셸연결_20261129.md`.
@@ -227,6 +227,8 @@ pub struct Switch<H, U, V> {
     pub usb: Option<U>,
     pub virtio: Option<V>,
     active: Kind,
+    /// 방금 물러난 장치와, 그 링을 통째로 비울 때까지 남은 프레임
+    old: Option<(Kind, u8)>,
 }
 
 macro_rules! act {
@@ -256,6 +258,7 @@ impl<H, U, V> Switch<H, U, V> {
             usb,
             virtio,
             active,
+            old: None,
         };
         if !s.has(active) {
             s.active = *ORDER.iter().find(|&&k| s.has(k))?;
@@ -286,6 +289,7 @@ impl<H: AudioOut, U: AudioOut, V: AudioOut> Switch<H, U, V> {
             return false;
         }
         act!(self, as_mut, d => crate::audio::fade_out_ring(d), ());
+        self.old = Some((self.active, 6));
         self.active = k;
         true
     }
@@ -311,6 +315,17 @@ impl<H: AudioOut, U: AudioOut, V: AudioOut> AudioOut for Switch<H, U, V> {
         act!(self, as_mut, d => d.flush(first, count), ());
     }
     fn poll(&mut self) {
+        // 줄여 끈 자리까지 다 나간 뒤(약 0.1 초) 물러난 장치의 링을 비운다 — 안 비우면 그 조각이 링을 돌 때마다 되풀이해 들린다
+        if let Some((k, left)) = self.old {
+            self.old = (left > 0).then(|| (k, left - 1));
+            if left == 0 && k != self.active {
+                match k {
+                    Kind::Hda => self.hda.as_mut().map(crate::audio::silence_ring),
+                    Kind::Usb => self.usb.as_mut().map(crate::audio::silence_ring),
+                    Kind::Virtio => self.virtio.as_mut().map(crate::audio::silence_ring),
+                };
+            }
+        }
         act!(self, as_mut, d => d.poll(), ());
     }
 }

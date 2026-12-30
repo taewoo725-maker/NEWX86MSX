@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-19
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! PS/2 키보드(8042) 직접 받기 — 9.0.23 `uefi/main.c` 의 `detach_ps2_driver`·`kbc_init`·`kbd_revive`·`kbc_timer_init`·`kbc_poll` (S1b).
 //!
 //! 펌웨어 PS/2 키보드 드라이버(ACPI PNP0303/030B)를 떼고, 8042 를 세트 1 번역으로 켠 뒤
@@ -41,6 +41,9 @@ static RAW: [AtomicU16; RING] = [const { AtomicU16::new(0) }; RING];
 static HEAD: AtomicU16 = AtomicU16::new(0);
 static TAIL: AtomicU16 = AtomicU16::new(0);
 static LOST: AtomicU32 = AtomicU32::new(0);
+/// 고리가 가득 차 버린 바이트 (아직 알리지 않은 것): 키보드 것이 있었나, 마우스 것 몇 개
+static KEY_LOST: AtomicBool = AtomicBool::new(false);
+static AUX_LOST: AtomicU32 = AtomicU32::new(0);
 static TICKS: AtomicU32 = AtomicU32::new(0);
 static HAVE: AtomicBool = AtomicBool::new(false);
 
@@ -49,6 +52,8 @@ const AUX_RING: usize = 256;
 static AUX: [AtomicU8; AUX_RING] = [const { AtomicU8::new(0) }; AUX_RING];
 static AUX_HEAD: AtomicU16 = AtomicU16::new(0);
 static AUX_TAIL: AtomicU16 = AtomicU16::new(0);
+/// 보조 고리 맨 뒤에서 잃은 바이트 수 ([`take_aux`] 가 가져감)
+static AUX_DROP: AtomicU32 = AtomicU32::new(0);
 static MOUSE_OK: AtomicBool = AtomicBool::new(false);
 static MOUSE_SIZE: AtomicU8 = AtomicU8::new(3);
 /// 마우스 켜기 단계별 응답 (시험판 기록): [명령 바이트+1(0 = 못 읽음), F6 답, 리셋 FF 답 3 개, 리셋 뒤 F6 답, ID+1, F4 답]
@@ -60,6 +65,11 @@ fn push_raw(v: u8, aux: bool) {
     let nh = (h + 1) & (RING as u16 - 1);
     if nh == TAIL.load(Ordering::Acquire) {
         LOST.fetch_add(1, Ordering::Relaxed);
+        if aux {
+            AUX_LOST.fetch_add(1, Ordering::Relaxed);
+        } else {
+            KEY_LOST.store(true, Ordering::Relaxed);
+        }
         return;
     }
     RAW[usize::from(h)].store(u16::from(v) | if aux { 0x100 } else { 0 }, Ordering::Relaxed);
@@ -137,6 +147,33 @@ fn cfg_read() -> Option<u8> {
         }
     }
     None
+}
+
+/// 명령 바이트를 **두 번 이어 같을 때만** 믿는다 (리눅스 `i8042_controller_init` 과 같음): 켤 때 키를 누르고 있으면 그 키의 바이트가 답 자리에 끼어든다.
+/// 잘못 짝지어진 답이 뒤에 남을 수 있어 끝나면 비운다 (아직 아무도 키를 안 읽는 때라 잃을 것이 없다)
+fn cfg_read_stable() -> Option<u8> {
+    let mut last = cfg_read()?;
+    for _ in 0..8 {
+        let v = cfg_read()?;
+        if v == last {
+            break;
+        }
+        last = v;
+    }
+    let mut quiet = 0;
+    for _ in 0..4000 {
+        if inb(0x64) & 1 != 0 {
+            let _ = inb(0x60);
+            quiet = 0;
+        } else {
+            let _ = inb(0x80);
+            quiet += 1;
+            if quiet >= 100 {
+                break; // 약 0.1 ms 조용함
+            }
+        }
+    }
+    Some(last)
 }
 
 /// 펌웨어 PS/2 키보드 드라이버 떼기 (ConIn 중 장치 경로에 ACPI PNP0303/030B 가 있는 것)
@@ -278,23 +315,10 @@ fn mouse_init(t: &BspToken) -> bool {
 fn mouse_init_inner() -> bool {
     wait_write();
     outb(0x64, 0xA8); // 보조 장치 켜기
-    wait_write();
-    outb(0x64, 0x20); // 명령 바이트 읽기
-    let mut cb: Option<u8> = None;
-    for _ in 0..400_000 {
-        if cb.is_some() {
-            break;
-        }
-        let st = inb(0x64);
-        if st & 1 != 0 {
-            let v = inb(0x60);
-            if st & 0x20 == 0 {
-                cb = Some(v);
-            }
-        }
-    }
+    let cb = cfg_read_stable();
     if let Some(c) = cb {
-        let c = (c & !0x22) | 0x01; // 보조 클럭 켜기, 보조 IRQ12 끔, 키보드 IRQ1 켬
+        // 보조 클럭 켜기, 보조 IRQ12 끔, 키보드 IRQ1 켬. 키보드 클럭(비트 4)·번역(비트 6)은 읽은 값과 상관없이 켠다 — 잘못 읽어도 키보드가 꺼지지 않게
+        let c = (c & !0x32) | 0x41;
         wait_write();
         outb(0x64, 0x60);
         wait_write();
@@ -357,13 +381,20 @@ pub fn mouse_packet_size() -> usize {
 }
 
 /// 쌓인 보조(마우스) 바이트를 꺼내 `out` 으로. [`poll`] 이 키 바이트를 꺼낼 때 모아 둔 것이다.
-pub fn take_aux(mut out: impl FnMut(u8)) {
+/// 돌려주는 값 = 방금 준 것 **뒤에서** 잃은 바이트 수 (고리가 가득 찬 뒤의 것만 버리므로 잃은 자리는 늘 맨 뒤). 부른 쪽이 묶음을 다시 맞춘다
+pub fn take_aux(mut out: impl FnMut(u8)) -> u32 {
     let mut tl = AUX_TAIL.load(Ordering::Relaxed);
     while tl != AUX_HEAD.load(Ordering::Acquire) {
         out(AUX[usize::from(tl)].load(Ordering::Relaxed));
         tl = (tl + 1) & (AUX_RING as u16 - 1);
     }
     AUX_TAIL.store(tl, Ordering::Release);
+    AUX_DROP.swap(0, Ordering::Relaxed)
+}
+
+/// 아직 안 꺼낸 바이트가 하나도 없는가 (마우스가 정말 쉬는 중인지 — 메인이 오래 멈췄던 것과 가린다)
+pub fn idle() -> bool {
+    TAIL.load(Ordering::Relaxed) == HEAD.load(Ordering::Acquire) && AUX_TAIL.load(Ordering::Relaxed) == AUX_HEAD.load(Ordering::Acquire)
 }
 
 /// 시작 결과 (진단)
@@ -406,7 +437,7 @@ pub fn start(t: &BspToken) -> Ps2Info {
     // 9.0.23 kbd_revive: 첫째 포트 켜기, 첫째 클럭 켜기 + 번역(세트 2→1) 켜기, 기본값·스캔 시작
     wait_write();
     outb(0x64, 0xAE);
-    info.cfg0 = cfg_read();
+    info.cfg0 = cfg_read_stable();
     if let Some(cb) = info.cfg0 {
         let cb = (cb & !0x10) | 0x40;
         wait_write();
@@ -456,13 +487,24 @@ pub fn poll(t: &BspToken, mut out: impl FnMut(u8)) {
         } else {
             let h = AUX_HEAD.load(Ordering::Relaxed);
             let nh = (h + 1) & (AUX_RING as u16 - 1);
-            if nh != AUX_TAIL.load(Ordering::Acquire) {
+            if AUX_DROP.load(Ordering::Relaxed) == 0 && nh != AUX_TAIL.load(Ordering::Acquire) {
                 AUX[usize::from(h)].store(w as u8, Ordering::Relaxed);
                 AUX_HEAD.store(nh, Ordering::Release);
+            } else {
+                AUX_DROP.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
     TAIL.store(tl, Ordering::Release);
+    // 고리가 가득 차 잃은 것: 자리는 위에서 TAIL 을 옮겨야 나므로 잃은 자리는 늘 방금 꺼낸 것의 맨 뒤다. 옮긴 **뒤에** 세야
+    // 그 사이 타이머가 더 잃은 것까지 같은 자리로 들어간다 (옮긴 뒤 다시 가득 차려면 512 바이트가 더 와야 함)
+    let (kl, al) = (KEY_LOST.swap(false, Ordering::Relaxed), AUX_LOST.swap(0, Ordering::Relaxed));
+    if al != 0 {
+        AUX_DROP.fetch_add(al, Ordering::Relaxed);
+    }
+    if kl {
+        out(0xFF); // 키보드의 "넘침" 바이트와 같은 뜻: 뗌을 잃었을 수 있으니 모든 키를 뗀 것으로 (키 앞단이 처리)
+    }
 }
 
 /// (잃은 바이트 수, 타이머 횟수) — 진단
