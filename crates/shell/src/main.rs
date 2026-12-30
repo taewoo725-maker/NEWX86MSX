@@ -642,6 +642,14 @@ struct Disp {
     wn_shown: bool,
     /// 테이프가 도는 동안 화면에 올라가 있는 작은 카세트 (`shell::tapewin::draw_running`)
     tape_shown: bool,
+    /// 그 창을 사용자가 단축키로 열어 둠 · 닫아 둠 (`None` = 테이프가 도는 동안만 저절로)
+    tape_want: Option<bool>,
+    /// 그 창의 자리와 단추 자리 (안 떠 있으면 빈 값)
+    tape_card: shell::tapewin::RunCard,
+    /// 방금 누른 감기 단추와 그것을 보여 줄 끝 시각
+    tape_wind: (shell::tapewin::Deck, u64),
+    /// 그 창이 떠 있는 동안 마우스가 마지막으로 움직인 때 (2 초 동안 화살표를 그림)와 그려 둔 화살표가 창 밖에 있었는지
+    tape_ptr: (u64, bool),
     /// 화면 아래 알림 (몇 초)
     toast: Toast,
     /// 메뉴를 화면에 남긴 채 옆에 뜬 창이 있음 (메뉴 → 창 → Esc 로 닫으면 그 메뉴로)
@@ -1152,6 +1160,8 @@ struct MenuUi {
     wired_card: bool,
     /// 메뉴에서 연 창의 메뉴 (Esc 로 돌아갈 자리)
     snap: Option<shell::menubar::MenuBar>,
+    /// 다른 창에서 `Act::TapeCard` 를 눌러 그 창을 닫음: 작은 데이터 레코더를 꼭 연다
+    card_open: bool,
     /// PC 포인터 (메뉴·창 위)
     ptr_x: i32,
     ptr_y: i32,
@@ -1221,7 +1231,12 @@ impl MenuUi {
         let Some(h) = mk.hot_act.take() else {
             return false;
         };
-        if Some(h) != own {
+        if h == Act::TapeCard {
+            // 게임 화면 위에 얹는 창이라 지금 창으로 돌아가지 않는다
+            self.hot = Some(h);
+            self.card_open = true;
+            (self.ret, self.ret_snap) = (None, None);
+        } else if Some(h) != own {
             self.hot = Some(h);
             let back = if slot {
                 self.slot_menu.take()
@@ -2077,6 +2092,10 @@ impl<'a> App<'a> {
             skipped: false,
             wn_shown: false,
             tape_shown: false,
+            tape_want: None,
+            tape_card: Default::default(),
+            tape_wind: Default::default(),
+            tape_ptr: (0, false),
             toast: Toast::new(tsc_hz),
             behind: None,
             behind_buf: None,
@@ -2090,6 +2109,7 @@ impl<'a> App<'a> {
             back: None,
             wired_card: false,
             snap: None,
+            card_open: false,
             ptr_x: disp.mn.w as i32 / 2,
             ptr_y: disp.mn.h as i32 / 2,
             ptr_btn: 0,
@@ -5090,7 +5110,7 @@ impl App<'_> {
                 }
                 si.media[shell::status::mp::TAPE] = shell::status::Media {
                     present: self.m.dev.io.tape.loaded(),
-                    busy: self.m.dev.io.tape.loaded() && self.m.dev.io.tape.motor(),
+                    busy: self.m.dev.io.tape.loaded() && self.m.dev.io.tape.motor() && !self.m.dev.io.tape.stopped(),
                 };
                 // 가상 하드 폴더(X86MSX VHD)도 하드: 하나라도 올라와 있으면 있는 것이고, 처리한 요청 수가 바뀌면 읽고 쓰는 중
                 let vhd_up = self.m.dev.vhd_on() && (0..6).any(|i| self.m.dev.vhd_up(i));
@@ -5232,8 +5252,25 @@ impl App<'_> {
                     r
                 }
             };
-            // 테이프가 도는 동안(모터 켜짐) 화면 위쪽에 작은 카세트와 도는 릴 — 다 읽으면 사라지고 화면을 통째로 다시 그린다.
-            let r = if !live && self.m.dev.io.tape.loaded() && self.m.dev.io.tape.motor() {
+            // 테이프가 도는 동안(모터 켜짐)이나 단축키로 열어 둔 동안 작은 카세트와 도는 릴 — 사라질 때 화면을 통째로 다시 그린다.
+            if self.hid.kb.take_esc() && self.disp.tape_shown {
+                self.disp.tape_want = Some(false); // Esc = 닫기
+            }
+            if !self.m.dev.io.tape.loaded() || (self.disp.tape_want == Some(false) && !self.m.dev.io.tape.active()) {
+                self.disp.tape_want = None; // 닫아 둔 것은 이번 읽기까지만
+            }
+            let r = if !live && self.m.dev.io.tape.loaded() && self.disp.tape_want.unwrap_or(self.m.dev.io.tape.active()) {
+                use shell::tapewin::{Deck, RunIn};
+                let tp = &self.m.dev.io.tape;
+                let now = hal::time::tsc();
+                let deck = if tp.stopped() {
+                    Deck::Stop
+                } else if tp.active() {
+                    Deck::Run
+                } else {
+                    Deck::Ready
+                };
+                let deck = if now < self.disp.tape_wind.1 { self.disp.tape_wind.0 } else { deck };
                 let (pos_kb, size_kb) = (
                     (self.m.dev.io.tape.pos() / 1024) as u32,
                     (self.m.dev.io.tape.size() / 1024) as u32,
@@ -5246,19 +5283,53 @@ impl App<'_> {
                     h: self.disp.mn.h,
                     bgr: self.disp.scr.bgr,
                 };
-                let rc = shell::tapewin::draw_running(
+                let mut key = [0u8; 40];
+                let kn = self
+                    .hid
+                    .kb
+                    .shortcuts
+                    .key_of(Act::TapeCard)
+                    .map_or(0, |(v, m)| shell::shortcuts::combo_name(v, m, &mut key));
+                let card = shell::tapewin::draw_running(
                     &mut cv,
-                    shell::mediactl::split_path(p).1,
-                    pos_kb,
-                    size_kb,
-                    u64::from(ms(hal::time::tsc())),
+                    &RunIn {
+                        name: shell::mediactl::split_path(p).1,
+                        pos_kb,
+                        size_kb,
+                        now_ms: u64::from(ms(now)),
+                        deck,
+                        key: core::str::from_utf8(&key[..kn]).unwrap_or(""),
+                    },
                 );
+                self.disp.tape_card = card;
                 self.disp.tape_shown = true;
+                self.hid.kb.esc_on = true;
+                let mut rc = card.rect;
+                // 마우스 화살표: 움직인 뒤 2 초. 창 밖에 그린 것은 다음 프레임에 화면을 통째로 다시 그려 지운다
+                if core::mem::take(&mut self.disp.tape_ptr.1) {
+                    self.disp.scr.invalidate();
+                }
+                if now.wrapping_sub(self.disp.tape_ptr.0) < self.disp.toast.tsc_hz * 2 {
+                    let sc = (self.disp.mn.h / 540).max(1);
+                    let (px, py) = (self.menu.ptr_x as u32, self.menu.ptr_y as u32);
+                    shell::menubar::draw_pointer(&mut cv, px, py, sc);
+                    let q = (
+                        px,
+                        py,
+                        (px + 11 * sc).min(self.disp.mn.w),
+                        (py + 16 * sc).min(self.disp.mn.h),
+                    );
+                    self.disp.tape_ptr.1 = q.0 < rc.0 || q.1 < rc.1 || q.2 > rc.2 || q.3 > rc.3;
+                    rc = (rc.0.min(q.0), rc.1.min(q.1), rc.2.max(q.2), rc.3.max(q.3));
+                }
                 Some(r.map_or(rc, |o| {
                     (o.0.min(rc.0), o.1.min(rc.1), o.2.max(rc.2), o.3.max(rc.3))
                 }))
             } else {
+                self.hid.kb.esc_on = false;
                 if core::mem::take(&mut self.disp.tape_shown) {
+                    self.disp.tape_card = Default::default();
+                    self.disp.tape_ptr.1 = false;
                     self.disp.scr.invalidate();
                 }
                 r
@@ -7313,7 +7384,8 @@ impl App<'_> {
         }
         st.size_kb = (tp.size() / 1024) as u32;
         st.pos_kb = (tp.pos() / 1024) as u32;
-        st.motor = st.present && tp.motor();
+        st.stopped = st.present && tp.stopped();
+        st.motor = st.present && tp.motor() && !tp.stopped();
         for i in 0..RECENT {
             let Some((path, name)) = self.cur.recent.get(2, i) else {
                 break;
@@ -7406,17 +7478,12 @@ impl App<'_> {
                     redraw = true;
                 }
                 Event::Fwd => {
-                    // 다음 파일 머리로 (더 없으면 끝으로)
-                    let mut f =
-                        [msx_core::tape::TapeFile::default(); msx_core::tape::TAPE_FILES_MAX];
-                    let n = self.m.dev.io.tape.scan(&mut f);
-                    let pos = self.m.dev.io.tape.pos();
-                    let to = f[..n]
-                        .iter()
-                        .map(|x| x.pos as usize)
-                        .find(|&p| p > pos)
-                        .unwrap_or(self.m.dev.io.tape.size());
+                    let to = self.m.dev.io.tape.next_read();
                     self.m.dev.io.tape.seek(to);
+                    redraw = true;
+                }
+                Event::Play | Event::Stop => {
+                    self.m.dev.io.tape.set_stop(ev == Event::Stop);
                     redraw = true;
                 }
                 Event::New => {
@@ -12284,7 +12351,7 @@ impl shell::menubar::Env for MbEnv {
                     && !((4..6).contains(&k) && self.drives < k - 3)
             }
             Act::TapeEject | Act::TapeRewind => self.tape,
-            Act::TapeInsert | Act::TapeNew | Act::TapeWin => self.tape_port,
+            Act::TapeInsert | Act::TapeNew | Act::TapeWin | Act::TapeCard => self.tape_port,
             Act::TapePos(i) => usize::from(i) < self.tape_n,
             // 9.0.23 action_state: 가상 하드가 잡혀 있으면 이미지 삽입·꺼내기를 막고, 하드 이미지가 있으면 빈 가상 하드 칸을 막음
             Act::HdInsert(0) => !self.vhd_any,
@@ -20721,7 +20788,34 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
             }
             let usable = app.hid.inp.st.set.count() > 0 && app.hid.inp.st.mcfg.on;
             rclick_menu = usable && app.hid.inp.msx_port() < 0 && b & !app.menu.ptr_btn & 2 != 0;
+            let press = b & !app.menu.ptr_btn & 1 != 0;
             app.menu.ptr_btn = b;
+            // 화면 위의 작은 데이터 레코더: 단추 누르기
+            if app.disp.tape_shown {
+                use shell::tapewin::{Deck, RunBtn};
+                let now = hal::time::tsc();
+                if dx != 0 || dy != 0 || b != 0 {
+                    app.disp.tape_ptr.0 = now;
+                }
+                if press && let Some(k) = app.disp.tape_card.at(app.menu.ptr_x, app.menu.ptr_y) {
+                    let tp = &mut app.m.dev.io.tape;
+                    let show = now + tsc_hz;
+                    match k {
+                        RunBtn::Play | RunBtn::Stop => {
+                            tp.set_stop(k == RunBtn::Stop);
+                            app.disp.tape_wind.1 = 0;
+                        }
+                        RunBtn::Rew => {
+                            tp.seek(tp.prev_read());
+                            app.disp.tape_wind = (Deck::Rew, show);
+                        }
+                        RunBtn::Fwd => {
+                            tp.seek(tp.next_read());
+                            app.disp.tape_wind = (Deck::Fwd, show);
+                        }
+                    }
+                }
+            }
             // 마우스를 왼쪽 위 구석으로 올려 0.3 초 머물면 메뉴 (MSX 마우스로 쓰는 중에도 — 스쳐 지나가면 안 열림). 메뉴·창이 닫힌 뒤에는 구석을 한 번 벗어나야 다시
             let zone = 8 * (app.disp.mn.h / 540).max(1) as i32;
             if !usable || app.menu.ptr_x >= zone || app.menu.ptr_y >= zone {
@@ -21665,6 +21759,15 @@ fn main_loop(t: &BspToken, tsc_hz: u64, carry: &mut Carry) -> bool {
                     app.m.dev.io.tape.insert(None, 0); // 녹음한 것은 메모리에만 (이 판은 테이프를 USB 에 되쓰지 않음)
                     app.cs.tape_name.1 = 0;
                     app.disp.toast.f(S::MbTapeOut, format_args!(""));
+                }
+                Act::TapeCard => {
+                    let open = core::mem::take(&mut app.menu.card_open);
+                    if app.m.dev.io.tape.loaded() {
+                        app.disp.tape_want = Some(open || !app.disp.tape_shown);
+                        app.disp.tape_ptr.0 = hal::time::tsc(); // 열자마자 화살표가 어디 있는지 보이게
+                    } else {
+                        app.disp.toast.f(if tape_port { S::MbTapeNone } else { S::MbNoTape }, format_args!(""));
+                    }
                 }
                 Act::TapeRewind => {
                     if app.m.dev.io.tape.loaded() {

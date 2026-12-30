@@ -1,4 +1,4 @@
-// made in Kim.T.W. 수정일 : 2026-12-29
+// made in Kim.T.W. 수정일 : 2026-12-30
 //! 화면별 도움말 (윈도우+H): 지금 떠 있는 창이 무엇을 하는 곳이고 어떻게 쓰는지. 키 순서표가 아니라 기능 설명.
 //! 보던 창은 그대로 두고 그 위에 작은 팝업으로 그 화면의 설명만 보인다 (`helpview::HelpView::draw_popup`, 마스터님 2026-12-29).
 //! 본문 꼴은 도움말과 같음 (`# ` 소제목, `- ` 글머리, `[키]` = 키 칩). 한국어가 아니면 영어.
@@ -85,8 +85,8 @@ static PAGES: [([&str; 2], [&str; 2]); 30] = [
     (
         ["카세트 창", "Cassette"],
         [
-            "# 이 화면\n데이터 레코더 모양 그대로입니다. 녹음, 재생, 되감기, 빨리감기, 정지·꺼냄 단추와 카운터가 있고 왼쪽에 최근 테이프가 나옵니다.\n\n# 테이프 쓰기\n- 테이프 파일은 .cas 입니다.\n- 넣은 뒤 BASIC 에서 읽습니다: RUN\"CAS: 또는 LOAD\"CAS:\"\n- 기계어 프로그램: BLOAD\"CAS:\",R\n- 저장: SAVE\"CAS:이름\"",
-            "# This screen\nA data recorder with record, play, rewind, forward and stop, and recent tapes on the left.\n\n# Tapes\n- Files are .cas\n- In BASIC: RUN\"CAS: or LOAD\"CAS:\"\n- Machine code: BLOAD\"CAS:\",R\n- Save: SAVE\"CAS:name\"",
+            "# 이 화면\n데이터 레코더 모양 그대로입니다. 녹음, 재생, 되감기, 빨리감기, 정지·꺼냄 단추와 카운터가 있고 왼쪽에 최근 테이프가 나옵니다.\n\n# 카세트 재생 창\n테이프를 읽는 동안 저절로 뜹니다. [LCtrl]+[F8] 로 여닫고 [Esc] 로 닫습니다. 단추는 마우스로 누릅니다.\n- 정지: MSX 가 기다립니다. 재생을 누르면 이어서 읽습니다. 그만두려면 MSX 에서 Ctrl+STOP.\n- 뒤로 감기: 지금 파일의 처음, 한 번 더 누르면 앞 파일.\n- 빨리 감기: 다음에 읽을 파일 바로 앞.\n\n# 테이프 쓰기\n- 테이프 파일은 .cas 입니다.\n- 넣은 뒤 BASIC 에서 읽습니다: RUN\"CAS: 또는 LOAD\"CAS:\"\n- 기계어 프로그램: BLOAD\"CAS:\",R\n- 저장: SAVE\"CAS:이름\"",
+            "# This screen\nA data recorder with record, play, rewind, forward and stop, and recent tapes on the left.\n\n# Cassette player\nShown while a tape is read; [LCtrl]+[F8] opens and closes it, [Esc] closes it. Click the buttons with the mouse.\n- Stop: the MSX waits; Play goes on. Ctrl+STOP on the MSX gives up.\n- Rewind: start of this file, again for the one before.\n- Forward: right before the next file.\n\n# Tapes\n- Files are .cas\n- In BASIC: RUN\"CAS: or LOAD\"CAS:\"\n- Machine code: BLOAD\"CAS:\",R\n- Save: SAVE\"CAS:name\"",
         ],
     ),
     (
